@@ -227,6 +227,7 @@ impl Sync {
 pub fn merge(base: &Session, ours: &Session, theirs: &Session, conflicts: &mut Vec<String>) -> Session {
     let mut out = ours.clone();
     out.workspaces = merge_list(&base.workspaces, &ours.workspaces, &theirs.workspaces, |w| w.id.clone(), &mut |b, o, t| vec![merge_ws(b, o, t, conflicts)]);
+    out.db_sessions = merge_list(&base.db_sessions, &ours.db_sessions, &theirs.db_sessions, |s| s.id.clone(), &mut |b, o, t| vec![if b == Some(o) { t.clone() } else { o.clone() }]);
     if same(&ours.project, &base.project) {
         out.project = theirs.project.clone();
     }

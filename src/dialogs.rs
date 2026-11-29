@@ -520,7 +520,7 @@ fn conn_edit(app: &mut App, ctx: &egui::Context) {
         }
         app.save_conns();
         // Running ones start over with the new settings.
-        if app.live.get(&id).is_some_and(|l| l.pending) {
+        if app.live.get(&id).is_some_and(|l| l.pending()) {
             app.toast(t("Есть незафиксированные изменения — новые настройки вступят в силу после переподключения", "Uncommitted changes: the new settings apply after reconnecting"));
         } else if app.live.contains_key(&id) {
             app.disconnect(&id);
@@ -635,12 +635,12 @@ fn confirm(app: &mut App, ctx: &egui::Context) {
 
 /// Uncommitted changes would be dropped (or committed unseen): which?
 fn tx_ask(app: &mut App, ctx: &egui::Context) {
-    let Some((conns, then)) = app.tx_ask.clone() else { return };
+    let Some((seats, then)) = app.tx_ask.clone() else { return };
     let mut done = None;
     egui::Modal::new(egui::Id::new("tx-ask")).show(ctx, |ui| {
         ui.set_width(460.0);
         ui.heading(t("Незафиксированные изменения", "Uncommitted changes"));
-        let names: Vec<String> = conns.iter().filter_map(|c| app.spec(c)).map(|s| s.title()).collect();
+        let names: Vec<String> = seats.iter().filter_map(|(c, sid)| app.spec(c).map(|s| if sid.is_empty() { s.title() } else { format!("{} · {}", s.title(), app.seat_name(sid)) })).collect();
         ui.label(format!(
             "{}: {}",
             t("В открытой транзакции есть изменения", "An open transaction holds changes"),
@@ -662,7 +662,7 @@ fn tx_ask(app: &mut App, ctx: &egui::Context) {
     if let Some(answer) = done {
         app.tx_ask = None;
         if let Some(commit) = answer {
-            app.tx_answer(ctx, conns, then, commit);
+            app.tx_answer(ctx, seats, then, commit);
         }
     }
 }

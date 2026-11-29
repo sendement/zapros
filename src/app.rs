@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
+use crate::seats::Seat;
 use crate::config::{self, Connections, Session, Settings, Tab, ThemePref, Workspace};
 use crate::db::{Event, Kind, Obj, Outcome, Relation, Req, Spec, Stmt, Table, TxOp, What, Worker};
 use crate::editor::{self, Action, EditorState};
@@ -27,7 +28,10 @@ pub enum ConnState {
 pub struct Live {
     pub spec: Spec,
     pub password: String,
-    pub query: Worker,
+    /// Where queries run, by session id ("" the common one, always here).
+    pub seats: std::collections::BTreeMap<String, Seat>,
+    /// Scripts' variables, the sessions' to share.
+    pub scopes: crate::db::Scopes,
     pub meta: Worker,
     pub state: ConnState,
     pub version: String,
@@ -37,10 +41,6 @@ pub struct Live {
     pub known: Arc<Known>,
     pub rels_version: u64,
     pub rels_loading: bool,
-    /// Each statement committed on its own (else by the Commit button).
-    pub auto: bool,
-    /// An open transaction holds changes not committed.
-    pub pending: bool,
 }
 
 /// Tables and routines for hints, as last loaded.
@@ -216,6 +216,8 @@ pub struct LogLine {
 pub struct Running {
     pub run: u64,
     pub conn: String,
+    /// The session it's in (see `crate::seats`).
+    pub seat: String,
     pub since: Instant,
     /// Stop asked for at (the server may not listen: then it's ended by force).
     pub stop_asked: Option<Instant>,
@@ -305,6 +307,8 @@ pub struct App {
     pub runs: HashMap<u64, String>,
     /// Open cursors: run → tab.
     pub cursors: HashMap<u64, String>,
+    /// The session each run went to (its cursor's requests go there too).
+    pub run_seats: HashMap<u64, String>,
     next_run: u64,
     pub tree: HashMap<(String, Vec<String>), Node>,
     /// What hints last knew of each connection's database (kept on disk):
@@ -324,7 +328,7 @@ pub struct App {
     pub ask: Option<PasswordAsk>,
     pub confirm: Option<Confirm>,
     /// Uncommitted changes on these connections: commit or roll back, then…
-    pub tx_ask: Option<(Vec<String>, TxThen)>,
+    pub tx_ask: Option<(Vec<(String, String)>, TxThen)>,
     /// Closing once the commits asked for are done (since when).
     pub quitting: Option<Instant>,
     /// Closing asked for with queries running.
@@ -453,6 +457,7 @@ impl App {
             rt: HashMap::new(),
             runs: HashMap::new(),
             cursors: HashMap::new(),
+            run_seats: HashMap::new(),
             next_run: 1,
             tree: HashMap::new(),
             tree_stale: HashSet::new(),
@@ -616,31 +621,46 @@ impl App {
     }
 
     pub fn start_live(&mut self, ctx: &egui::Context, spec: Spec, password: String) {
-        let query = Worker::spawn(spec.clone(), password.clone(), self.tx.clone(), ctx.clone());
-        let meta = Worker::spawn(spec.clone(), password.clone(), self.tx.clone(), ctx.clone());
+        let scopes = crate::db::Scopes::default();
+        let common = Worker::spawn_sharing(spec.clone(), password.clone(), self.tx.clone(), ctx.clone(), scopes.clone());
+        let meta = Worker::spawn_sharing(spec.clone(), password.clone(), self.tx.clone(), ctx.clone(), Default::default());
         meta.send(Req::Connect);
         let id = spec.id.clone();
-        let id_ = id.clone();
         // (What the tree had stays shown, looked at again once drawn.)
         self.mark_stale(&id, &[]);
-        self.live.insert(id, Live { spec, password, query, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, auto: true, pending: false });
-        if let Some(l) = self.live.get_mut(&id_) {
-            l.auto = l.spec.auto_commit || !l.spec.kind.transactions();
-        }
+        let seats = [(String::new(), Seat { worker: common, auto: crate::seats::starts_auto(&spec), pending: false, up: false })].into();
+        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false });
     }
 
-    /// Commit, roll back, or switch auto-commit; asks first when switching
-    /// it on would commit changes unseen.
-    pub fn tx(&mut self, conn: &str, op: TxOp) {
-        let Some(l) = self.live.get_mut(conn) else { return };
-        if op == TxOp::Auto(true) && l.pending {
-            self.tx_ask = Some((vec![conn.to_string()], TxThen::AutoOn));
+    /// Commit, roll back, or switch auto-commit in a session; asks first
+    /// when switching it on would commit changes unseen.
+    pub fn tx_seat(&mut self, conn: &str, sid: &str, op: TxOp) {
+        let Some(seat) = self.ensure_seat(conn, sid) else { return };
+        if op == TxOp::Auto(true) && seat.pending {
+            self.tx_ask = Some((vec![(conn.to_string(), sid.to_string())], TxThen::AutoOn));
             return;
         }
         if let TxOp::Auto(on) = op {
-            l.auto = on;
+            seat.auto = on;
         }
-        l.query.send(Req::Tx(op));
+        seat.worker.send(Req::Tx(op));
+    }
+
+    /// As `tx_seat`, in the connection's common session.
+    #[cfg(test)]
+    pub fn tx(&mut self, conn: &str, op: TxOp) {
+        self.tx_seat(conn, "", op);
+    }
+
+    /// The sessions of `conn` with changes uncommitted.
+    fn pending_on(&self, conn: &str) -> Vec<(String, String)> {
+        self.live.get(conn).map_or_else(Vec::new, |l| l.seats.iter().filter(|(_, s)| s.pending).map(|(sid, _)| (conn.to_string(), sid.clone())).collect())
+    }
+
+    fn all_pending(&self) -> Vec<(String, String)> {
+        let mut conns: Vec<&String> = self.live.keys().collect();
+        conns.sort();
+        conns.into_iter().flat_map(|c| self.pending_on(c)).collect()
     }
 
     /// Shows the package's body (or specification) in the current tab.
@@ -658,12 +678,13 @@ impl App {
         }
     }
 
-    /// Commit / Roll back for the current tab's connection (by hand only).
+    /// Commit / Roll back for the current tab's (cell's) session (by hand
+    /// only).
     pub fn commit_current(&mut self, commit: bool) {
-        let ws = self.ws().clone();
-        let Some(c) = self.tab_conn(&ws, self.tab()) else { return };
-        match self.live.get(&c) {
-            Some(l) if !l.auto => self.tx(&c, if commit { TxOp::Commit } else { TxOp::Rollback }),
+        let Some((c, sid)) = self.current_seat() else { return };
+        let Some(l) = self.live.get(&c) else { return };
+        match l.seats.get(&sid) {
+            Some(s) if !s.auto => self.finish_seat(&c, &sid, commit),
             Some(_) => self.toast(t("Автокоммит включён — фиксировать нечего", "Auto-commit is on: nothing to commit")),
             None => {}
         }
@@ -671,8 +692,9 @@ impl App {
 
     /// Disconnecting or reconnecting drops what isn't committed: asks.
     pub fn leave(&mut self, ctx: &egui::Context, conn: &str, then: TxThen) {
-        if self.live.get(conn).is_some_and(|l| l.pending) {
-            self.tx_ask = Some((vec![conn.to_string()], then));
+        let pending = self.pending_on(conn);
+        if !pending.is_empty() {
+            self.tx_ask = Some((pending, then));
         } else if then == TxThen::Reconnect {
             self.reconnect(ctx, conn);
         } else {
@@ -681,30 +703,54 @@ impl App {
     }
 
     /// The answer to `tx_ask`: Some(commit?) or None (cancel).
-    pub fn tx_answer(&mut self, ctx: &egui::Context, conns: Vec<String>, then: TxThen, commit: bool) {
+    pub fn tx_answer(&mut self, ctx: &egui::Context, seats: Vec<(String, String)>, then: TxThen, commit: bool) {
         let op = if commit { TxOp::Commit } else { TxOp::Rollback };
-        for c in &conns {
-            if let Some(l) = self.live.get(c) {
-                l.query.send(Req::Tx(op));
+        for (c, sid) in &seats {
+            if let Some(s) = self.live.get(c).and_then(|l| l.seats.get(sid)) {
+                s.worker.send(Req::Tx(op));
             }
         }
-        for c in &conns {
-            match then {
-                // (The worker does them in order: the commit first.)
-                TxThen::AutoOn => {
-                    if let Some(l) = self.live.get_mut(c) {
-                        l.auto = true;
-                        l.pending = false;
-                        l.query.send(Req::Tx(TxOp::Auto(true)));
+        let mut conns: Vec<&String> = seats.iter().map(|(c, _)| c).collect();
+        conns.dedup();
+        match then {
+            // (The worker does them in order: the commit first.)
+            TxThen::AutoOn => {
+                for (c, sid) in &seats {
+                    if let Some(s) = self.live.get_mut(c).and_then(|l| l.seats.get_mut(sid)) {
+                        s.auto = true;
+                        s.pending = false;
+                        s.worker.send(Req::Tx(TxOp::Auto(true)));
                     }
                 }
-                TxThen::Disconnect => self.disconnect(c),
-                TxThen::Reconnect => self.reconnect(ctx, c),
-                TxThen::Quit => {}
             }
+            TxThen::Disconnect => conns.iter().for_each(|c| self.disconnect(c)),
+            TxThen::Reconnect => conns.iter().for_each(|c| self.reconnect(ctx, c)),
+            TxThen::Quit => self.quitting = Some(Instant::now()),
         }
-        if then == TxThen::Quit {
-            self.quitting = Some(Instant::now());
+    }
+
+    /// The runs in a session ended from the window's side (`why` said).
+    pub fn end_runs(&mut self, conn: &str, sid: &str, why: &str) {
+        for k in self.seat_runs(conn, sid) {
+            let Some(rt) = self.rt.get_mut(&k) else { continue };
+            let Some(r) = rt.run.take() else { continue };
+            self.runs.remove(&r.run);
+            rt.last_run = Some((r.since.elapsed(), true));
+            if let Some(f) = rt.flag.as_mut() {
+                f.kind = Flag::Warn;
+                f.quiet = None;
+            }
+            rt.log.push(LogLine { err: None, when: now(), kind: LogKind::Note, text: why.into(), at: None });
+        }
+        // Their cursors are gone with the session.
+        let run_seats = &self.run_seats;
+        for v in self.rt.values_mut().flat_map(|r| r.results.iter_mut()) {
+            if v.cursor.as_ref().is_some_and(|(run, c)| c == conn && run_seats.get(run).map(String::as_str) == Some(sid)) {
+                self.cursors.remove(&v.cursor.as_ref().map_or(0, |c| c.0));
+                v.cursor = None;
+                v.loading = None;
+                v.exporting = None;
+            }
         }
     }
 
@@ -923,18 +969,22 @@ impl App {
     }
 
     pub fn close_tab(&mut self, wi: usize, ti: usize) {
-        let ws = &mut self.session.workspaces[wi];
-        if ti >= ws.tabs.len() {
+        if ti >= self.session.workspaces[wi].tabs.len() {
             return;
         }
+        let ws = &mut self.session.workspaces[wi];
         let tab = ws.tabs.remove(ti);
-        if let Some(rt) = self.rt.remove(&tab.id) {
-            if let Some(r) = rt.run {
-                if let Some(l) = self.live.get(&r.conn) {
-                    l.query.cancel_run(r.run);
-                }
+        // It and its notebook's cells: what runs stops.
+        let prefix = format!("{}#", tab.id);
+        let keys: Vec<String> = self.rt.keys().filter(|k| **k == tab.id || k.starts_with(&prefix)).cloned().collect();
+        for k in keys {
+            if let Some(r) = self.rt.remove(&k).and_then(|rt| rt.run)
+                && let Some(s) = self.live.get(&r.conn).and_then(|l| l.seats.get(&r.seat))
+            {
+                s.worker.cancel_run(r.run);
             }
         }
+        let ws = &mut self.session.workspaces[wi];
         if ws.tabs.is_empty() {
             ws.tabs.push(Tab { title: format!("{} 1", t("Скрипт", "Script")), ..Default::default() });
         }
@@ -1237,6 +1287,7 @@ impl App {
         let text = sql::notebook::export(&nb.pieces(), d, standalone);
         let title = format!("{} (SQL)", if tab.title.is_empty() { t("блокнот", "notebook") } else { tab.title.as_str() });
         self.new_tab(Some(title), text, tab.conn.clone());
+        self.tab_mut().session = tab.session.clone();
     }
 
     /// The current tab as a notebook or as one text.
@@ -1363,18 +1414,22 @@ impl App {
         if !self.ensure_live(ctx, conn, None) {
             return;
         }
+        let sid = self.seat_of(&key, conn);
         let run = self.next_run;
         self.next_run += 1;
         self.runs.insert(run, key.clone());
+        self.run_seats.insert(run, sid.clone());
         let limit = self.batch(conn);
         let rt = self.rt.entry(key).or_default();
         rt.results.clear();
         rt.shown = Pane::Messages;
         rt.server_err = None;
-        rt.run = Some(Running { run, conn: conn.to_string(), since: Instant::now(), stop_asked: None, progress: None });
+        rt.run = Some(Running { run, conn: conn.to_string(), seat: sid.clone(), since: Instant::now(), stop_asked: None, progress: None });
         rt.flag = Some(CellFlag { kind: Flag::Running, quiet: None, from: rt.log.len(), warn: false });
-        let l = &self.live[conn];
-        l.query.send(Req::Script { run, prog: Box::new(prog), vars: Box::default(), scope, limit, go_on: self.settings.continue_on_error });
+        let go_on = self.settings.continue_on_error;
+        if let Some(s) = self.ensure_seat(conn, &sid) {
+            s.worker.send(Req::Script { run, prog: Box::new(prog), vars: Box::default(), scope, limit, go_on });
+        }
     }
 
     /// Runs statements; with `:name` / `&name` in them, asks for their
@@ -1393,18 +1448,22 @@ impl App {
         if !self.ensure_live(ctx, conn, Some((tab_id.clone(), stmts.clone()))) {
             return;
         }
+        let sid = self.seat_of(&tab_id, conn);
         let run = self.next_run;
         self.next_run += 1;
         self.runs.insert(run, tab_id.clone());
+        self.run_seats.insert(run, sid.clone());
         let limit = self.batch(conn);
         let rt = self.rt.entry(tab_id).or_default();
         rt.results.clear();
         rt.shown = Pane::Messages;
         rt.server_err = None;
-        rt.run = Some(Running { run, conn: conn.to_string(), since: Instant::now(), stop_asked: None, progress: None });
+        rt.run = Some(Running { run, conn: conn.to_string(), seat: sid.clone(), since: Instant::now(), stop_asked: None, progress: None });
         rt.flag = Some(CellFlag { kind: Flag::Running, quiet: None, from: rt.log.len(), warn: false });
-        let l = &self.live[conn];
-        l.query.send(Req::Run { run, stmts, limit, go_on: self.settings.continue_on_error });
+        let go_on = self.settings.continue_on_error;
+        if let Some(s) = self.ensure_seat(conn, &sid) {
+            s.worker.send(Req::Run { run, stmts, limit, go_on });
+        }
     }
 
     /// Rows a batch takes.
@@ -1416,8 +1475,8 @@ impl App {
     pub fn fetch_more(&mut self, tab: &str, i: usize, all: bool) {
         let Some((run, conn)) = self.rt.get(tab).and_then(|r| r.results.get(i)).and_then(|v| v.cursor.clone()) else { return };
         let n = self.batch(&conn);
-        let Some(l) = self.live.get(&conn) else { return };
-        l.query.send(Req::More { run, n, all });
+        let Some(s) = self.run_seat(run, &conn) else { return };
+        s.worker.send(Req::More { run, n, all });
         if let Some(v) = self.rt.get_mut(tab).and_then(|r| r.results.get_mut(i)) {
             v.loading = Some(all);
             v.loading_since = Some(Instant::now());
@@ -1428,8 +1487,8 @@ impl App {
     /// (holding the rows shown so far) as it comes, kept out of the table.
     pub fn drain_to(&mut self, tab: &str, i: usize, sink: crate::export::Sink) {
         let Some((run, conn)) = self.rt.get(tab).and_then(|r| r.results.get(i)).and_then(|v| v.cursor.clone()) else { return };
-        let Some(l) = self.live.get(&conn) else { return };
-        l.query.send(Req::Drain { run, sink: Box::new(sink) });
+        let Some(s) = self.run_seat(run, &conn) else { return };
+        s.worker.send(Req::Drain { run, sink: Box::new(sink) });
         if let Some(v) = self.rt.get_mut(tab).and_then(|r| r.results.get_mut(i)) {
             v.loading = Some(true);
             v.loading_since = Some(Instant::now());
@@ -1439,10 +1498,16 @@ impl App {
 
     /// The result's cursor closes (what's loaded stays).
     pub fn fetch_stop(&mut self, tab: &str, i: usize) {
-        let Some((_, conn)) = self.rt.get(tab).and_then(|r| r.results.get(i)).and_then(|v| v.cursor.clone()) else { return };
-        if let Some(l) = self.live.get(&conn) {
-            l.query.send(Req::StopFetch);
+        let Some((run, conn)) = self.rt.get(tab).and_then(|r| r.results.get(i)).and_then(|v| v.cursor.clone()) else { return };
+        if let Some(s) = self.run_seat(run, &conn) {
+            s.worker.send(Req::StopFetch);
         }
+    }
+
+    /// The session a run went to.
+    fn run_seat(&self, run: u64, conn: &str) -> Option<&Seat> {
+        let sid = self.run_seats.get(&run)?;
+        self.live.get(conn)?.seats.get(sid)
     }
 
     pub fn cancel(&mut self) {
@@ -1485,11 +1550,11 @@ impl App {
         }
         let Some(r) = self.rt.get_mut(&id).and_then(|r| r.run.as_mut()) else { return };
         r.stop_asked.get_or_insert_with(Instant::now);
-        let (run, conn) = (r.run, r.conn.clone());
-        let Some(l) = self.live.get(&conn) else { return };
+        let (run, conn, sid) = (r.run, r.conn.clone(), r.seat.clone());
+        let Some(s) = self.live.get(&conn).and_then(|l| l.seats.get(&sid)) else { return };
         // Still waiting its turn (another tab's run is on): it's over now.
-        if !l.query.cancel_run(run) {
-            self.tx.send(crate::db::Event { conn, generation: l.query.generation, what: What::Finished { run, cancelled: true } }).ok();
+        if !s.worker.cancel_run(run) {
+            self.tx.send(crate::db::Event { conn, generation: s.worker.generation, what: What::Finished { run, cancelled: true } }).ok();
             self.ctx.request_repaint();
         }
     }
@@ -1498,24 +1563,26 @@ impl App {
     /// stop: the session's given up on and made anew (what else waited in
     /// it ends too), and the server's end of it ended from the other one.
     pub fn force_key(&mut self, id: &str) {
-        let Some((run, conn)) = self.rt.get(id).and_then(|r| r.run.as_ref()).map(|r| (r.run, r.conn.clone())) else { return };
+        let Some((run, conn, sid)) = self.rt.get(id).and_then(|r| r.run.as_ref()).map(|r| (r.run, r.conn.clone(), r.seat.clone())) else { return };
         let Some(l) = self.live.get_mut(&conn) else { return };
+        let Some(seat) = l.seats.get_mut(&sid) else { return };
         // Not the one that hangs (it waits its turn): only its turn ends.
-        if l.query.current() != run {
-            if !l.query.cancel_run(run) {
-                self.tx.send(crate::db::Event { conn, generation: l.query.generation, what: What::Finished { run, cancelled: true } }).ok();
+        if seat.worker.current() != run {
+            if !seat.worker.cancel_run(run) {
+                self.tx.send(crate::db::Event { conn, generation: seat.worker.generation, what: What::Finished { run, cancelled: true } }).ok();
             }
             return;
         }
-        let server = l.query.server_id();
-        l.query.abandon();
-        let fresh = Worker::spawn(l.spec.clone(), l.password.clone(), self.tx.clone(), self.ctx.clone());
-        fresh.take_over(&l.query);
-        l.query = fresh;
+        let server = seat.worker.server_id();
+        seat.worker.abandon();
+        let fresh = Worker::spawn_sharing(l.spec.clone(), l.password.clone(), self.tx.clone(), self.ctx.clone(), l.scopes.clone());
+        fresh.take_over(&seat.worker);
+        seat.worker = fresh;
+        seat.up = false;
+        let lost_tx = std::mem::take(&mut seat.pending);
         if let Some(sid) = &server {
             l.meta.send(Req::Kill { id: sid.clone() });
         }
-        let lost_tx = std::mem::take(&mut l.pending);
         // This run only: the ones queued behind it go on in the new session.
         let mut dropped = Vec::new();
         for k in [id.to_string()] {
@@ -1601,9 +1668,14 @@ impl App {
         while let Ok(ev) = self.rx.try_recv() {
             let Some(l) = self.live.get_mut(&ev.conn) else { continue };
             let from_meta = ev.generation == l.meta.generation;
-            if !from_meta && ev.generation != l.query.generation {
+            // The session it's from (none: the tree's).
+            let from = l.seats.iter().find(|(_, s)| s.worker.generation == ev.generation).map(|(sid, _)| sid.clone());
+            if !from_meta && from.is_none() {
                 continue;
             }
+            // A named session's troubles are its own: the connection's state
+            // follows the common one and the tree's.
+            let named = from.as_ref().is_some_and(|s| !s.is_empty());
             match ev.what {
                 What::Killed(r) => {
                     let name = l.spec.title();
@@ -1613,11 +1685,14 @@ impl App {
                     }
                 }
                 What::Connecting => {
-                    if from_meta || l.state != ConnState::Ready {
+                    if !named && (from_meta || l.state != ConnState::Ready) {
                         l.state = ConnState::Connecting;
                     }
                 }
                 What::Connected { version } => {
+                    if let Some(s) = from.as_ref().and_then(|s| l.seats.get_mut(s)) {
+                        s.up = true;
+                    }
                     let first = l.state != ConnState::Ready;
                     l.state = ConnState::Ready;
                     l.version = version;
@@ -1629,11 +1704,16 @@ impl App {
                     }
                 }
                 What::ConnectFailed(m) => {
-                    l.state = ConnState::Failed(m.clone());
+                    if !named {
+                        l.state = ConnState::Failed(m.clone());
+                    }
+                    if let Some(s) = from.as_ref().and_then(|s| l.seats.get_mut(s)) {
+                        s.up = false;
+                    }
                     let conn = ev.conn.clone();
                     // Runs waiting on it end.
                     for rt in self.rt.values_mut() {
-                        if rt.run.as_ref().is_some_and(|r| r.conn == conn) && !from_meta {
+                        if rt.run.as_ref().is_some_and(|r| r.conn == conn && from.as_ref() == Some(&r.seat)) {
                             rt.run = None;
                             rt.log.push(LogLine { err: None, when: now(), kind: LogKind::Error, text: format!("{}: {m}", t("Нет подключения", "Not connected")), at: None });
                             rt.shown = Pane::Messages;
@@ -1649,9 +1729,20 @@ impl App {
                 }
                 What::Lost(m) => {
                     let conn = ev.conn.clone();
-                    let dropped = !from_meta && std::mem::take(&mut l.pending);
-                    l.state = ConnState::Failed(m.clone());
+                    let seat = from.as_ref().and_then(|s| l.seats.get_mut(s));
+                    let mut dropped = false;
+                    if let Some(s) = seat {
+                        dropped = std::mem::take(&mut s.pending);
+                        s.up = false;
+                    }
+                    if !named {
+                        l.state = ConnState::Failed(m.clone());
+                    }
                     let mut text = format!("{}: {m}", t("Связь потеряна, переподключусь при следующем запросе", "Link lost, will reconnect on the next request"));
+                    if named {
+                        let sid = from.clone().unwrap_or_default();
+                        text = format!("{}: {text}", self.seat_name(&sid));
+                    }
                     if dropped {
                         text += &format!("\n{}", t("Незафиксированные изменения потеряны.", "Uncommitted changes are lost."));
                     }
@@ -1659,13 +1750,17 @@ impl App {
                     self.toast(text);
                 }
                 What::Tx { auto, pending } => {
-                    if !from_meta {
-                        l.auto = auto;
-                        l.pending = pending;
+                    if let Some(s) = from.as_ref().and_then(|s| l.seats.get_mut(s)) {
+                        s.auto = auto;
+                        s.pending = pending;
                     }
                 }
                 What::TxDone { op, result } => {
-                    let name = l.spec.title();
+                    let mut name = l.spec.title();
+                    if named {
+                        let sid = from.clone().unwrap_or_default();
+                        name = format!("{name} · {}", self.seat_name(&sid));
+                    }
                     match result {
                         Ok(()) => match op {
                             TxOp::Commit => self.toast(format!("{name}: {}", t("изменения зафиксированы", "changes committed"))),
@@ -2100,7 +2195,7 @@ impl App {
     /// commits are through (or 10 s gone), closes.
     fn closing(&mut self, ctx: &egui::Context) {
         if let Some(since) = self.quitting {
-            let busy = self.live.values().any(|l| l.pending || l.query.busy_since().is_some());
+            let busy = self.live.values().any(|l| l.pending() || l.seats.values().any(|s| s.worker.busy_since().is_some()));
             if !busy || since.elapsed() > Duration::from_secs(10) {
                 self.quitting = None;
                 self.save_session();
@@ -2123,7 +2218,7 @@ impl App {
                 self.quit_ask = Some(QuitAsk::Ask);
                 return;
             }
-            let pending: Vec<String> = self.live.iter().filter(|(_, l)| l.pending).map(|(c, _)| c.clone()).collect();
+            let pending = self.all_pending();
             if !pending.is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.tx_ask = Some((pending, TxThen::Quit));
@@ -2170,7 +2265,7 @@ impl App {
     /// else closed.
     fn quit_after_runs(&mut self, ctx: &egui::Context) {
         self.quit_ask = None;
-        let pending: Vec<String> = self.live.iter().filter(|(_, l)| l.pending).map(|(c, _)| c.clone()).collect();
+        let pending = self.all_pending();
         if pending.is_empty() {
             self.close_now(ctx);
         } else {
@@ -2304,6 +2399,7 @@ impl eframe::App for App {
         self.apply_theme(&ctx);
         self.sync_in();
         self.take_events(&ctx);
+        self.tidy_seats();
         self.auto_connect(&ctx);
         self.checks();
         self.global_keys(&ctx);

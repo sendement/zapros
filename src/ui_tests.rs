@@ -346,12 +346,12 @@ fn transactions_by_hand() {
     key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
     settle(&mut h);
     let l = &h.state().live["lite"];
-    assert!(!l.auto && l.pending, "auto {} pending {}", l.auto, l.pending);
+    assert!(!l.common().auto && l.pending(), "auto {} pending {}", l.common().auto, l.pending());
     shot(&mut h, "tx-pending");
     // Rolled back: the change is gone, nothing pending.
     key(&mut h, egui::Key::Backspace, egui::Modifiers::COMMAND | egui::Modifiers::ALT);
     settle(&mut h);
-    assert!(!h.state().live["lite"].pending);
+    assert!(!h.state().live["lite"].pending());
     focus_editor(&mut h, 50);
     key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
     settle(&mut h);
@@ -363,7 +363,7 @@ fn transactions_by_hand() {
     settle(&mut h);
     key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND | egui::Modifiers::ALT);
     settle(&mut h);
-    assert!(!h.state().live["lite"].pending);
+    assert!(!h.state().live["lite"].pending());
     // Pending again: turning auto-commit on asks first.
     focus_editor(&mut h, 3);
     key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
@@ -377,10 +377,10 @@ fn transactions_by_hand() {
     shot(&mut h, "tx-ask");
     let ctx = h.ctx.clone();
     h.state_mut().tx_ask = None;
-    h.state_mut().tx_answer(&ctx, vec!["lite".into()], crate::app::TxThen::AutoOn, true);
+    h.state_mut().tx_answer(&ctx, vec![("lite".into(), String::new())], crate::app::TxThen::AutoOn, true);
     settle(&mut h);
     let l = &h.state().live["lite"];
-    assert!(l.auto && !l.pending);
+    assert!(l.common().auto && !l.pending());
     let db = rusqlite::Connection::open(&l.spec.database).unwrap();
     let note: Option<String> = db.query_row("select note from orders where id = 1", [], |r| r.get(0)).unwrap();
     assert_eq!(note.as_deref(), Some("kept"));
@@ -2581,7 +2581,7 @@ fn hung_run_ended_by_force() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let id = h.state().tab().id.clone();
-    let pid = h.state().live["pg"].query.server_id().expect("backend pid");
+    let pid = h.state().live["pg"].common().worker.server_id().expect("backend pid");
     // A stop the server "didn't answer": asked long ago, still running.
     h.state_mut().rt.get_mut(&id).unwrap().run.as_mut().unwrap().stop_asked = Some(std::time::Instant::now() - Duration::from_secs(10));
     h.step();
@@ -3918,4 +3918,182 @@ fn directives_coloured_shot() {
         h.step();
     }
     shot(&mut h, "directives-coloured");
+}
+
+/// Steps until `done` says so (runs going on meanwhile are left be).
+fn step_until(h: &mut Harness<'static, App>, what: &str, done: impl Fn(&App) -> bool) {
+    for _ in 0..1500 {
+        h.step();
+        if done(h.state()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let logs: Vec<_> = h.state().rt.iter().map(|(k, r)| (k.clone(), r.run.is_some(), r.log.iter().map(|l| l.text.clone()).collect::<Vec<_>>())).collect();
+    panic!("never: {what} {logs:?}");
+}
+
+/// A query SQLite takes long over (until stopped).
+const SLOW: &str = "with recursive n(x) as (select 1 union all select x + 1 from n where x < 2000000000) select count(*) from n";
+
+#[test]
+fn sessions_apart_dont_wait() {
+    let text = format!("-- %%\n{SLOW};\n-- %%\nselect 42 as answer;\n-- %%\nselect 7 as seven;\n");
+    let (mut h, _g) = harness("seats", &text, false);
+    let ctx = h.ctx.clone();
+    h.state_mut().toggle_notebook();
+    h.step();
+    let tab = h.state().tab().id.clone();
+    let cells: Vec<String> = h.state().tab().notebook.as_ref().unwrap().cells.iter().map(|c| c.id.clone()).collect();
+    let key = |i: usize| crate::app::App::cell_key(&tab, &cells[i]);
+    // The second cell in a session of its own; the third follows the tab.
+    let own = h.state_mut().new_db_session("lite");
+    h.state_mut().set_cell_seat(&tab, &cells[1], Some(own.clone()));
+    h.state_mut().run_cells(&ctx, None);
+    step_until(&mut h, "the cell apart is done", |a| a.rt.get(&key(1)).is_some_and(|r| r.run.is_none() && !r.results.is_empty()));
+    let st = h.state();
+    assert!(st.rt[&key(0)].run.is_some(), "the slow one still runs");
+    assert!(st.rt[&key(2)].run.is_some(), "the third waits in the common session");
+    assert_eq!(st.rt[&key(1)].results[0].table.rows[0][0].as_deref(), Some("42"));
+    assert_eq!(st.live["lite"].seats.len(), 2);
+    assert_eq!(st.seat_runs("lite", "").len(), 2);
+    let users = st.seat_users("lite");
+    assert!(users[&own].iter().any(|u| u.cell.as_deref() == Some(cells[1].as_str())), "{users:?}");
+    assert!(users[""].iter().any(|u| u.tab == tab && u.cell.is_none() && u.running), "{users:?}");
+    // The sessions in the side panel.
+    h.state_mut().session.side_sessions = true;
+    for _ in 0..4 {
+        h.step();
+    }
+    shot(&mut h, "sessions-running");
+    h.state_mut().cancel();
+    settle(&mut h);
+    assert!(h.state().rt[&key(0)].last_run.is_some_and(|r| r.1), "stopped");
+
+    // Another tab in the first one's session waits; in its own it doesn't.
+    h.state_mut().run_cells(&ctx, Some(cells[0].clone()));
+    h.state_mut().new_tab(Some("Вторая".into()), "select 1 as one;".into(), None);
+    let second = h.state().tab().id.clone();
+    let apart = h.state_mut().new_db_session("lite");
+    h.state_mut().set_tab_seat(&second, Some(apart.clone()));
+    for _ in 0..3 {
+        h.step();
+    }
+    h.state_mut().run(&ctx, true, false);
+    step_until(&mut h, "the second tab is done", |a| a.rt.get(&second).is_some_and(|r| r.run.is_none() && !r.results.is_empty()));
+    assert!(h.state().rt[&key(0)].run.is_some());
+    assert_eq!(h.state().db_session(&apart).unwrap().name, "Сессия 3");
+    shot(&mut h, "sessions-tab");
+    // The toolbar's menu of sessions.
+    h.get_by_label("⇄ Сессия 3").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.query_by_label_contains("Своя новая сессия").is_some());
+    shot(&mut h, "sessions-menu");
+    self::key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    // The common one opened anew: the slow query there ends.
+    h.state_mut().restart_seat("lite", "");
+    step_until(&mut h, "the restarted one's free", |a| a.rt[&key(0)].run.is_none());
+    assert!(h.state().live["lite"].seats.contains_key(""));
+    h.state_mut().session.workspaces[0].active = 0;
+    h.step();
+    h.state_mut().run_cells(&ctx, Some(cells[2].clone()));
+    settle(&mut h);
+    assert_eq!(h.state().rt[&key(2)].results[0].table.rows[0][0].as_deref(), Some("7"), "the new one works");
+    h.state_mut().run_cells(&ctx, Some(cells[0].clone()));
+    h.state_mut().session.workspaces[0].active = 2;
+    h.step();
+    // Back to the common one: the session nobody's in is closed and gone.
+    h.state_mut().set_tab_seat(&second, None);
+    h.step();
+    h.step();
+    assert!(!h.state().live["lite"].seats.contains_key(&apart));
+    assert!(h.state().db_session(&apart).is_none());
+    // A closed tab's cells stop with it.
+    h.state_mut().close_tab(0, 0);
+    step_until(&mut h, "nothing runs", |a| a.running().0 == 0 && a.live["lite"].common().worker.busy_since().is_none());
+}
+
+#[test]
+fn a_session_keeps_its_transaction() {
+    let (mut h, _g) = harness("seat-tx", "update orders set note = 'apart' where id = 1;\n", false);
+    let ctx = h.ctx.clone();
+    let tab = h.state().tab().id.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    settle(&mut h);
+    let sid = h.state_mut().new_db_session("lite");
+    h.state_mut().set_tab_seat(&tab, Some(sid.clone()));
+    h.state_mut().tx_seat("lite", &sid, crate::db::TxOp::Auto(false));
+    settle(&mut h);
+    focus_editor(&mut h, 3);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let l = &h.state().live["lite"];
+    assert!(l.seats[&sid].pending && !l.common().pending, "only that session");
+    // The tab gone to the common one: the session stays for its changes.
+    h.state_mut().set_tab_seat(&tab, None);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().live["lite"].seats.contains_key(&sid), "kept: uncommitted");
+    assert!(h.state().db_session(&sid).is_some());
+    h.state_mut().session.side_sessions = true;
+    for _ in 0..4 {
+        h.step();
+    }
+    shot(&mut h, "sessions-pending");
+    // Disconnecting asks about it.
+    h.state_mut().leave(&ctx, "lite", crate::app::TxThen::Disconnect);
+    assert_eq!(h.state().tx_ask.as_ref().unwrap().0, vec![("lite".to_string(), sid.clone())]);
+    for _ in 0..3 {
+        h.step();
+    }
+    shot(&mut h, "sessions-ask");
+    h.state_mut().tx_ask = None;
+    // Committed from the list: then it's closed.
+    h.state_mut().finish_seat("lite", &sid, true);
+    step_until(&mut h, "closed", |a| a.db_session(&sid).is_none() && !a.live["lite"].seats.contains_key(&sid));
+    let db = rusqlite::Connection::open(&h.state().live["lite"].spec.database).unwrap();
+    let note: Option<String> = db.query_row("select note from orders where id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(note.as_deref(), Some("apart"));
+}
+
+#[test]
+fn sessions_on_postgres() {
+    if std::env::var("ZAPROS_TEST_PG").is_err() {
+        return;
+    }
+    let text = "-- %%\n-- @set n = 5\ncreate temp table zz_seat as select :n as n;\n-- %%\nselect &n + 1 as next;\n-- %%\nselect pg_backend_pid() as pid, n from zz_seat;\n";
+    let (mut h, _g) = harness("seats-pg", text, true);
+    let ctx = h.ctx.clone();
+    h.state_mut().tab_mut().conn = Some("pg".into());
+    h.state_mut().toggle_notebook();
+    h.step();
+    let tab = h.state().tab().id.clone();
+    let cells: Vec<String> = h.state().tab().notebook.as_ref().unwrap().cells.iter().map(|c| c.id.clone()).collect();
+    let key = |i: usize| crate::app::App::cell_key(&tab, &cells[i]);
+    h.state_mut().ensure_live(&ctx, "pg", None);
+    settle(&mut h);
+    h.state_mut().run_cells(&ctx, Some(cells[0].clone()));
+    settle(&mut h);
+    // A cell in another session: the variable reaches it, the temporary
+    // table doesn't.
+    let own = h.state_mut().new_db_session("pg");
+    h.state_mut().set_cell_seat(&tab, &cells[1], Some(own.clone()));
+    h.state_mut().set_cell_seat(&tab, &cells[2], Some(own.clone()));
+    h.state_mut().run_cells(&ctx, Some(cells[1].clone()));
+    settle(&mut h);
+    let rt = &h.state().rt[&key(1)];
+    assert_eq!(rt.results.first().map(|r| r.table.rows[0][0].clone()), Some(Some("6".into())), "{:?}", rt.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+    h.state_mut().run_cells(&ctx, Some(cells[2].clone()));
+    settle(&mut h);
+    assert!(h.state().rt[&key(2)].results.is_empty(), "the temp table is the common session's");
+    // Back as the tab: there it is.
+    h.state_mut().set_cell_seat(&tab, &cells[2], None);
+    h.state_mut().run_cells(&ctx, Some(cells[2].clone()));
+    settle(&mut h);
+    let rt = &h.state().rt[&key(2)];
+    assert_eq!(rt.results.first().map(|r| r.table.rows[0][1].clone()), Some(Some("5".into())), "{:?}", rt.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+    shot(&mut h, "sessions-pg");
 }

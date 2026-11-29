@@ -29,6 +29,8 @@ mod route;
 mod script;
 mod sched;
 mod search;
+mod seats;
+mod sessions_ui;
 mod themes;
 mod titlebar;
 mod secrets;

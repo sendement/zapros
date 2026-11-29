@@ -32,9 +32,10 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   the server won't stop can be abandoned (its session is made anew). A
   ClickHouse session still busy a few seconds on (SESSION_IS_LOCKED) gives
   way to a new one, with a note in Messages.
-  Tabs and notebooks on one connection share its script session: their
-  runs take turns, and Stop is for one run — a run still waiting its turn
-  is just dropped, the one running in another notebook goes on.
+  Tabs on one connection share its common session unless told otherwise
+  (see **Sessions**): runs in one session take turns, and Stop is for one
+  run — a run still waiting its turn is just dropped, the one running in
+  another notebook goes on.
   Links a firewall or a VPN drops silently are caught: PostgreSQL TCP
   keepalives (a dead link is told within about a minute), Oracle
   `EXPIRE_TIME` probes each minute, and a session idle for over a minute
@@ -54,8 +55,20 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   full height, its top row holding the panel switch (objects / files) and
   the menus as icons; the list lies on a rounded card of its own, level
   with the sheet beside it.
+- **Sessions**: a tab runs in its connection's common session, in a
+  session of its own, or joins another's (⇄ beside the connection); a
+  notebook cell follows its tab or picks one itself (⇄ on its header).
+  Runs in different sessions don't wait for each other; each session has
+  its own transaction, temporary tables and settings, while a notebook's
+  script variables are shared across its sessions (cells running at the
+  same time don't wait for one another's). The side panel's **Sessions**
+  lists each with what it's doing (running and for how long, queued,
+  uncommitted) and who runs in it — a click goes there; Commit / Roll
+  back, Stop, rename, restart and "move the current tab here" are at hand.
+  A session nobody is in any more is closed, unless something still runs
+  there or it holds changes not committed.
 - **Transactions** (PostgreSQL, Oracle, SQLite): auto-commit per
-  connection (off by default), switchable from the toolbar. A SQLite
+  session (off by default), switchable from the toolbar. A SQLite
   transaction that only read is ended at once. With it off, changes gather
   until Commit or Roll back; the toolbar and status line show when some
   are pending, and switching auto-commit on, disconnecting or closing the

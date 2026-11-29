@@ -25,6 +25,8 @@ enum Op {
     /// A hung cell's run ended by force.
     Force(String),
     Pin(String),
+    /// A cell's session picked (as `Cell::session`).
+    Seat(String, Option<String>),
     Unpin(usize),
     Clear(String),
     Fold(usize),
@@ -680,6 +682,29 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
                         }
                         if cell.kind == CellKind::Sql {
                             ui.separator();
+                            if let Some(conn) = conn.as_deref() {
+                                let own = app.cell_seat(&tab, &cell, conn);
+                                let apart = own != app.tab_seat(&tab, conn);
+                                let pending = app.live.get(conn).and_then(|l| l.seats.get(&own)).is_some_and(|s| s.pending);
+                                // Named only when it isn't the tab's.
+                                let mut text = RichText::new(if apart { format!("⇄ {}", crate::app::head(&app.seat_name(&own), if narrow { 10 } else { 20 })) } else { "⇄".into() });
+                                if pending && apart {
+                                    text = text.color(egui::Color32::from_rgb(230, 160, 40));
+                                }
+                                let mut pick = None;
+                                let choice = cell.session.as_deref().filter(|c| c.is_empty() || app.db_session(c).is_some_and(|s| s.conn == conn));
+                                let inherit = app.tab_seat(&tab, conn);
+                                let r = egui::containers::menu::MenuButton::from_button(egui::Button::new(text).min_size(egui::vec2(28.0, 24.0))).ui(ui, |ui| {
+                                    pick = crate::ui::seat_menu(app, ui, conn, choice, Some(&inherit));
+                                });
+                                r.0.on_hover_text(format!("{}: {}", t("Сессия блока", "The cell's session"), app.seat_name(&own)));
+                                if let Some(p) = pick {
+                                    ops.push(Op::Seat(cell.id.clone(), match p {
+                                        crate::ui::Pick::Set(c) => c,
+                                        crate::ui::Pick::New => Some(app.new_db_session(conn)),
+                                    }));
+                                }
+                            }
                             if ui.add_enabled(!running, tinted(lbl("▶", t("Выполнить", "Run")), crate::ui::GREEN)).on_hover_text(t("Выполнить блок   Ctrl+Enter", "Run the cell   Ctrl+Enter")).clicked() {
                                 ops.push(Op::Run(cell.id.clone()));
                             }
@@ -980,6 +1005,10 @@ fn apply(app: &mut App, ctx: &egui::Context, op: Op) {
     }
     if let Op::Force(key) = &op {
         app.force_key(key);
+        return;
+    }
+    if let Op::Seat(c, choice) = &op {
+        app.set_cell_seat(&tab_id, c, choice.clone());
         return;
     }
     if let Op::Pin(c) = &op {

@@ -175,6 +175,36 @@ fn board_icon(ui: &mut egui::Ui, on: bool) -> egui::Response {
     r.on_hover_text(tip)
 }
 
+/// The sessions' square: two rows of plug and line.
+fn sessions_icon(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let size = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("icon-size"))).unwrap_or(ICON_H);
+    let w = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("icon-w"))).unwrap_or(size);
+    let tip = t("Сессии: кто в какой выполняется", "Sessions: who runs in which");
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(w, size), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    let v = ui.visuals();
+    let fill = if on {
+        v.selection.bg_fill.gamma_multiply(if v.dark_mode { 0.55 } else { 0.35 })
+    } else if r.hovered() || r.has_focus() {
+        v.widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, RADIUS, fill);
+    let c = if on || r.hovered() { v.strong_text_color() } else { v.text_color() };
+    let s = Stroke::new(1.4, c);
+    for (dy, filled) in [(-4.0, true), (4.0, false)] {
+        let dot = rect.center() + Vec2::new(-5.0, dy);
+        if filled {
+            ui.painter().circle_filled(dot, 2.8, c);
+        } else {
+            ui.painter().circle_stroke(dot, 2.3, s);
+        }
+        ui.painter().line_segment([dot + Vec2::new(5.0, 0.0), dot + Vec2::new(12.5, 0.0)], s);
+    }
+    r.on_hover_text(tip)
+}
+
 /// A menu dropping from an icon.
 fn icon_menu(ui: &mut egui::Ui, glyph: &str, tip: &str, add: impl FnOnce(&mut egui::Ui)) {
     let r = icon(ui, glyph, false, tip);
@@ -208,8 +238,8 @@ pub fn icon_bar(app: &mut App, ui: &mut egui::Ui) {
         // window's corner: see side_rail. As far from the panel's own edge,
         // not the window's: sliding away, its row goes along.)
         ui.add_space(size + 4.0);
-        // Eight squares and the line: narrower when they don't fit.
-        let fit = ((ui.available_width() - 9.0 - 8.0 * 2.0) / 8.0).floor();
+        // Nine squares and the line: narrower when they don't fit.
+        let fit = ((ui.available_width() - 9.0 - 9.0 * 2.0) / 9.0).floor();
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("icon-w"), size.min(fit).max(16.0)));
         let start = ui.cursor().left();
         // (Not measured yet: no room before it — the panel mustn't widen.)
@@ -217,19 +247,26 @@ pub fn icon_bar(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(((ui.available_width() - last) / 2.0).floor().max(0.0));
         }
         let from = ui.cursor().left() - start;
-        let (files, boards) = (app.session.side_files && !app.session.side_boards, app.session.side_boards);
-        if icon(ui, "🗄", !files && !boards, t("Подключения и объекты баз", "Connections and database objects")).clicked() {
-            app.session.side_files = false;
-            app.session.side_boards = false;
-            app.touch();
+        let sessions = app.session.side_sessions;
+        let boards = app.session.side_boards && !sessions;
+        let files = app.session.side_files && !boards && !sessions;
+        let mut show = None;
+        if icon(ui, "🗄", !files && !boards && !sessions, t("Подключения и объекты баз", "Connections and database objects")).clicked() {
+            show = Some((false, false, false));
         }
         if icon(ui, "🗁", files, t("Файлы проекта", "Project files")).clicked() {
-            app.session.side_files = true;
-            app.session.side_boards = false;
-            app.touch();
+            show = Some((true, false, false));
         }
         if board_icon(ui, boards).clicked() {
-            app.session.side_boards = true;
+            show = Some((app.session.side_files, true, false));
+        }
+        if sessions_icon(ui, sessions).clicked() {
+            show = Some((app.session.side_files, app.session.side_boards, true));
+        }
+        if let Some((f, b, s)) = show {
+            app.session.side_files = f;
+            app.session.side_boards = b;
+            app.session.side_sessions = s;
             app.touch();
         }
         menus(app, ui);
@@ -825,6 +862,53 @@ pub const VIOLET: Color32 = Color32::from_rgb(171, 71, 188);
 
 /// A toolbar button in its colour: a wash of it, its edge, the icon in it.
 /// A toggle with an icon (the pack's, or the symbol) and maybe a name.
+/// What `seat_menu` got picked.
+pub enum Pick {
+    /// The choice as `Tab::session` / `Cell::session` hold it.
+    Set(Option<String>),
+    /// A new session of its own.
+    New,
+}
+
+/// The sessions of `conn` to pick from; `inherit`: for a cell, its tab's
+/// (the choice "as the tab").
+pub fn seat_menu(app: &App, ui: &mut egui::Ui, conn: &str, choice: Option<&str>, inherit: Option<&str>) -> Option<Pick> {
+    let mut pick = None;
+    let users = app.seat_users(conn);
+    let count = |sid: &str| users.get(sid).map_or(0, Vec::len);
+    let with_count = |name: String, sid: &str| {
+        let n = count(sid);
+        if n == 0 { name } else { format!("{name}  ({n})") }
+    };
+    if let Some(tab) = inherit {
+        if ui.selectable_label(choice.is_none(), format!("{} ({})", t("Как у вкладки", "As the tab"), app.seat_name(tab))).clicked() {
+            pick = Some(Pick::Set(None));
+        }
+    }
+    let common = if inherit.is_some() { choice == Some("") } else { choice.is_none_or(str::is_empty) };
+    if ui.selectable_label(common, with_count(app.seat_name(""), "")).clicked() {
+        pick = Some(Pick::Set(inherit.map(|_| String::new())));
+    }
+    for s in app.session.db_sessions.iter().filter(|s| s.conn == conn) {
+        let r = ui.selectable_label(choice == Some(&s.id), with_count(s.name.clone(), &s.id));
+        let r = match users.get(&s.id).filter(|u| !u.is_empty()) {
+            Some(u) => r.on_hover_text(u.iter().map(|u| u.label.as_str()).collect::<Vec<_>>().join("\n")),
+            None => r,
+        };
+        if r.clicked() {
+            pick = Some(Pick::Set(Some(s.id.clone())));
+        }
+    }
+    ui.separator();
+    if ui.button(format!("➕ {}", t("Своя новая сессия", "A new session of its own"))).clicked() {
+        pick = Some(Pick::New);
+    }
+    if pick.is_some() {
+        ui.close();
+    }
+    pick
+}
+
 pub fn selectable(on: bool, glyph: &str, name: Option<&str>, c: Color32) -> egui::Button<'static> {
     match crate::icons::Ic::for_glyph(glyph).and_then(|ic| crate::icons::image(ic, 16.0, c)) {
         Some(img) => match name {
@@ -863,10 +947,12 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         let label = |app: &App, c: &Option<String>| c.as_ref().and_then(|c| app.spec(c)).map_or(t("— подключение —", "— connection —").to_string(), |s| format!("{}  ·  {}", s.title(), s.kind.name()));
         let mut chosen: Option<Option<String>> = None;
         // Narrow: the buttons keep only their icons (names in the tips).
-        let compact = ui.available_width() < 1300.0;
-        let tiny = ui.available_width() < 900.0;
+        // (The session's button takes its share, more with its name.)
+        let room = ui.available_width() - if cur.as_ref().is_some_and(|c| !app.tab_seat(&tab, c).is_empty()) { 110.0 } else { 40.0 };
+        let compact = room < 1300.0;
+        let tiny = room < 900.0;
         // Narrower still: auto-commit as a box alone.
-        let micro = ui.available_width() < 700.0;
+        let micro = room < 700.0;
         let lbl = |icon: &str, name: &str| if compact { icon.to_string() } else { format!("{icon} {name}") };
         let tx_lbl = |icon: &str, name: &str| if tiny { icon.to_string() } else { format!("{icon} {name}") };
         let tip = |name: &str, keys: &str| format!("{name}   {keys}");
@@ -895,6 +981,32 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 app.ws_mut().conn = c;
             }
             app.touch();
+        }
+        // The session the tab runs in.
+        if let Some(c) = &cur {
+            let choice = (!app.tab_seat(&tab, c).is_empty()).then(|| app.tab_seat(&tab, c));
+            let pending = app.live.get(c).and_then(|l| l.seats.get(&app.tab_seat(&tab, c))).is_some_and(|s| s.pending);
+            let name = choice.as_ref().map(|s| app.seat_name(s));
+            let mut text = egui::RichText::new(match &name {
+                Some(n) => format!("⇄ {}", crate::app::head(n, if compact { 12 } else { 24 })),
+                None if compact => "⇄".into(),
+                None => format!("⇄ {}", t("Общая сессия", "Common session")),
+            });
+            if pending {
+                text = text.color(Color32::from_rgb(230, 160, 40));
+            }
+            let mut pick = None;
+            let r = egui::containers::menu::MenuButton::new(text).ui(ui, |ui| {
+                pick = seat_menu(app, ui, c, choice.as_deref(), None);
+            });
+            r.0.on_hover_text(t("Сессия вкладки: в разных сессиях запросы не ждут друг друга, у каждой свои транзакция, временные таблицы и настройки", "The tab's session: in separate ones queries don't wait for each other, each has its own transaction, temporary tables and settings"));
+            if let Some(p) = pick {
+                let p = match p {
+                    Pick::Set(c) => c,
+                    Pick::New => Some(app.new_db_session(c)),
+                };
+                app.set_tab_seat(&tab.id, p);
+            }
         }
         if let Some(c) = &cur {
             let (dot, tip) = conn_dot(app, c);
@@ -951,20 +1063,26 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().copy_text(s);
             app.toast(t("Скопировано", "Copied"));
         }
-        // Transactions, where the database has them.
-        if let Some(c) = cur.as_ref().filter(|c| app.spec(c).is_some_and(|s| s.kind.transactions())) {
+        // Transactions, where the database has them: of the session the tab
+        // (in a notebook, the cell being edited) runs in.
+        if let Some(c) = cur.as_ref().filter(|c| app.has_tx(c)) {
             ui.separator();
-            let (auto, pending) = match app.live.get(c) {
-                Some(l) => (l.auto, l.pending),
+            let sid = app.current_seat().map(|s| s.1).unwrap_or_default();
+            let (auto, pending) = match app.live.get(c).and_then(|l| l.seats.get(&sid)) {
+                Some(s) => (s.auto, s.pending),
                 None => (app.spec(c).is_none_or(|s| s.auto_commit), false),
             };
+            // (A cell in a session of its own: the buttons say whose.)
+            let whose = if sid == app.tab_seat(&tab, c) { String::new() } else { format!("\n{}: {}", t("Сессия блока", "The cell's session"), app.seat_name(&sid)) };
+            let idle = app.live.contains_key(c) && !app.seat_busy(c, &sid);
             let mut on = auto;
             let auto_tip = t(
                 "Автокоммит: каждый запрос фиксируется сразу.\nВыключен — изменения копятся в транзакции до «Зафиксировать» или «Откатить».",
                 "Auto-commit: each statement is committed at once.\nOff: changes gather in a transaction until Commit or Roll back.",
             );
-            if ui.add_enabled(running.is_none() && app.live.contains_key(c), egui::Checkbox::new(&mut on, if micro { "" } else if tiny { t("Авто", "Auto") } else { t("Автокоммит", "Auto-commit") })).on_hover_text(auto_tip).on_disabled_hover_text(auto_tip).changed() {
-                app.tx(c, crate::db::TxOp::Auto(on));
+            let auto_tip = format!("{auto_tip}{whose}");
+            if ui.add_enabled(idle, egui::Checkbox::new(&mut on, if micro { "" } else if tiny { t("Авто", "Auto") } else { t("Автокоммит", "Auto-commit") })).on_hover_text(&auto_tip).on_disabled_hover_text(&auto_tip).changed() {
+                app.tx_seat(c, &sid, crate::db::TxOp::Auto(on));
             }
             if !auto {
                 let warm = Color32::from_rgb(230, 160, 40);
@@ -974,12 +1092,12 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                     commit = commit.fill(warm.gamma_multiply(0.35)).stroke(Stroke::new(1.0, warm));
                     commit_tip = format!("{commit_tip}\n{}", t("Есть незафиксированные изменения", "There are uncommitted changes"));
                 }
-                let can = running.is_none() && app.live.contains_key(c);
-                if ui.add_enabled(can, commit).on_hover_text(commit_tip).clicked() {
-                    app.tx(c, crate::db::TxOp::Commit);
+                commit_tip.push_str(&whose);
+                if ui.add_enabled(idle, commit).on_hover_text(commit_tip).clicked() {
+                    app.finish_seat(c, &sid, true);
                 }
-                if ui.add_enabled(can, tinted(tx_lbl("⟲", t("Откатить", "Roll back")), RED)).on_hover_text(tip(t("Откатить транзакцию", "Roll back"), "Ctrl+Alt+Backspace")).clicked() {
-                    app.tx(c, crate::db::TxOp::Rollback);
+                if ui.add_enabled(idle, tinted(tx_lbl("⟲", t("Откатить", "Roll back")), RED)).on_hover_text(format!("{}{whose}", tip(t("Откатить транзакцию", "Roll back"), "Ctrl+Alt+Backspace"))).clicked() {
+                    app.finish_seat(c, &sid, false);
                 }
             }
         }
@@ -1018,9 +1136,14 @@ pub fn status(app: &mut App, ui: &mut egui::Ui) {
                 ui.colored_label(dot, "●");
                 ui.label(RichText::new(crate::app::head(&tip, 80)).small());
                 if let Some(l) = app.live.get(c) {
-                    if l.pending {
+                    let sid = app.current_seat().map(|s| s.1).unwrap_or_default();
+                    let seat = l.seats.get(&sid);
+                    if !sid.is_empty() {
+                        ui.label(RichText::new(format!("· ⇄ {}", app.seat_name(&sid))).small());
+                    }
+                    if seat.is_some_and(|s| s.pending) {
                         ui.label(RichText::new(format!("· ● {}", t("транзакция: есть незафиксированные изменения", "transaction: uncommitted changes"))).small().color(Color32::from_rgb(230, 160, 40)));
-                    } else if !l.auto {
+                    } else if seat.is_some_and(|s| !s.auto) {
                         ui.label(RichText::new(format!("· {}", t("ручная фиксация", "manual commit"))).small().weak());
                     }
                     if l.rels_loading {

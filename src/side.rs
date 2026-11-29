@@ -68,7 +68,9 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                 f.size += 1.5;
             }
         }
-        if app.session.side_boards {
+        if app.session.side_sessions {
+            crate::sessions_ui::list(app, &mut inner)
+        } else if app.session.side_boards {
             boards(app, &mut inner)
         } else if app.session.side_files {
             files(app, &mut inner)

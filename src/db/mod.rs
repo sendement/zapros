@@ -663,6 +663,11 @@ pub const PING_WAIT: Duration = Duration::from_secs(10);
 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Scripts' variables by whose they are (a notebook's), between runs:
+/// shared by the sessions of a connection, as a notebook's cells may run
+/// in several.
+pub type Scopes = Arc<Mutex<std::collections::HashMap<String, std::collections::HashMap<String, crate::script::Value>>>>;
+
 /// A thread holding one session.
 pub struct Worker {
     tx: Sender<Req>,
@@ -684,7 +689,12 @@ pub struct Worker {
 }
 
 impl Worker {
+    #[cfg(test)]
     pub fn spawn(spec: Spec, password: String, events: Sender<Event>, ctx: egui::Context) -> Self {
+        Self::spawn_sharing(spec, password, events, ctx, Scopes::default())
+    }
+
+    pub fn spawn_sharing(spec: Spec, password: String, events: Sender<Event>, ctx: egui::Context, scopes: Scopes) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         let cancel: Arc<Mutex<Option<Canceller>>> = Arc::default();
@@ -697,7 +707,7 @@ impl Worker {
         let w = Worker { tx, generation, cancel: cancel.clone(), busy: busy.clone(), stop: stop.clone(), server: server.clone(), gone: gone.clone(), current: current.clone(), dropped: dropped.clone(), queue: rx.clone() };
         std::thread::Builder::new()
             .name(format!("zapros-db-{}", spec.kind.name()))
-            .spawn(move || work(spec, password, rx, events, ctx, generation, Shared { cancel, busy, stop, server, gone, current, dropped }))
+            .spawn(move || work(spec, password, rx, events, ctx, generation, Shared { cancel, busy, stop, server, gone, current, dropped, scopes }))
             .expect("thread");
         w
     }
@@ -858,10 +868,11 @@ struct Shared {
     gone: Arc<std::sync::atomic::AtomicBool>,
     current: Arc<Mutex<u64>>,
     dropped: Arc<Mutex<std::collections::HashSet<u64>>>,
+    scopes: Scopes,
 }
 
 fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, ctx: egui::Context, generation: u64, sh: Shared) {
-    let Shared { cancel, busy, stop, server, gone, current, dropped } = sh;
+    let Shared { cancel, busy, stop, server, gone, current, dropped, scopes } = sh;
     let conn = spec.id.clone();
     // The saved password, read here: the secret store may take a while.
     let password = if password.is_empty() && spec.save_password && spec.kind != Kind::Sqlite { crate::secrets::get(&spec.id).unwrap_or_default() } else { password };
@@ -909,8 +920,6 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
             }
         }
     };
-    // Scripts' variables by whose they are (a notebook's), between runs.
-    let mut scopes: std::collections::HashMap<String, crate::script::Vars> = std::collections::HashMap::new();
     // A request that came while a cursor was open: next.
     let mut stash: Option<Req> = None;
     loop {
@@ -1084,8 +1093,8 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
             }
             Req::Script { run, prog, vars, scope, limit, go_on } => {
                 let mut vars = *vars;
-                if let Some(saved) = scope.as_ref().and_then(|s| scopes.get(s)) {
-                    for (k, v) in &saved.globals {
+                if let Some(saved) = scope.as_ref().and_then(|s| scopes.lock().unwrap().get(s).cloned()) {
+                    for (k, v) in &saved {
                         vars.globals.entry(k.clone()).or_insert_with(|| v.clone());
                     }
                 }
@@ -1099,7 +1108,7 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
                     }
                 }
                 if let Some(s) = scope {
-                    scopes.insert(s, vars);
+                    scopes.lock().unwrap().entry(s).or_default().extend(vars.globals);
                 }
                 if !auto.get() && let Some(s) = session.as_mut() {
                     tell(What::Tx { auto: false, pending: s.pending() });

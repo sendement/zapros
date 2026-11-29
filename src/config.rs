@@ -320,6 +320,20 @@ pub struct Tab {
     pub object: Option<ObjRef>,
     /// A board's tab (its id): the canvas instead of the text.
     pub board: Option<String>,
+    /// The session it runs in: `None` the connection's common one, else one
+    /// of `Session::db_sessions`.
+    pub session: Option<String>,
+}
+
+/// A database session apart from its connection's common one, named; the
+/// tabs and cells that pick it share it (its transaction, its temporary
+/// tables).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbSession {
+    pub id: String,
+    pub conn: String,
+    pub name: String,
 }
 
 /// The object a tab shows.
@@ -370,11 +384,14 @@ pub struct Cell {
     pub created: String,
     /// Its colour labels (indexes into the settings' labels).
     pub labels: Vec<u8>,
+    /// The session it runs in: `None` its tab's, "" the common one, else
+    /// one of `Session::db_sessions`.
+    pub session: Option<String>,
 }
 
 impl Default for Cell {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), kind: CellKind::Sql, text: String::new(), saved: None, collapsed: false, out_h: 0.0, created: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(), labels: Vec::new() }
+        Self { id: crate::db::new_id(), kind: CellKind::Sql, text: String::new(), saved: None, collapsed: false, out_h: 0.0, created: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(), labels: Vec::new(), session: None }
     }
 }
 
@@ -482,7 +499,7 @@ impl Notebook {
                 if let Some(c) = was {
                     used.insert(c.id.clone());
                 }
-                Cell { id: was.map_or_else(crate::db::new_id, |c| c.id.clone()), kind, saved: was.and_then(|c| c.saved.clone()), collapsed: was.is_some_and(|c| c.collapsed), out_h: was.map_or(0.0, |c| c.out_h), created: was.map_or_else(|| Cell::default().created, |c| c.created.clone()), labels: was.map(|c| c.labels.clone()).unwrap_or_default(), text: p.text }
+                Cell { id: was.map_or_else(crate::db::new_id, |c| c.id.clone()), kind, saved: was.and_then(|c| c.saved.clone()), collapsed: was.is_some_and(|c| c.collapsed), out_h: was.map_or(0.0, |c| c.out_h), created: was.map_or_else(|| Cell::default().created, |c| c.created.clone()), labels: was.map(|c| c.labels.clone()).unwrap_or_default(), session: was.and_then(|c| c.session.clone()), text: p.text }
             })
             .collect();
         Self { on: true, cells }
@@ -491,7 +508,7 @@ impl Notebook {
 
 impl Default for Tab {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None }
+        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None }
     }
 }
 
@@ -624,11 +641,14 @@ pub struct Session {
     pub outline_width: f32,
     /// Per connection: the schemas its tree shows.
     pub schema_filters: std::collections::BTreeMap<String, SchemaFilter>,
+    pub db_sessions: Vec<DbSession>,
+    /// The side panel shows the sessions (before side_boards).
+    pub side_sessions: bool,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, schema_filters: Default::default() }
+        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, schema_filters: Default::default(), db_sessions: Vec::new(), side_sessions: false }
     }
 }
 

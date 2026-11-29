@@ -46,6 +46,9 @@ picked and run; Run statement (one statement under the cursor) runs that
 statement alone, its variables asked for as before. In a notebook, once
 any cell has a directive every cell runs as a script, the variables
 shared down the notebook (and kept for the next runs of its cells).
+Cells in different sessions share them too; but those run at the same
+time, so a cell that needs a value another session is still working out
+doesn't wait for it — run the setting cell first.
 
 A line counts as a directive only when its first word is one (`set`,
 `var`, `for`, `while`, `if`, `elif`, `else`, `match`, `case`, `default`,
