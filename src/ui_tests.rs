@@ -4104,3 +4104,35 @@ fn sessions_on_postgres() {
     assert_eq!(rt.results.first().map(|r| r.table.rows[0][1].clone()), Some(Some("5".into())), "{:?}", rt.log.iter().map(|l| &l.text).collect::<Vec<_>>());
     shot(&mut h, "sessions-pg");
 }
+
+/// A script's last statement keeps its cursor: more rows on demand, as
+/// with a plain query; ended in a loop, it doesn't.
+#[test]
+fn more_rows_after_a_script() {
+    let q = "with recursive g(x) as (select 1 union all select x + 1 from g where x < &n) select x from g";
+    for (text, open) in [(format!("-- @set n = 3000\n{q}"), true), (format!("-- @set n = 3000\n-- @if n > 1\n{q}\n-- @end if"), true), (format!("-- @set n = 3000\n-- @for i in 1..1\n{q}\n-- @end for"), false)] {
+        let (mut h, _g) = harness("more-script", &text, false);
+        let ctx = h.ctx.clone();
+        h.state_mut().run(&ctx, true, false);
+        settle(&mut h);
+        let id = h.state().tab().id.clone();
+        let n = |h: &Harness<'static, App>| h.state().rt[&id].results.last().map(|r| (r.table.rows.len(), r.cursor.is_some())).unwrap_or_default();
+        let (first, cursor) = n(&h);
+        assert!(first > 0 && first < 3000, "{text}: {first}");
+        assert_eq!(cursor, open, "{text}: {:?}", h.state().rt[&id].log.iter().map(|l| &l.text).collect::<Vec<_>>());
+        if !open {
+            continue;
+        }
+        h.get_by_label_contains("Ещё").click();
+        for _ in 0..200 {
+            h.step();
+            if n(&h).0 > first {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(n(&h).0 > first, "{text}: more came");
+        // The script's variables are kept as after any run.
+        assert!(h.state().rt[&id].run.is_none(), "it's done");
+    }
+}

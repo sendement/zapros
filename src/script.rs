@@ -1905,6 +1905,11 @@ pub enum SqlEnd {
 /// Where the script's statements and queries run.
 pub trait Host {
     fn sql(&mut self, st: Stmt) -> SqlEnd;
+    /// The script's last step (nothing after it, no loop around it): a
+    /// host may leave its cursor open to read on from.
+    fn last_sql(&mut self, st: Stmt) -> SqlEnd {
+        self.sql(st)
+    }
     /// A query's whole answer (for a value).
     fn query(&mut self, sql: &str) -> Result<Table, String>;
     fn print(&mut self, text: String);
@@ -1959,13 +1964,38 @@ struct Run<'h> {
     d: Dialect,
     go_on: bool,
     idle: u64,
+    /// The statements it may end with (last_steps).
+    last: Vec<*const Stmt>,
 }
 
 pub fn run(prog: &Program, vars: &mut Vars, d: Dialect, go_on: bool, host: &mut dyn Host) -> Result<End, Mistake> {
-    let mut r = Run { host, d, go_on, idle: 0 };
+    let mut last = Vec::new();
+    last_steps(&prog.nodes, &mut last);
+    let mut r = Run { host, d, go_on, idle: 0, last };
     match r.block(&prog.nodes, vars)? {
         Flow::Stop(e) => Ok(e),
         _ => Ok(End::Done),
+    }
+}
+
+/// The statements a run can end with: the last step, if it's SQL, or
+/// those ending an IF's or MATCH's arms there (not in a loop).
+fn last_steps(nodes: &[Node], out: &mut Vec<*const Stmt>) {
+    match nodes.last() {
+        Some(Node::Sql(st)) => out.push(st as *const Stmt),
+        Some(Node::If { arms, other, .. }) => {
+            for (_, b) in arms {
+                last_steps(b, out);
+            }
+            last_steps(other, out);
+        }
+        Some(Node::Match { cases, other, .. }) => {
+            for (_, b) in cases {
+                last_steps(b, out);
+            }
+            last_steps(other, out);
+        }
+        _ => {}
     }
 }
 
@@ -1992,7 +2022,9 @@ impl Run<'_> {
             Node::Sql(st) => {
                 self.idle = 0;
                 let sql = put(&st.sql, vars, self.d).map_err(|msg| Mistake { line: 0, msg })?;
-                match self.host.sql(Stmt { sql, at: st.at }) {
+                let stmt = Stmt { sql, at: st.at };
+                let end = if self.last.contains(&(st as *const Stmt)) { self.host.last_sql(stmt) } else { self.host.sql(stmt) };
+                match end {
                     SqlEnd::Ok => {}
                     SqlEnd::Failed if self.go_on => {}
                     SqlEnd::Failed => return Ok(Flow::Stop(End::Failed)),

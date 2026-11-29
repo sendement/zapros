@@ -788,6 +788,8 @@ struct ScriptHost<'a> {
     stop: &'a std::sync::atomic::AtomicBool,
     index: usize,
     cancelled: bool,
+    /// The last statement, left to run as a plain one (its cursor kept).
+    last: Option<Stmt>,
 }
 
 impl ScriptHost<'_> {
@@ -834,6 +836,14 @@ impl crate::script::Host for ScriptHost<'_> {
         };
         (self.tell)(What::Result { run: self.run, index, at: st.at, sql: st.sql, outcome, took: t.elapsed() });
         end
+    }
+
+    fn last_sql(&mut self, st: Stmt) -> crate::script::SqlEnd {
+        if self.session.is_none() {
+            return crate::script::SqlEnd::Over;
+        }
+        self.last = Some(st);
+        crate::script::SqlEnd::Ok
     }
 
     fn query(&mut self, sql: &str) -> Result<Table, String> {
@@ -1099,16 +1109,25 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
                     }
                 }
                 let mut cancelled = false;
+                let mut last = None;
                 if ensure(&mut session) {
-                    let mut host = ScriptHost { session: &mut session, tell: &tell, run, limit, auto: &auto, stop: &stop, index: 0, cancelled: false };
+                    let mut host = ScriptHost { session: &mut session, tell: &tell, run, limit, auto: &auto, stop: &stop, index: 0, cancelled: false, last: None };
                     let end = crate::script::run(&prog, &mut vars, spec.kind.dialect(), go_on, &mut host);
                     cancelled = host.cancelled || stop.load(Ordering::Relaxed);
+                    last = host.last.take();
                     if let Err(m) = end {
                         tell(What::ScriptError { run, line: m.line, msg: m.msg });
+                        last = None;
                     }
                 }
                 if let Some(s) = scope {
                     scopes.lock().unwrap().entry(s).or_default().extend(vars.globals);
+                }
+                // Its last statement goes as a plain run, next: a result
+                // bigger than a batch keeps its cursor for more.
+                if let Some(st) = last.filter(|_| !cancelled) {
+                    stash = Some(Req::Run { run, stmts: vec![st], limit, go_on });
+                    continue;
                 }
                 if !auto.get() && let Some(s) = session.as_mut() {
                     tell(What::Tx { auto: false, pending: s.pending() });
