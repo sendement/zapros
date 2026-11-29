@@ -109,7 +109,7 @@ fn tables(src: &str, toks: &[Tok]) -> Vec<Named> {
 /// The statement's parts a name is seen in: each bracket, and each side of
 /// a UNION / INTERSECT / EXCEPT / MINUS in it, a part of its own. Per
 /// token its part, and per part the one around it.
-fn scopes(src: &str, toks: &[Tok]) -> (Vec<usize>, Vec<usize>) {
+pub(super) fn scopes(src: &str, toks: &[Tok]) -> (Vec<usize>, Vec<usize>) {
     let mut parent = vec![0usize];
     let mut stack = vec![0usize];
     let mut of = Vec::with_capacity(toks.len());

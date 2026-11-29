@@ -131,8 +131,9 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   it); its columns listed with types guessed for the database (integers,
   numbers with a comma or spaces, true / false, dates as ISO or
   dd.mm.yyyy, date and time, text as long as needed) — each taken or left,
-  renamed, its type picked or typed, NULL allowed; the table's name, its
-  key (ClickHouse: its ORDER BY) and indexes over fields picked in order.
+  renamed, its type picked or typed, NULL allowed; the table's name (it
+  and the columns bare, as the database folds them, or in quotes as typed),
+  its key (ClickHouse: its ORDER BY) and indexes over fields picked in order.
   The first rows and the SQL shown; then made and filled in batches with a
   progress bar and Stop. Failed or stopped, the table is dropped: none of
   it or all of it.

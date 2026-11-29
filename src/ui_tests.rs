@@ -2970,6 +2970,13 @@ fn table_made_from_a_file() {
     h.step();
     h.step();
     assert_eq!(h.state().import.as_ref().unwrap().indexes[0].cols, ["дата_продажи", "товар"]);
+    // Names bare, unless asked: quoted then.
+    assert!(!h.state().import.as_ref().unwrap().quotes.table);
+    h.get_by_label("колонки в кавычках").click();
+    h.step();
+    assert!(h.state().import.as_ref().unwrap().quotes.cols);
+    h.get_by_label("колонки в кавычках").click();
+    h.step();
     shot(&mut h, "import");
     let ddl = h.state().import.as_ref().unwrap().ddl();
     assert!(ddl[1].contains("(дата_продажи, товар)"), "{ddl:?}");

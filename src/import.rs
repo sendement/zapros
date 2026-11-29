@@ -399,18 +399,56 @@ pub fn table_name(kind: Kind, path: &Path) -> String {
     if n == "col_1" || n == "COL_1" { if kind == Kind::Oracle { "IMPORTED".into() } else { "imported".into() } } else { n }
 }
 
+/// How the names are written: in quotes, as typed (on), or bare where the
+/// database takes them so, its case folded (off).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quotes {
+    pub table: bool,
+    pub cols: bool,
+}
+
+impl Default for Quotes {
+    fn default() -> Self {
+        Quotes { table: true, cols: true }
+    }
+}
+
+/// A name in quotes as typed (`exact`), or bare when the database would
+/// take it so once its case is folded ("Orders" in PostgreSQL → orders).
+pub fn name_as(name: &str, kind: Kind, exact: bool) -> String {
+    let d = kind.dialect();
+    if exact {
+        return quote(name, d);
+    }
+    let folded = match kind {
+        Kind::Postgres => name.to_lowercase(),
+        Kind::Oracle => name.to_uppercase(),
+        _ => name.to_string(),
+    };
+    if quote(&folded, d) == folded { name.to_string() } else { quote(name, d) }
+}
+
+/// The table's name, with its schema, as it's written.
+pub fn table_ref(kind: Kind, schema: &str, table: &str, q: Quotes) -> String {
+    let n = name_as(table, kind, q.table);
+    if schema.is_empty() || kind == Kind::Sqlite { n } else { format!("{}.{n}", quote(schema, kind.dialect())) }
+}
+
 /// What it makes: the table (with its key), then its indexes.
-pub fn ddl(kind: Kind, schema: &str, table: &str, cols: &[Col], idx: &[IndexDef]) -> Vec<String> {
+pub fn ddl(kind: Kind, schema: &str, table: &str, cols: &[Col], idx: &[IndexDef], q: Quotes) -> Vec<String> {
     let d = kind.dialect();
     let t = TableDef { schema: schema.to_string(), name: table.to_string(), ..Default::default() };
-    let tn = crate::design::table_name(kind, &t);
+    let tn = table_ref(kind, schema, table, q);
     let on: Vec<&Col> = cols.iter().filter(|c| c.on).collect();
-    let pk: Vec<String> = on.iter().filter(|c| c.pk).map(|c| quote(&c.name, d)).collect();
+    let pk: Vec<String> = on.iter().filter(|c| c.pk).map(|c| name_as(&c.name, kind, q.cols)).collect();
     let specs: Vec<String> = on
         .iter()
         .map(|c| {
             let col = Column { name: c.name.clone(), ty: c.ty.clone(), nullable: c.nullable && !c.pk, ..Default::default() };
-            crate::design::col_spec(kind, &col)
+            let spec = crate::design::col_spec(kind, &col);
+            // (Its name as asked.)
+            let exact = quote(&c.name, d);
+            format!("{}{}", name_as(&c.name, kind, q.cols), &spec[exact.len()..])
         })
         .collect();
     let mut out = Vec::new();
@@ -426,7 +464,19 @@ pub fn ddl(kind: Kind, schema: &str, table: &str, cols: &[Col], idx: &[IndexDef]
         }
     }
     for x in idx.iter().filter(|x| !x.name.trim().is_empty() && !x.cols.trim().is_empty()) {
-        out.push(crate::design::create_index(kind, &t, x));
+        // (Bare names: the index's too, as the database folds it.)
+        let mut x = x.clone();
+        if !q.table && name_as(&x.name, kind, false) == x.name {
+            x.name = match kind {
+                Kind::Postgres => x.name.to_lowercase(),
+                Kind::Oracle => x.name.to_uppercase(),
+                _ => x.name,
+            };
+        }
+        let s = crate::design::create_index(kind, &t, &x);
+        // (On the table as named above.)
+        let exact = format!(" ON {} ", crate::design::table_name(kind, &t));
+        out.push(s.replacen(&exact, &format!(" ON {tn} "), 1));
     }
     out
 }
@@ -471,12 +521,10 @@ pub fn literal(kind: Kind, ty: &str, v: Option<&str>) -> String {
 }
 
 /// The rows as INSERTs, `per` rows each.
-pub fn inserts(kind: Kind, schema: &str, table: &str, cols: &[Col], rows: &[Vec<Option<String>>], per: usize) -> Vec<String> {
-    let d = kind.dialect();
-    let t = TableDef { schema: schema.to_string(), name: table.to_string(), ..Default::default() };
-    let tn = crate::design::table_name(kind, &t);
+pub fn inserts(kind: Kind, schema: &str, table: &str, cols: &[Col], rows: &[Vec<Option<String>>], per: usize, q: Quotes) -> Vec<String> {
+    let tn = table_ref(kind, schema, table, q);
     let on: Vec<&Col> = cols.iter().filter(|c| c.on).collect();
-    let names = on.iter().map(|c| quote(&c.name, d)).collect::<Vec<_>>().join(", ");
+    let names = on.iter().map(|c| name_as(&c.name, kind, q.cols)).collect::<Vec<_>>().join(", ");
     // (Dates as the file has them, "01.02.2024", go in as ISO.)
     let value = |c: &Col, v: Option<&str>| -> Option<String> {
         let v = v?;
@@ -591,16 +639,33 @@ mod tests {
             Col { from: 2, on: true, name: "name".into(), ty: "text".into(), nullable: true, pk: false, guess: Guess::Text(1) },
         ];
         let idx = vec![IndexDef { name: "t_name_ix".into(), cols: "name".into(), ..Default::default() }];
-        let s = ddl(Kind::Postgres, "public", "t", &cols, &idx);
+        let s = ddl(Kind::Postgres, "public", "t", &cols, &idx, Quotes::default());
         assert_eq!(s[0], "CREATE TABLE public.t (\n  id integer NOT NULL,\n  name text,\n  PRIMARY KEY (id)\n)");
         assert_eq!(s[1], "CREATE INDEX t_name_ix ON public.t (name)");
-        let ch = ddl(Kind::ClickHouse, "default", "t", &cols, &[]);
+        let ch = ddl(Kind::ClickHouse, "default", "t", &cols, &[], Quotes::default());
         assert!(ch[0].ends_with("ENGINE = MergeTree ORDER BY (id)"), "{}", ch[0]);
         assert!(ch[0].contains("name Nullable(text)") || ch[0].contains("Nullable("), "{}", ch[0]);
         let rows = vec![vec![Some("1".into()), Some("x".into()), Some("a".into())], vec![Some("2".into()), None, None]];
-        assert_eq!(inserts(Kind::Postgres, "public", "t", &cols, &rows, 500), ["INSERT INTO public.t (id, name) VALUES\n  (1, 'a'),\n  (2, NULL)"]);
-        let o = inserts(Kind::Oracle, "SHOP", "T", &cols, &rows, 1);
+        assert_eq!(inserts(Kind::Postgres, "public", "t", &cols, &rows, 500, Quotes::default()), ["INSERT INTO public.t (id, name) VALUES\n  (1, 'a'),\n  (2, NULL)"]);
+        let o = inserts(Kind::Oracle, "SHOP", "T", &cols, &rows, 1, Quotes::default());
         assert_eq!(o.len(), 2);
         assert!(o[0].starts_with("INSERT ALL\n  INTO \"SHOP\".\"T\"") || o[0].starts_with("INSERT ALL\n  INTO SHOP.T"), "{}", o[0]);
+    }
+
+    #[test]
+    fn names_bare_when_asked() {
+        let cols = vec![Col { from: 0, on: true, name: "OrderId".into(), ty: "integer".into(), nullable: false, pk: true, guess: Guess::Int }, Col { from: 1, on: true, name: "my col".into(), ty: "text".into(), nullable: true, pk: false, guess: Guess::Text(1) }];
+        let idx = vec![IndexDef { name: "Orders_ix1".into(), cols: "OrderId".into(), ..Default::default() }];
+        let exact = ddl(Kind::Postgres, "public", "Orders", &cols, &idx, Quotes::default());
+        assert!(exact[0].starts_with("CREATE TABLE public.\"Orders\" (\n  \"OrderId\" integer"), "{}", exact[0]);
+        let bare = Quotes { table: false, cols: false };
+        let s = ddl(Kind::Postgres, "public", "Orders", &cols, &idx, bare);
+        // (A name the database can't take bare keeps its quotes.)
+        assert_eq!(s[0], "CREATE TABLE public.Orders (\n  OrderId integer NOT NULL,\n  \"my col\" text,\n  PRIMARY KEY (OrderId)\n)");
+        assert_eq!(s[1], "CREATE INDEX orders_ix1 ON public.Orders (OrderId)");
+        assert_eq!(inserts(Kind::Postgres, "public", "Orders", &cols, &[vec![Some("1".into()), None]], 9, bare), ["INSERT INTO public.Orders (OrderId, \"my col\") VALUES\n  (1, NULL)"]);
+        assert_eq!(table_ref(Kind::Oracle, "", "orders", bare), "orders");
+        assert_eq!(table_ref(Kind::Oracle, "", "orders", Quotes::default()), "\"orders\"");
+        assert_eq!(table_ref(Kind::Postgres, "", "select", bare), "\"select\"");
     }
 }

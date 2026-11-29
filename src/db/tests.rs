@@ -773,7 +773,7 @@ fn import_on_real_servers() {
         let t = crate::design::TableDef { schema: schema.clone(), name: table.into(), ..Default::default() };
         let tn = crate::design::table_name(kind, &t);
         let _ = s.run_limit(&format!("drop table {tn}"), 0, &mut |_| {});
-        for sql in import::ddl(kind, &schema, table, &cols, &idx).iter().chain(import::inserts(kind, &schema, table, &cols, &data.rows, import::batch(kind)).iter()) {
+        for sql in import::ddl(kind, &schema, table, &cols, &idx, import::Quotes::default()).iter().chain(import::inserts(kind, &schema, table, &cols, &data.rows, import::batch(kind), import::Quotes::default()).iter()) {
             s.run_limit(sql, 0, &mut |_| {}).unwrap_or_else(|e| panic!("{kind:?} {types:?}: {}\n{}", e.message, crate::app::head(sql, 600)));
         }
         if kind.transactions() {

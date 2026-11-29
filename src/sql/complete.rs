@@ -105,6 +105,54 @@ fn ident_text(src: &str, t: &Tok) -> Option<String> {
 /// Tables named in a statement (FROM, JOIN, UPDATE, INTO; FROM a, b).
 pub fn scope(src: &str, d: Dialect) -> Vec<Ref> {
     let toks: Vec<Tok> = lex::lex(src, d).into_iter().filter(|t| !t.trivia()).collect();
+    let (of, _) = super::follow::scopes(src, &toks);
+    scoped(src, &toks, &of).into_iter().map(|(r, _)| r).collect()
+}
+
+/// The part of a statement (see follow::scopes) right after its tokens
+/// before `at`.
+fn part_at(toks: &[Tok], of: &[usize], parent: &[usize], at: usize) -> usize {
+    match toks.iter().rposition(|t| t.end <= at) {
+        Some(k) if toks[k].kind == Tk::Close => parent[of[k]],
+        Some(k) => of[k],
+        None => 0,
+    }
+}
+
+/// A part and those around it, the nearest first.
+fn chain(parent: &[usize], mut p: usize) -> Vec<usize> {
+    let mut out = vec![p];
+    while p != 0 {
+        p = parent[p];
+        out.push(p);
+    }
+    out
+}
+
+/// What's seen from `at`: the tables named in its query and those around
+/// it (the nearest first), its CTEs and subqueries (an alias given twice:
+/// the one of the nearest query).
+struct Seen {
+    refs: Vec<Ref>,
+    made: Vec<(Relation, bool)>,
+}
+
+fn seen(src: &str, at: usize, d: Dialect, bases: &[&[Relation]]) -> Seen {
+    let toks: Vec<Tok> = lex::lex(src, d).into_iter().filter(|t| !t.trivia()).collect();
+    let (of, parent) = super::follow::scopes(src, &toks);
+    let ch = chain(&parent, part_at(&toks, &of, &parent, at));
+    let rank = |p: usize| ch.iter().position(|&c| c == p);
+    let mut refs: Vec<(usize, Ref)> = scoped(src, &toks, &of).into_iter().filter_map(|(r, p)| Some((rank(p)?, r))).collect();
+    refs.sort_by_key(|(k, _)| *k);
+    let mut made: Vec<(usize, Relation, bool)> = derived_parts(src, &toks, &of, d, bases).into_iter().map(|(r, cte, p)| (rank(p).unwrap_or(usize::MAX), r, cte)).collect();
+    // (Stable: of two at one level, the later one, as before.)
+    made.reverse();
+    made.sort_by_key(|(k, _, _)| *k);
+    Seen { refs: refs.into_iter().map(|(_, r)| r).collect(), made: made.into_iter().map(|(_, r, c)| (r, c)).collect() }
+}
+
+/// The tables named, each with the part it's named in.
+fn scoped(src: &str, toks: &[Tok], of: &[usize]) -> Vec<(Ref, usize)> {
     let up = |k: usize| toks.get(k).filter(|t| matches!(t.kind, Tk::Keyword | Tk::Word)).map(|t| t.text(src).to_ascii_uppercase()).unwrap_or_default();
     let mut out = Vec::new();
     let mut in_from = false;
@@ -134,9 +182,9 @@ pub fn scope(src: &str, d: Dialect) -> Vec<Ref> {
         }
         // A subquery: known by its alias.
         if toks.get(j).is_some_and(|t| t.kind == Tk::Open) && w != "INTO" {
-            let Some(c) = close_of(&toks, j) else { continue };
-            if let Some(alias) = alias_after(src, &toks, c + 1) {
-                out.push(Ref { alias: alias.clone(), schema: None, table: alias });
+            let Some(c) = close_of(toks, j) else { continue };
+            if let Some(alias) = alias_after(src, toks, c + 1) {
+                out.push((Ref { alias: alias.clone(), schema: None, table: alias }, of[k]));
             }
             continue;
         }
@@ -159,7 +207,7 @@ pub fn scope(src: &str, d: Dialect) -> Vec<Ref> {
             a += 1;
         }
         let alias = toks.get(a).filter(|t| t.kind == Tk::Word || t.kind == Tk::Quoted).and_then(|t| ident_text(src, t)).unwrap_or_else(|| table.clone());
-        out.push(Ref { alias, schema, table });
+        out.push((Ref { alias, schema, table }, of[k]));
     }
     out
 }
@@ -210,10 +258,22 @@ fn alias_after(src: &str, toks: &[Tok], mut k: usize) -> Option<String> {
 /// Those inside come first, so a `*` over one is known to those around.
 pub fn derived(src: &str, d: Dialect, bases: &[&[Relation]]) -> Vec<(Relation, bool)> {
     let toks: Vec<Tok> = lex::lex(src, d).into_iter().filter(|t| !t.trivia()).collect();
+    let (of, _) = super::follow::scopes(src, &toks);
+    let mut out: Vec<(Relation, bool)> = Vec::new();
+    for (r, cte, _) in derived_parts(src, &toks, &of, d, bases) {
+        out.retain(|(o, _)| !o.name.eq_ignore_ascii_case(&r.name));
+        out.push((r, cte));
+    }
+    out
+}
+
+/// The same, each with the part it's seen in (a name given twice kept
+/// twice).
+fn derived_parts(src: &str, toks: &[Tok], of: &[usize], d: Dialect, bases: &[&[Relation]]) -> Vec<(Relation, bool, usize)> {
     let word = |k: usize, w: &str| toks.get(k).is_some_and(|t| matches!(t.kind, Tk::Word | Tk::Keyword) && t.text(src).eq_ignore_ascii_case(w));
     let starts_query = |k: usize| word(k, "SELECT") || word(k, "WITH");
     // (Where its body opens, its name, its own column names, a CTE.)
-    let mut found: Vec<(usize, usize, String, Vec<String>, bool)> = Vec::new();
+    let mut found: Vec<(usize, usize, String, Vec<String>, bool, usize)> = Vec::new();
     for w in 0..toks.len() {
         if word(w, "WITH") {
             let mut k = w + 1;
@@ -242,8 +302,8 @@ pub fn derived(src: &str, d: Dialect, bases: &[&[Relation]]) -> Vec<(Relation, b
                 if !toks.get(k).is_some_and(|t| t.kind == Tk::Open) {
                     break;
                 }
-                let Some(c) = close_of(&toks, k) else { break };
-                found.push((k, c, name, names, true));
+                let Some(c) = close_of(toks, k) else { break };
+                found.push((k, c, name, names, true, of[w]));
                 k = c + 1;
                 if toks.get(k).is_some_and(|t| t.kind == Tk::Comma) {
                     k += 1;
@@ -283,15 +343,20 @@ pub fn derived(src: &str, d: Dialect, bases: &[&[Relation]]) -> Vec<(Relation, b
                     }
                 }
                 let _ = k;
-                found.push((w, c, alias, names, false));
+                found.push((w, c, alias, names, false, of[c + 1]));
             }
         }
     }
     found.sort_by_key(|f| f.1);
-    let mut out: Vec<(Relation, bool)> = Vec::new();
-    for (o, c, name, names, cte) in found {
+    // (Made so far, where its body opens and closes.)
+    let mut out: Vec<(Relation, bool, usize, usize, usize)> = Vec::new();
+    for (o, c, name, names, cte, part) in found {
         let body = &src[toks[o].end..toks[c].start];
-        let made: Vec<Relation> = out.iter().map(|(r, _)| r.clone()).collect();
+        // Those inside it first, its own level's (the outer ones of them)
+        // before deeper ones; then the rest, the latest first.
+        let mut inside: Vec<&(Relation, bool, usize, usize, usize)> = out.iter().filter(|x| o < x.2 && x.3 < c).collect();
+        inside.sort_by_key(|x| std::cmp::Reverse(x.3));
+        let made: Vec<Relation> = inside.iter().copied().chain(out.iter().rev().filter(|x| !(o < x.2 && x.3 < c))).map(|x| x.0.clone()).collect();
         let mut cols = out_cols(body, d, &made, bases);
         // Its own names over what the select gives (as many as there are).
         for (k, n) in names.into_iter().enumerate() {
@@ -301,10 +366,9 @@ pub fn derived(src: &str, d: Dialect, bases: &[&[Relation]]) -> Vec<(Relation, b
             }
         }
         // (Recursive CTEs: their columns as of the first branch only.)
-        out.retain(|(r, _)| !r.name.eq_ignore_ascii_case(&name));
-        out.push((Relation { schema: String::new(), name, cols, qualify: false, written: true }, cte));
+        out.push((Relation { schema: String::new(), name, cols, qualify: false, written: true }, cte, o, c, part));
     }
-    out
+    out.into_iter().map(|(r, cte, _, _, p)| (r, cte, p)).collect()
 }
 
 /// The columns a query gives: its first SELECT's list (names as given,
@@ -369,7 +433,9 @@ fn out_cols_of(body: &str, d: Dialect, made: &[Relation], bases: &[&[Relation]],
     if from < end {
         items.push(&toks[from..end]);
     }
-    let refs = scope(body, d);
+    // (The query's own tables, not those of a subquery in it.)
+    let (of, _) = super::follow::scopes(body, &toks);
+    let refs: Vec<Ref> = scoped(body, &toks, &of).into_iter().filter(|(_, p)| *p == 0).map(|(r, _)| r).collect();
     let look = |r: &Ref| find(made, r).or_else(|| bases.iter().find_map(|b| find(b, r)));
     let typed = |alias: Option<&str>, col: &str| -> String {
         refs.iter()
@@ -406,7 +472,7 @@ fn out_cols_of(body: &str, d: Dialect, made: &[Relation], bases: &[&[Relation]],
         let dotted = prev.is_some_and(|p| p.kind == Tk::Dot);
         let as_ = prev.is_some_and(|p| up(p) == "AS");
         // `expr alias`: a name after something that ends an expression.
-        let bare = matches!(last.kind, Tk::Word | Tk::Quoted) && prev.is_some_and(|p| matches!(p.kind, Tk::Close | Tk::Word | Tk::Quoted | Tk::Number | Tk::Str));
+        let bare = matches!(last.kind, Tk::Word | Tk::Quoted) && prev.is_some_and(|p| ends_expr(body, p));
         if !(plain || dotted || as_ || bare) {
             if exprs {
                 out.push((as_written(), String::new()));
@@ -464,6 +530,12 @@ fn clause_here(src: &str, before: &[Tok]) -> (String, Option<usize>) {
     (clause, select)
 }
 
+/// A token an expression can end with, so a name after it is its alias:
+/// a name, a literal, a bracket, NULL / TRUE / FALSE, a CASE's END.
+pub fn ends_expr(src: &str, t: &Tok) -> bool {
+    matches!(t.kind, Tk::Close | Tk::Word | Tk::Quoted | Tk::Number | Tk::Str) || (t.kind == Tk::Keyword && matches!(t.text(src).to_ascii_uppercase().as_str(), "NULL" | "TRUE" | "FALSE" | "END"))
+}
+
 /// A SELECT list's items (from the token after SELECT): (expression,
 /// alias, an aggregate in it). `*` and `t.*` left out.
 fn select_items(src: &str, toks: &[Tok]) -> Vec<(String, Option<String>, bool)> {
@@ -505,7 +577,7 @@ fn select_items(src: &str, toks: &[Tok]) -> Vec<(String, Option<String>, bool)> 
         }
         let prev = it.len().checked_sub(2).map(|k| &it[k]);
         let as_ = prev.is_some_and(|p| up(p) == "AS");
-        let bare = it.len() > 1 && matches!(last.kind, Tk::Word | Tk::Quoted) && prev.is_some_and(|p| matches!(p.kind, Tk::Close | Tk::Word | Tk::Quoted | Tk::Number | Tk::Str)) && !prev.is_some_and(|p| p.kind == Tk::Dot);
+        let bare = it.len() > 1 && matches!(last.kind, Tk::Word | Tk::Quoted) && prev.is_some_and(|p| ends_expr(src, p)) && !prev.is_some_and(|p| p.kind == Tk::Dot);
         let (expr, alias) = if as_ && it.len() > 2 {
             (&it[..it.len() - 2], ident_text(src, last))
         } else if bare {
@@ -647,7 +719,7 @@ pub fn star_at(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Rela
     }
     let body = String::from_utf8_lossy(&body).into_owned();
     let refs = scope(&body, d);
-    let made: Vec<Relation> = derived(stmt_text, d, &[lent, rels]).into_iter().map(|(r, _)| r).collect();
+    let made: Vec<Relation> = seen(stmt_text, rel_at, d, &[lent, rels]).made.into_iter().map(|(r, _)| r).collect();
     let look = |r: &Ref| find(&made, r).or_else(|| find(lent, r)).or_else(|| find(rels, r));
     let mut cols = Vec::new();
     let mut tables = 0;
@@ -754,12 +826,13 @@ fn ghost_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
         // After ON: the join's condition.
         if guess.is_none() && prev == "ON" {
             let stmt_text = &src[stmt.start..stmt.end.max(at)];
-            let refs = scope(stmt_text, d);
-            let made: Vec<Relation> = derived(stmt_text, d, &[lent, rels]).into_iter().map(|(r, _)| r).collect();
+            let Seen { refs, made } = seen(stmt_text, start - stmt.start, d, &[lent, rels]);
+            let made: Vec<Relation> = made.into_iter().map(|(r, _)| r).collect();
             let look = |r: &Ref| find(&made, r).or_else(|| find(lent, r)).or_else(|| find(rels, r));
-            // (Only the tables joined so far.)
-            let n = scope(head, d).len();
-            guess = join_guesses(look, &refs[..n.min(refs.len())], d).into_iter().next().map(|i| i.insert);
+            // (Only the tables joined so far, of this query.)
+            let so_far = scope(head, d);
+            let refs: Vec<Ref> = refs.into_iter().filter(|r| so_far.contains(r)).collect();
+            guess = join_guesses(look, &refs, d).into_iter().next().map(|i| i.insert);
         }
     }
     let g = guess?;
@@ -1193,9 +1266,8 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
         return Some(Hints { range: start..at, items: params });
     }
     let stmt_text = &src[stmt.start..stmt.end.max(at)];
-    let refs = scope(stmt_text, d);
     // Its own CTEs and subqueries, then what's lent, then the database's.
-    let made: Vec<(Relation, bool)> = derived(stmt_text, d, &[lent, rels]);
+    let Seen { refs, made } = seen(stmt_text, start - stmt.start, d, &[lent, rels]);
     let own: Vec<Relation> = made.iter().map(|(r, _)| r.clone()).collect();
     let look = |r: &Ref| find(&own, r).or_else(|| find(lent, r)).or_else(|| find(rels, r));
     let ctes = || made.iter().filter(|(_, c)| *c).map(|(r, _)| r).chain(lent).map(|r| Item { label: r.name.clone(), insert: quote(&r.name, d), kind: Kind::Table, detail: format!("WITH · {}", r.cols.len()) });
@@ -1387,6 +1459,34 @@ mod tests {
         let src = "select x.* from (select * from orders) x";
         let (_, c, _) = star_at(src, src.find('*').unwrap(), Dialect::Oracle, &ora, &[]).unwrap();
         assert_eq!(c.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["CUSTOMER_ID", "TOTAL"]);
+    }
+
+    #[test]
+    fn one_alias_at_two_levels() {
+        let cols = |src: &str, at: &str| -> Vec<String> { labels_at(src, at, &[]).into_iter().map(|x| x.0).collect() };
+        // "s" inside and "s" around it: each level its own.
+        let src = "select s. from (select s.total, s.user_id from (select * from orders) s where s.) s";
+        assert_eq!(cols(src, "where s."), ["id", "user_id", "total"]);
+        assert_eq!(cols(src, "select s."), ["total", "user_id"]);
+        // A table's alias the same way: "t" users outside, orders inside.
+        let src = "select t. from users t where t.id in (select t. from orders t)";
+        assert_eq!(cols(src, "select t."), ["id", "name"]);
+        assert_eq!(cols(src, "(select t."), ["id", "user_id", "total"]);
+        // A correlated subquery still sees the query around it.
+        let src = "select * from users u where exists (select 1 from orders o where o.user_id = u.)";
+        assert_eq!(cols(src, "= u."), ["id", "name"]);
+        // Unfinished: inside a bracket not yet closed.
+        let src = "select * from (select x. from (select name from users) x";
+        assert_eq!(cols(src, "select x."), ["name"]);
+    }
+
+    #[test]
+    fn alias_after_null() {
+        let ora = vec![Relation { schema: "SHOP".into(), name: "ORDERS".into(), cols: vec![("ID".into(), "NUMBER".into())], qualify: false, written: false }];
+        let src = "select s. from (select id, null note, 1 one, case when 1 = 1 then 2 end two, true yes from orders) s";
+        let h = hints(src, src.find("s.").unwrap() + 2, Dialect::Oracle, &ora, &[], &[], Case::Upper, true, false).unwrap();
+        let cols: Vec<&str> = h.items.iter().filter(|i| i.kind == Kind::Column).map(|i| i.label.as_str()).collect();
+        assert_eq!(cols, ["id", "note", "one", "two", "yes"]);
     }
 
     #[test]

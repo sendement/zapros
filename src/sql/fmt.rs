@@ -1001,15 +1001,18 @@ fn format_plain(src: &str, d: Dialect, o: Options, scripted: bool) -> String {
         let toks = lex::lex(st, d);
         let verbatim = super::is_plsql_block(st, d) || toks.iter().any(|t| t.kind == Tk::Str && t.text(st).starts_with('$')) || toks.iter().any(|t| t.open);
         let pad = " ".repeat(depth * ind);
-        let laid = if verbatim {
+        // Unfinished, or laid out it'd say something else: as written,
+        // only cased.
+        let laid = (!verbatim).then(|| if unfinished(st, &toks) { None } else { Some(cased(st, &format_one(st, d), d, o)).filter(|f| same_words(st, f, d)) });
+        let laid = if let Some(f) = laid {
+            f.unwrap_or_else(|| words_cased(st.trim(), d, o))
+        } else {
             // Its lines as written, less its first line's indent.
             let ls = src[..r.start].rfind('\n').map_or(0, |k| k + 1);
             let had = &src[ls..r.start];
             let had = &had[..had.len() - had.trim_start().len()];
             let body = st.trim();
             if scripted && !had.is_empty() { body.lines().enumerate().map(|(k, l)| if k > 0 { l.strip_prefix(had).unwrap_or(l) } else { l }).collect::<Vec<_>>().join("\n") } else { body.to_string() }
-        } else {
-            cased(st, &format_one(st, d), d, o)
         };
         s += &if scripted { pad_lines(&laid, &pad, d) } else { laid };
         if d == Dialect::Oracle && (src[r.end..].trim_start().starts_with('/') || super::is_plsql_block(st, d)) {
@@ -1031,6 +1034,66 @@ fn format_plain(src: &str, d: Dialect, o: Options, scripted: bool) -> String {
         s.push('\n');
     }
     if o.embedded { super::embed::format_strings(&s, d, o, 0) } else { s }
+}
+
+/// A statement still being written: a bracket not closed (or closed with
+/// none open), a CASE with no END. Laid out, it'd get what it lacks made
+/// up, the rest pulled into it: it stays as written.
+fn unfinished(st: &str, toks: &[lex::Tok]) -> bool {
+    let code: Vec<&lex::Tok> = toks.iter().filter(|t| !t.trivia()).collect();
+    let mut depth = 0i32;
+    let mut cases = 0i32;
+    for (k, t) in code.iter().enumerate() {
+        match t.kind {
+            Tk::Open => depth += 1,
+            Tk::Close => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            Tk::Keyword => match t.text(st).to_ascii_uppercase().as_str() {
+                "CASE" if !code.get(k.wrapping_sub(1)).is_some_and(|p| p.text(st).eq_ignore_ascii_case("END")) => cases += 1,
+                "END" if !code.get(k + 1).is_some_and(|n| matches!(n.text(st).to_ascii_uppercase().as_str(), "IF" | "LOOP")) => cases -= 1,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    depth != 0 || cases > 0
+}
+
+/// Only its keywords (and built-in functions) put in the case asked for.
+fn words_cased(st: &str, d: Dialect, o: Options) -> String {
+    let funcs = super::functions(d);
+    let toks = lex::lex(st, d);
+    let mut out = String::with_capacity(st.len());
+    for (k, t) in toks.iter().enumerate() {
+        let x = t.text(st);
+        let call = t.kind == Tk::Word && d != Dialect::ClickHouse && toks.get(k + 1).is_some_and(|n| n.kind == Tk::Open) && funcs.iter().any(|f| f.eq_ignore_ascii_case(x));
+        out += &match t.kind {
+            Tk::Keyword => o.keywords.apply(x),
+            _ if call => o.functions.apply(x),
+            _ => x.to_string(),
+        };
+    }
+    out
+}
+
+/// Two texts of one statement with the same words and signs in the same
+/// order (case, quotes and spaces aside, a ";" at the end aside).
+fn same_words(a: &str, b: &str, d: Dialect) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        lex::lex(s, d)
+            .into_iter()
+            .filter(|t| !t.trivia() && t.kind != Tk::Semi)
+            .map(|t| {
+                let x = t.text(s);
+                if t.kind == Tk::Quoted { super::unquote(x).to_lowercase() } else if t.kind == Tk::Str { x.to_string() } else { x.to_lowercase() }
+            })
+            .collect()
+    };
+    words(a) == words(b)
 }
 
 /// Keywords and functions in the case asked for ("as is": as in `orig`).
@@ -1610,5 +1673,29 @@ mod name_tests {
         assert_eq!(ch, "SELECT E.userId AS u\n     , count() AS N\n  FROM db.events E\n WHERE u > 0\n GROUP BY u\n ORDER BY N");
         // Quoted names stay.
         assert!(format("select \"Id\" from \"Orders\"", Dialect::Postgres, up).contains("\"Id\""));
+    }
+}
+#[cfg(test)]
+mod unfinished_tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_left_as_written() {
+        let o = Options::default();
+        let f = |s: &str| format(s, Dialect::Oracle, o);
+        // A bracket or a CASE not closed: nothing made up, nothing pulled in.
+        assert_eq!(f("select a, coalesce(b, from t where x = 1"), "SELECT a, COALESCE(b, FROM t WHERE x = 1");
+        assert_eq!(f("select case when a = 1 then 'x' from t where y = 2"), "SELECT CASE WHEN a = 1 THEN 'x' FROM t WHERE y = 2");
+        assert_eq!(f("select * from t where x in (1, 2"), "SELECT * FROM t WHERE x IN (1, 2");
+        // The others around it laid out as usual.
+        assert_eq!(f("select 1 from dual;\nselect nvl(x from t;\nselect 2 from dual"), "SELECT 1\n  FROM DUAL;\n\nSELECT NVL(x FROM t;\n\nSELECT 2\n  FROM DUAL");
+        // A paste elsewhere in an unfinished statement: it stays put.
+        let src = "select a, case when b > 1 then 'big' from t where c = 1";
+        let at = src.find("where").unwrap();
+        let pasted = format!("{}d = 2 and {}", &src[..at + 6], &src[at + 6..]);
+        let r = reformat(&pasted, Dialect::Oracle, o, at + 6..at + 16, at + 16);
+        assert!(r.as_ref().is_none_or(|(t, _)| !t.contains("END") && t.to_lowercase() == pasted.to_lowercase()), "{r:?}");
+        // Finished: laid out.
+        assert_eq!(f("select case when a then 1 end x from t"), "SELECT CASE WHEN a THEN 1 END x\n  FROM t");
     }
 }

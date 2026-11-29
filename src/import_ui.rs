@@ -12,7 +12,6 @@ use crate::db::{Kind, Req};
 use crate::design::IndexDef;
 use crate::i18n::t;
 use crate::import::{self, Col, Data, ReadOpts};
-use crate::sql::complete::quote;
 
 /// The key its worker events come under.
 pub const KEY: &str = "import";
@@ -48,6 +47,8 @@ pub struct ImportDlg {
     pub cols: Vec<Col>,
     pub table: String,
     pub indexes: Vec<Ix>,
+    /// The names in quotes as typed, or bare.
+    pub quotes: import::Quotes,
     pub stage: Stage,
     /// The picker's open (no file yet, or asked).
     pub browsing: bool,
@@ -69,6 +70,7 @@ impl ImportDlg {
             cols: Vec::new(),
             table: String::new(),
             indexes: Vec::new(),
+            quotes: import::Quotes { table: false, cols: false },
             stage: Stage::Shape,
             browsing: true,
         }
@@ -135,16 +137,15 @@ impl ImportDlg {
     }
 
     pub fn index_defs(&self) -> Vec<IndexDef> {
-        let d = self.kind.dialect();
         self.indexes
             .iter()
             .filter(|x| !x.cols.is_empty())
-            .map(|x| IndexDef { name: x.name.clone(), cols: x.cols.iter().map(|c| quote(c, d)).collect::<Vec<_>>().join(", "), unique: x.unique && self.kind != Kind::ClickHouse, ..Default::default() })
+            .map(|x| IndexDef { name: x.name.clone(), cols: x.cols.iter().map(|c| import::name_as(c, self.kind, self.quotes.cols)).collect::<Vec<_>>().join(", "), unique: x.unique && self.kind != Kind::ClickHouse, ..Default::default() })
             .collect()
     }
 
     pub fn ddl(&self) -> Vec<String> {
-        import::ddl(self.kind, &self.schema, &self.table, &self.cols, &self.index_defs())
+        import::ddl(self.kind, &self.schema, &self.table, &self.cols, &self.index_defs(), self.quotes)
     }
 
     fn rows(&self) -> &[Vec<Option<String>>] {
@@ -181,13 +182,17 @@ impl ImportDlg {
         None
     }
 
+    /// The table as it's written.
+    pub fn table_ref(&self) -> String {
+        import::table_ref(self.kind, &self.schema, &self.table, self.quotes)
+    }
+
     /// Off it goes to the connection's worker.
     pub fn start(&mut self, app: &App) {
         let Some(l) = app.live.get(&self.conn) else { return };
         let make = self.ddl();
-        let rows = import::inserts(self.kind, &self.schema, &self.table, &self.cols, self.rows(), import::batch(self.kind));
-        let t = crate::design::TableDef { schema: self.schema.clone(), name: self.table.clone(), ..Default::default() };
-        let undo = format!("DROP TABLE {}", crate::design::table_name(self.kind, &t));
+        let rows = import::inserts(self.kind, &self.schema, &self.table, &self.cols, self.rows(), import::batch(self.kind), self.quotes);
+        let undo = format!("DROP TABLE {}", self.table_ref());
         self.stage = Stage::Running { done: 0, total: rows.len() };
         l.meta.send(Req::Import { key: KEY.into(), make, rows, undo });
     }
@@ -490,6 +495,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.label(RichText::new(format!("{}.", d.schema)).weak());
                     }
                     ui.add(egui::TextEdit::singleline(&mut d.table).desired_width(260.0));
+                    let tip = t("В кавычках имя остаётся как набрано (с регистром); без них — как его сложит база, кавычки только там, где без них нельзя", "Quoted, a name stays as typed (its case kept); bare, as the database folds it, quoted only where it must be");
+                    ui.checkbox(&mut d.quotes.table, t("в кавычках", "quoted")).on_hover_text(tip);
+                    ui.checkbox(&mut d.quotes.cols, t("колонки в кавычках", "columns quoted")).on_hover_text(tip);
                 });
                 columns_ui(ui, &mut d);
                 ui.separator();
@@ -499,7 +507,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 egui::CollapsingHeader::new(t("Первые строки", "First rows")).id_salt("import-rows").default_open(true).show(ui, |ui| preview(ui, &d));
                 egui::CollapsingHeader::new("SQL").id_salt("import-sql").show(ui, |ui| {
                     let mut s = crate::design::script(d.kind, &d.ddl());
-                    if let Some(first) = import::inserts(d.kind, &d.schema, &d.table, &d.cols, &d.rows()[..d.rows().len().min(3)], 3).first() {
+                    if let Some(first) = import::inserts(d.kind, &d.schema, &d.table, &d.cols, &d.rows()[..d.rows().len().min(3)], 3, d.quotes).first() {
                         s += &format!("{first};\n-- …");
                     }
                     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
@@ -555,8 +563,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         d.start(app);
     }
     if open_table {
-        let tbl = crate::design::TableDef { schema: d.schema.clone(), name: d.table.clone(), ..Default::default() };
-        let q = crate::design::table_name(d.kind, &tbl);
+        let q = d.table_ref();
         let sql = match d.kind {
             Kind::Oracle => format!("SELECT *\n  FROM {q}\n FETCH FIRST 200 ROWS ONLY"),
             _ => format!("SELECT *\n  FROM {q}\n LIMIT 200"),

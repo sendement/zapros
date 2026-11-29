@@ -139,8 +139,7 @@ fn statement(src: &str, code: &[(usize, Tok)], out: &mut Vec<(usize, Alias)>) {
             Tk::Word | Tk::Quoted if here == "SELECT" && k > 0 => {
                 // An alias with no AS: right after an expression's end, then
                 // a comma, FROM or the end.
-                let prev = code[k - 1].1.kind;
-                let ends = matches!(prev, Tk::Word | Tk::Quoted | Tk::Number | Tk::Str | Tk::Close) || (prev == Tk::Keyword && upper(src, &code[k - 1].1) == "END");
+                let ends = super::complete::ends_expr(src, &code[k - 1].1);
                 let then = code.get(k + 1).is_none_or(|c| matches!(c.1.kind, Tk::Comma | Tk::Close) || (c.1.kind == Tk::Keyword && matches!(upper(src, &c.1).as_str(), "FROM" | "INTO")));
                 if ends && then {
                     columns.push((k, name(src, &code[k].1)));
@@ -255,6 +254,8 @@ mod tests {
             .map(|x| x.0)
             .collect();
         assert_eq!(s, ["shop", "shop", "zapros", "s2", "app"]);
+        // An alias right after NULL, TRUE or a CASE's END.
+        assert_eq!(found("select null note, true yes, case when x then 1 end two from t"), vec![("note".into(), Column), ("yes".into(), Column), ("two".into(), Column)]);
         // Statements apart: an alias of one isn't the next one's.
         assert_eq!(found("select 1 from t a; select a.x from b").len(), 1);
     }
