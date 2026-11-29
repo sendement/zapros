@@ -1138,9 +1138,11 @@ fn directive_query(src: &str, at: usize) -> Option<Range<usize>> {
         .into_iter()
         .find(|(r, p)| *p == crate::script::Paint::Query && base + r.start <= at && at <= base + r.end)
         .map(|(r, _)| base + r.start..base + r.end);
-    // A query being started: "(sel".
+    // A query being started: "(sel", "'sel" (a string still open).
     found.or_else(|| {
-        let open = src[base..at].rfind('(')? + base + 1;
+        let line = &src[base..at];
+        let quote = line.rfind(['\'', '"']).filter(|&k| line[..k].matches(line[k..].chars().next().unwrap()).count() % 2 == 0);
+        let open = line.rfind('(').max(quote)? + base + 1;
         let w = src[open..at].trim_start().to_ascii_lowercase();
         (!w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic()) && ("select".starts_with(&w) || "with".starts_with(&w))).then(|| open..at)
     })
@@ -1621,6 +1623,15 @@ mod tests {
         // Variables in the directive, and after & in the SQL.
         let (_, labels, _) = h("-- @set shard = 1\n-- @if sh‸").unwrap();
         assert_eq!(labels, ["shard"]);
+        // A query in a directive's string: its own hints, started or not.
+        let users = vec![Relation { schema: "default".into(), name: "users".into(), cols: vec![("id".into(), "UInt64".into()), ("name".into(), "String".into())], qualify: false, written: false }];
+        let hs = |src: &str| {
+            let at = src.find('‸').unwrap();
+            let src = src.replace('‸', "");
+            hints(&src, at, Dialect::ClickHouse, &users, &[], &[], Case::Upper, true, false).map(|h| h.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>()).unwrap_or_default()
+        };
+        assert_eq!(hs("-- @set q = 'select u.‸ from users u'")[..2], ["id", "name"]);
+        assert!(hs("-- @set q = 'sel‸").iter().any(|l| l == "SELECT"), "{:?}", hs("-- @set q = 'sel‸"));
         let (r, labels, _) = h("-- @set shard = 1\nselect * from ev_&sh‸").unwrap();
         assert_eq!((r, labels), (36..38, vec!["shard".to_string()]));
         let (_, labels, _) = h("-- @for d in 1..3 step 1 ‸").map(|x| x).unwrap_or_default();

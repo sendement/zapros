@@ -435,6 +435,8 @@ pub enum Expr {
     List(Vec<Expr>),
     Dict(Vec<(String, Expr)>),
     Template(Vec<Piece>),
+    /// A string with `&x` / `&{…}` in it: filled in when it's worked out.
+    Amp(String),
     /// A query: its text (variables put in when it runs).
     Query(String),
     Field(Box<Expr>, String),
@@ -921,6 +923,7 @@ impl P {
                     if n.len() > 1 && n.starts_with('0') { Expr::Lit(Value::Pad(v, n.len() as u8)) } else { Expr::Lit(Value::Int(v)) }
                 }
             }
+            T::Str(s) if has_amp(&s) => Expr::Amp(s),
             T::Str(s) => Expr::Lit(Value::Str(s)),
             T::Tpl(s) => Expr::Template(template(&s)?),
             T::Query(q) => Expr::Query(q),
@@ -1196,6 +1199,43 @@ pub enum Paint {
     Comment,
 }
 
+/// Words a string's SQL starts with (it's then painted and hinted as a
+/// query).
+const SQL_STARTS: [&str; 11] = ["select", "with", "insert", "update", "delete", "merge", "create", "alter", "drop", "truncate", "values"];
+
+/// Whether a directive string's text is SQL (by its first word).
+pub fn is_sql(text: &str) -> bool {
+    let w: String = text.trim_start().chars().take_while(|c| c.is_alphabetic()).collect::<String>().to_ascii_lowercase();
+    SQL_STARTS.contains(&w.as_str()) && text.trim_start().len() > w.len()
+}
+
+/// A string's pieces (`r`: with its quotes): SQL in it as a query, else
+/// its `&x` / `&{…}` as variables.
+fn string_paint(s: &str, r: Range<usize>, closed: bool, out: &mut Vec<(Range<usize>, Paint)>) {
+    let inner = r.start + 1..if closed { r.end - 1 } else { r.end };
+    let text = &s[inner.clone()];
+    if !s[r.clone()].starts_with('`') && is_sql(text) {
+        out.push((r.start..inner.start, Paint::Str));
+        out.push((inner.clone(), Paint::Query));
+        if closed {
+            out.push((inner.end..r.end, Paint::Str));
+        }
+        return;
+    }
+    let mut at = r.start;
+    for m in marks(text, &|_| false).into_iter().filter(|m| s.as_bytes()[inner.start + m.start] == b'&') {
+        let m = inner.start + m.start..inner.start + m.end;
+        if at < m.start {
+            out.push((at..m.start, Paint::Str));
+        }
+        out.push((m.clone(), Paint::Name));
+        at = m.end;
+    }
+    if at < r.end {
+        out.push((at..r.end, Paint::Str));
+    }
+}
+
 /// Functions a directive's expression may call.
 pub const FUNCTIONS: [&str; 5] = ["len", "upper", "lower", "keys", "values"];
 
@@ -1326,16 +1366,18 @@ pub fn paint(comment: &str, open: &mut Vec<Paint>) -> Option<Vec<(Range<usize>, 
             out.push((start..i, p));
         } else if c == '\'' || c == '"' || c == '`' {
             i += 1;
+            let mut closed = false;
             while i < rest_end {
                 let ch = s[i..].chars().next().unwrap();
                 i += ch.len_utf8();
                 if ch == '\\' {
                     i = (i + s[i..].chars().next().map_or(0, char::len_utf8)).min(rest_end);
                 } else if ch == c {
+                    closed = true;
                     break;
                 }
             }
-            out.push((start..i, Paint::Str));
+            string_paint(s, start..i, closed, &mut out);
         } else if c == '(' && {
             let w: String = s[i + 1..].trim_start().chars().take_while(|c| c.is_alphabetic()).collect::<String>().to_ascii_lowercase();
             w == "select" || w == "with"
@@ -2498,12 +2540,13 @@ fn eval(e: &Expr, vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value,
             let mut s = String::new();
             for p in pieces {
                 match p {
-                    Piece::Text(t) => s += t,
+                    Piece::Text(t) => s += &put_amp(t, vars, d)?,
                     Piece::Expr(x) => s += &eval(x, vars, d, host)?.shown(),
                 }
             }
             Value::Str(s)
         }
+        Expr::Amp(t) => Value::Str(put_amp(t, vars, d)?),
         Expr::Query(q) => {
             let sql = put(q, vars, d)?;
             from_table(&host.query(&sql)?)
@@ -2946,10 +2989,28 @@ pub fn eval_plain(src: &str, vars: &Vars, d: Dialect) -> Result<Value, String> {
 /// ending the name. Names with no value stay as they are (strings and
 /// comments too).
 pub fn put(sql: &str, vars: &Vars, d: Dialect) -> Result<String, String> {
+    put_in(sql, vars, d, false)
+}
+
+/// A `&` that would put something in: `&name`, `&{…}`.
+fn has_amp(s: &str) -> bool {
+    s.match_indices('&').any(|(i, _)| s[i + 1..].trim_start_matches('&').starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '{'))
+}
+
+/// A directive's string with its `&x`, `&x.field`, `&{…}` put in as text
+/// (anywhere in it; a name with no value stays as written; `:` untouched).
+pub fn put_amp(text: &str, vars: &Vars, d: Dialect) -> Result<String, String> {
+    if !has_amp(text) {
+        return Ok(text.to_string());
+    }
+    put_in(text, vars, d, true)
+}
+
+fn put_in(sql: &str, vars: &Vars, d: Dialect, plain: bool) -> Result<String, String> {
     if !sql.contains([':', '&']) {
         return Ok(sql.to_string());
     }
-    let toks = lex::lex(sql, d);
+    let toks = if plain { Vec::new() } else { lex::lex(sql, d) };
     let dead: Vec<Range<usize>> = toks.iter().filter(|t| matches!(t.kind, Tk::Str | Tk::LineComment | Tk::BlockComment | Tk::Quoted)).map(|t| t.start..t.end).collect();
     let comments: Vec<Range<usize>> = toks.iter().filter(|t| matches!(t.kind, Tk::LineComment | Tk::BlockComment)).map(|t| t.start..t.end).collect();
     let b = sql.as_bytes();
@@ -2969,7 +3030,7 @@ pub fn put(sql: &str, vars: &Vars, d: Dialect) -> Result<String, String> {
         // `&` goes in strings and quoted names too (as SQL*Plus has it),
         // `:` doesn't; neither in comments.
         let skip = |r: &&Range<usize>| r.contains(&i);
-        if (c != b':' && !amp) || (amp && dead.iter().filter(|r| comments.iter().any(|c| c == *r)).any(|r| skip(&r))) || (!amp && dead.iter().any(|r| skip(&r))) {
+        if (c != b':' && !amp) || (plain && !amp) || (amp && dead.iter().filter(|r| comments.iter().any(|c| c == *r)).any(|r| skip(&r))) || (!amp && dead.iter().any(|r| skip(&r))) {
             i += 1;
             continue;
         }
@@ -3368,5 +3429,29 @@ mod tests {
         let none = |_| false;
         let m = |s: &str| marks(s, &none).into_iter().map(|r| s[r].to_string()).collect::<Vec<_>>();
         assert_eq!(m("select * from ev_&i where a = :{i+1} and b = &t.db..&t.name and c::int = 1 and d = &x."), ["&i", ":{i+1}", "&t.db.", "&t.name", "&x."]);
+        // Strings: SQL in one as a query, &x in one as a variable.
+        assert_eq!(show("-- @set q = 'select * from t_&i where a = 1'", &mut open), "--:Mark @set:Var q:Name =:Op ':Str select * from t_&i where a = 1:Query ':Str");
+        assert_eq!(show("-- @set t = \"ev_&i x_&{n + 1}\"", &mut open), "--:Mark @set:Var t:Name =:Op \"ev_:Str &i:Name  x_:Str &{n + 1}:Name \":Str");
+        assert_eq!(show("-- @set op = 'delete'", &mut open), "--:Mark @set:Var op:Name =:Op 'delete':Str");
+    }
+
+    #[test]
+    fn amp_in_directive_strings() {
+        let src = r#"-- @set i = 7
+-- @set row = {"db": "shop"}
+-- @set t = 'ev_&i'
+-- @print(t)
+-- @print("&row.db..orders_&{i + 1}")
+-- @print('select count(*) from &t where d = :d and x = ''&&i''')
+-- @print(`${t}/&i`)
+-- @print('a & b, &nope, R&D')
+-- @for k in 1..2
+-- @print('part_&k')
+-- @end for
+"#;
+        let mut h = Fake::default();
+        assert_eq!(go(src, &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["> ev_7", "> shop.orders_8", "> select count(*) from ev_7 where d = :d and x = '7'", "> ev_7/7", "> a & b, &nope, R&D", "> part_1", "> part_2"]);
     }
 }
+

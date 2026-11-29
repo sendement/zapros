@@ -60,14 +60,36 @@ A line counts as a directive only when its first word is one (`set`,
 | Kind | Written | Notes |
 |---|---|---|
 | number | `123`, `-4`, `1.5` | integers stay integers |
-| string | `'eu'`, `"eu"` | both quotes are strings here (in SQL `"` is a name; inside a directive it isn't). `\'` / `''` inside |
-| template | `` `shard ${i}: ${n} rows` `` | `${…}` takes any expression |
+| string | `'eu'`, `"eu"` | both quotes are strings here (in SQL `"` is a name; inside a directive it isn't). `\'` / `''` inside; `&x`, `&x.field`, `&{…}` put in as text (see below) |
+| template | `` `shard ${i}: ${n} rows` `` | `${…}` takes any expression; `&x` too |
 | boolean | `true`, `false` | |
 | null | `null` | |
 | date | `202611 \| date yyyymm`, `'2026-11-01' \| date` | see §4; a date keeps the precision it was read with |
 | list | `1, 2, 3` · `[1, 2, 3]` · `(1, 2, 3)` · `{1, 2, 3}` | all four the same; elements of any kind; `[]` is an empty one |
 | dictionary | `{"key1": 1, "key2": 2}` · `{key1: 1}` | `{…}` with `:` inside is a dictionary; `{}` is an empty one |
 | query | `(select …)` / `(with … select …)` | runs on the tab's connection, see below |
+
+### `&` in strings
+
+A directive's string takes variables with `&`, as SQL does (§5): `&x`,
+`&x.field`, `&{expr}`, `&x.` (the dot ends the name). They're put in when
+the directive is reached; a name with no value stays as written
+(`'R&D'`, `'a & b'`), and `:` isn't touched.
+
+```sql
+-- @set i = 7
+-- @set t = 'events_&i'                                  -- events_7
+-- @set part = "&t._&{i + 1}"                            -- events_7_8
+-- @set q = 'select count(*) from &t where d = :d'       -- select count(*) from events_7 where d = :d
+-- @for k in 1..3
+-- @print('part_&k')
+-- @end for
+```
+
+A string that starts like SQL (`select`, `with`, `insert`, `update`,
+`delete`, `merge`, `create`, `alter`, `drop`, `truncate`, `values`) is
+coloured as SQL and has the editor's hints inside, as a `(select …)` query
+has; its `&x` are coloured as variables.
 
 ### Values from a query
 

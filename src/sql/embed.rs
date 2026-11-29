@@ -474,8 +474,22 @@ pub fn classify(src: &str, d: Dialect, deep: bool) -> Vec<Span> {
                 P::Comment => Class::Comment,
                 P::Query => {
                     let q = &text[r.clone()];
+                    // Its &x, &{…}, :{…}: variables, cut out of what's under them.
+                    let ms = crate::script::marks(q, &|_| false);
                     for s in classify_at(q, d, if deep { 0 } else { MAX_LEVEL }, 0) {
-                        over.push(Span { range: at + r.start + s.range.start..at + r.start + s.range.end, class: s.class, level: 0 });
+                        let mut from = s.range.start;
+                        for m in ms.iter().filter(|m| m.start < s.range.end && s.range.start < m.end) {
+                            if from < m.start {
+                                over.push(Span { range: at + r.start + from..at + r.start + m.start, class: s.class, level: 0 });
+                            }
+                            from = from.max(m.end);
+                        }
+                        if from < s.range.end {
+                            over.push(Span { range: at + r.start + from..at + r.start + s.range.end, class: s.class, level: 0 });
+                        }
+                    }
+                    for m in ms {
+                        over.push(Span { range: at + r.start + m.start..at + r.start + m.end, class: Class::Param, level: 0 });
                     }
                     continue;
                 }
