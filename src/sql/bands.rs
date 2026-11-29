@@ -301,6 +301,8 @@ fn gather(g: &mut Gather, text: &str, d: Dialect, map: &dyn Fn(usize) -> Option<
     // FOR / WHILE … LOOP: the loop starts on FOR's line.
     let mut head: Option<(usize, i32, usize)> = None;
     let mut brackets = 0i32;
+    // The last clause word, at its bracket depth (SELECT … INTO is a clause).
+    let mut last_clause: Option<(String, i32)> = None;
     let mut k = 0;
     while k < nt.len() {
         let t = nt[k];
@@ -321,6 +323,7 @@ fn gather(g: &mut Gather, text: &str, d: Dialect, map: &dyn Fn(usize) -> Option<
             Tk::Semi => {
                 header = None;
                 head = None;
+                last_clause = None;
             }
             Tk::Word | Tk::Keyword => {
                 let word = up(k);
@@ -364,6 +367,8 @@ fn gather(g: &mut Gather, text: &str, d: Dialect, map: &dyn Fn(usize) -> Option<
                         Some((at, Ev::Block(col, false, from)))
                     }
                     "SELECT" | "FROM" | "WHERE" | "HAVING" => Some((at, Ev::Clause(g.col(at), true))),
+                    // PL/SQL's SELECT … INTO v FROM: a clause of its own.
+                    "INTO" if last_clause.as_ref().is_some_and(|(w, b)| w == "SELECT" && *b == brackets) => Some((at, Ev::Clause(g.col(at), true))),
                     "BY" if k > 0 && same_line(k - 1) && matches!(up(k - 1).as_str(), "GROUP" | "ORDER" | "CONNECT") => map(nt[k - 1].start).map(|from| (from, Ev::Clause(g.col(from), true))),
                     "JOIN" => {
                         // From LEFT / INNER / FULL OUTER… before it.
@@ -377,6 +382,9 @@ fn gather(g: &mut Gather, text: &str, d: Dialect, map: &dyn Fn(usize) -> Option<
                     "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" | "LIMIT" | "OFFSET" | "FETCH" | "INTO" | "VALUES" | "SET" | "WITH" | "START" | "RETURNING" | "WINDOW" | "QUALIFY" => Some((at, Ev::Clause(0, false))),
                     _ => None,
                 };
+                if matches!(ev, Some((_, Ev::Clause(..)))) || matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+                    last_clause = Some((word.clone(), brackets));
+                }
                 g.events.extend(ev);
             }
             _ => {}
@@ -453,6 +461,9 @@ pub fn analyse(code: &str, d: Dialect) -> (Vec<Band>, Vec<Block>) {
     // Per line laid: its bands as (construct, level, from col, to col);
     // None for a blank one.
     let mut laid: Vec<Option<Vec<(usize, usize, usize, usize)>>> = vec![None; n];
+    // Per line laid: the constructs still open on it (a band of no width
+    // too: BEGIN under its DECLARE).
+    let mut stay: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (li, &ls) in starts.iter().enumerate() {
         let le = starts.get(li + 1).map_or(code.len(), |&n| n - 1);
         let l = &code[ls..le];
@@ -501,6 +512,7 @@ pub fn analyse(code: &str, d: Dialect) -> (Vec<Band>, Vec<Block>) {
             .filter(|o| o.kind != Kind::Fence)
             .map(|o| if o.kind == Kind::Bracket && o.col > w && o.home < w { Open { col: o.home, ..*o } } else { *o })
             .collect();
+        stay[li] = o.iter().map(|o| o.at).collect();
         let at = |col: usize| if into.is_some() { byte_at(l, col) } else { byte_at_col(l, col) };
         let mut mine = Vec::new();
         for (n, c) in o.iter().enumerate() {
@@ -552,12 +564,15 @@ pub fn analyse(code: &str, d: Dialect) -> (Vec<Band>, Vec<Block>) {
         if let (Some(p), true) = (prev, li < n) {
             let (above, below) = (laid[p].as_ref().unwrap(), laid[li].as_ref().unwrap());
             for &(id, level, a, b) in above {
-                if let Some(&(_, _, a2, b2)) = below.iter().find(|x| x.0 == id && x.1 == level) {
-                    let (a, b) = (a.max(a2), b.min(b2));
-                    if a < b {
-                        for bl in run..li {
-                            out.push(Band { range: starts[bl]..starts[bl], level, cols: Some((a, b)) });
-                        }
+                // (Open below with no band there — BEGIN at its DECLARE's
+                // column: as above.)
+                let span = match below.iter().find(|x| x.0 == id && x.1 == level) {
+                    Some(&(_, _, a2, b2)) => Some((a.max(a2), b.min(b2))),
+                    None => stay[li].contains(&id).then_some((a, b)),
+                };
+                if let Some((a, b)) = span.filter(|(a, b)| a < b) {
+                    for bl in run..li {
+                        out.push(Band { range: starts[bl]..starts[bl], level, cols: Some((a, b)) });
                     }
                 }
             }
@@ -723,5 +738,44 @@ mod tests {
         let two = "select 1\n  from t;\n\nselect 2\n  from u;";
         let starts: Vec<usize> = std::iter::once(0).chain(two.match_indices('\n').map(|(i, _)| i + 1)).collect();
         assert!(bands(two, Dialect::Postgres).iter().all(|b| b.range.start != starts[2]));
+    }
+}
+#[cfg(test)]
+mod plsql_more_tests {
+    use super::*;
+
+    fn cols(code: &str) -> Vec<Vec<(usize, usize, usize)>> {
+        let starts: Vec<usize> = std::iter::once(0).chain(code.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        let mut out: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); starts.len()];
+        for b in bands(code, Dialect::Oracle) {
+            let li = starts.partition_point(|&s| s <= b.range.start) - 1;
+            let (a, e) = b.cols.unwrap_or((b.range.start - starts[li], b.range.end - starts[li]));
+            out[li].push((a, e, b.level));
+        }
+        out
+    }
+
+    #[test]
+    fn select_into_inside_begin() {
+        let c = cols("begin\n  select a\n       , b\n    into x, y\n    from t\n   where a = 1;\nend;");
+        // The block's band, then SELECT's (and INTO's, FROM's) right of it.
+        assert_eq!(c[2], vec![(0, 2, 0), (2, 7, 1)]);
+        assert_eq!(c[3], vec![(0, 2, 0), (2, 4, 1)]);
+        assert_eq!(c[4], vec![(0, 2, 0), (2, 4, 1)]);
+        // INSERT … INTO isn't one.
+        let c = cols("begin\n  insert into t\n  select 1 from dual;\nend;");
+        assert_eq!(c[2], vec![(0, 2, 0)]);
+    }
+
+    #[test]
+    fn blank_lines_before_begin() {
+        let c = cols("declare\n  v number;\n\n\nbegin\n  null;\nend;");
+        assert_eq!(c[2], vec![(0, 2, 0)]);
+        assert_eq!(c[3], vec![(0, 2, 0)]);
+        let c = cols("create or replace procedure p is\n  v number;\n\nbegin\n  null;\nend;");
+        assert_eq!(c[2], vec![(0, 2, 0)]);
+        // Not past the block's END.
+        let c = cols("begin\n  null;\n\nend;\n\nselect 1 from dual;");
+        assert!(c[4].is_empty(), "{c:?}");
     }
 }

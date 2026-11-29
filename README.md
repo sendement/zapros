@@ -147,7 +147,9 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   beside it.
 - **Table designer**: the columns as a grid — name, type (common ones in a
   list), NULL, default, comment; columns added, renamed, changed, dropped
-  (and undropped); the table's comment. The ALTER / COMMENT statements it
+  (and undropped); the table's comment. PostgreSQL and Oracle: names typed
+  in another case go as the database folds them, bare ("OrderId" →
+  orderid), unless "Names' case kept" is on (then quoted as typed). The ALTER / COMMENT statements it
   takes are shown as they're made (per database: PostgreSQL, Oracle,
   ClickHouse, SQLite — where SQLite can't change a column it says so), then
   applied, reset or opened as a script; keys, indexes and the engine are
@@ -329,10 +331,18 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   brackets, `CASE` without `END` — and in PL/SQL and PL/pgSQL bodies
   `BEGIN` / `IF` / `LOOP` without their `END` — get a red background until
   fixed; stray commas, empty `WHERE` / `FROM`, an operator with nothing
-  after it are errors; `UPDATE` / `DELETE` without `WHERE`, `JOIN` without
+  after it are errors, and so are clause words put for others: `ON` with
+  no `JOIN` (a `WHERE` meant), `WHERE` right after a `JOIN`'s table (its
+  `ON` missing), `JOIN t AND …` (an `ON` meant), an aggregate in `WHERE`
+  (`HAVING` meant), `HAVING` with no `GROUP BY` or aggregate (`WHERE`
+  meant), `AND` closing a `CASE` (`END` meant), clauses out of their order
+  (`WHERE` after `GROUP BY`…); a server's error on such a statement says
+  the same. `UPDATE` / `DELETE` without `WHERE`, `JOIN` without
   `ON`, tables and `alias.columns` the database doesn't have are underlined.
   Hover for the reason. Running a script with errors asks first.
-- **Hints**: columns after `alias.`, tables after `FROM` / `JOIN`, a join
+- **Hints**: the query's next clause first where it can go on
+  ("where x > 1 g" — `GROUP BY`; `HAVING` after it, `ORDER BY`, `LIMIT` /
+  Oracle's `FETCH FIRST`); columns after `alias.`, tables after `FROM` / `JOIN`, a join
   condition guessed from column names after `ON`, keywords and functions of
   the dialect, snippets (`sel`, `case`, `cte`, …). CTEs of `WITH` and
   subqueries in `FROM` count as tables, with the columns their `SELECT`

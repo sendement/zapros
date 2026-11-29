@@ -15,6 +15,9 @@ pub struct TableEdit {
     pub rows: Vec<ColEdit>,
     pub comment: String,
     pub indexes: Vec<IndexEdit>,
+    /// Names typed kept in their case (in quotes); off: as the database
+    /// folds them, bare.
+    pub exact: bool,
 }
 
 pub struct JobEdit {
@@ -54,7 +57,7 @@ impl Designer {
     pub fn take(&mut self, def: Result<ObjDef, String>) {
         self.loaded = match def {
             Err(e) => Loaded::Failed(e),
-            Ok(ObjDef::Table(tb)) => Loaded::Table(TableEdit { rows: edits_of(&tb), comment: tb.comment.clone(), indexes: index_edits_of(&tb), orig: tb }),
+            Ok(ObjDef::Table(tb)) => Loaded::Table(TableEdit { rows: edits_of(&tb), comment: tb.comment.clone(), indexes: index_edits_of(&tb), orig: tb, exact: false }),
             Ok(ObjDef::Job(j)) => Loaded::Job(JobEdit::of(self.kind, Some(j))),
         };
     }
@@ -62,7 +65,24 @@ impl Designer {
     /// The statements that make the changes (none: nothing changed).
     pub fn changes(&self) -> Vec<String> {
         match &self.loaded {
-            Loaded::Table(te) => table_changes(self.kind, &te.orig, &te.rows, &te.comment, &te.indexes),
+            Loaded::Table(te) if te.exact || !matches!(self.kind, Kind::Postgres | Kind::Oracle) => table_changes(self.kind, &te.orig, &te.rows, &te.comment, &te.indexes),
+            Loaded::Table(te) => {
+                // Names typed (new, renamed) as the database folds them.
+                let fold = |n: &str| crate::design::folded(self.kind, n);
+                let rows: Vec<_> = te.rows.iter().cloned().map(|mut r| {
+                    if r.from.is_none_or(|k| te.orig.cols[k].name != r.col.name) {
+                        r.col.name = fold(&r.col.name);
+                    }
+                    r
+                }).collect();
+                let idx: Vec<_> = te.indexes.iter().cloned().map(|mut x| {
+                    if x.from.is_none() {
+                        x.idx.name = fold(&x.idx.name);
+                    }
+                    x
+                }).collect();
+                table_changes(self.kind, &te.orig, &rows, &te.comment, &idx)
+            }
             Loaded::Job(je) => split(self.kind, &job_sql(self.kind, je.orig.as_ref(), &je.cur)),
             _ => Vec::new(),
         }
@@ -178,6 +198,16 @@ fn table_ui(app: &App, ui: &mut egui::Ui, kind: Kind, te: &mut TableEdit) {
             ui.add_space(12.0);
             ui.label(t("Комментарий", "Comment"));
             field(ui, &mut te.comment, ui.available_width().min(420.0), Some(te.orig.comment.as_str()), "");
+        }
+        // (A database that folds names' case.)
+        if matches!(kind, Kind::Postgres | Kind::Oracle) {
+            ui.add_space(12.0);
+            let tip = if kind == Kind::Oracle {
+                t("Включено: новые имена — как набраны, в кавычках, если в них есть строчные. Выключено: как их хранит Oracle (заглавными), кавычки только там, где без них нельзя", "On: new names as typed, quoted when they have lower case. Off: as Oracle keeps them (upper case), quoted only where they must be")
+            } else {
+                t("Включено: новые имена — как набраны, в кавычках, если в них есть заглавные. Выключено: как их хранит PostgreSQL (строчными), кавычки только там, где без них нельзя", "On: new names as typed, quoted when they have upper case. Off: as PostgreSQL keeps them (lower case), quoted only where they must be")
+            };
+            ui.checkbox(&mut te.exact, t("Учитывать регистр имён", "Names' case kept")).on_hover_text(tip);
         }
     });
     ui.add_space(6.0);
@@ -664,4 +694,23 @@ pub fn mode_bar(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_case_by_the_box() {
+        let tb = TableDef { schema: "public".into(), name: "orders".into(), cols: vec![Column { name: "id".into(), ty: "integer".into(), ..Default::default() }], ..Default::default() };
+        let mut d = Designer::new("pg", Kind::Postgres, Vec::new(), ObjKind::Table);
+        d.take(Ok(ObjDef::Table(tb)));
+        let Loaded::Table(te) = &mut d.loaded else { panic!() };
+        te.rows.push(ColEdit { from: None, col: Column { name: "TotalSum".into(), ty: "numeric".into(), nullable: true, ..Default::default() }, dropped: false });
+        te.rows[0].col.name = "OrderId".into();
+        assert_eq!(d.changes(), ["ALTER TABLE public.orders RENAME COLUMN id TO orderid", "ALTER TABLE public.orders ADD COLUMN totalsum numeric"]);
+        let Loaded::Table(te) = &mut d.loaded else { panic!() };
+        te.exact = true;
+        assert_eq!(d.changes(), ["ALTER TABLE public.orders RENAME COLUMN id TO \"OrderId\"", "ALTER TABLE public.orders ADD COLUMN \"TotalSum\" numeric"]);
+    }
 }

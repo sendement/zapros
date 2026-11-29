@@ -16,6 +16,8 @@ pub enum Kind {
     /// From the query's own SELECT (GROUP BY, ORDER BY), an aggregate (HAVING).
     Expr,
     Join,
+    /// The query's next clause (GROUP BY at its end, HAVING after it…).
+    Clause,
     Column,
     Table,
     Schema,
@@ -30,6 +32,7 @@ impl Kind {
             Kind::Param => "≔",
             Kind::Expr => "≡",
             Kind::Join => "⋈",
+            Kind::Clause => "¶",
             Kind::Column => "▸",
             Kind::Table => "▦",
             Kind::Schema => "📂",
@@ -528,6 +531,72 @@ fn clause_here(src: &str, before: &[Tok]) -> (String, Option<usize>) {
         }
     }
     (clause, select)
+}
+
+/// The clauses that can come next where a query's clause has what it
+/// needs (`clause`: the one it's in, clause_here): "where x > 1 g" — GROUP
+/// BY, then HAVING after it, ORDER BY, LIMIT; not those already there.
+fn next_clauses(src: &str, before: &[Tok], clause: &str, d: Dialect, case: Case) -> Vec<Item> {
+    const ORDER: [&str; 6] = ["FROM", "WHERE", "GROUP BY", "HAVING", "ORDER BY", "LIMIT"];
+    let rank = |c: &str| match c {
+        "FROM" | "JOIN" | "ON" | "USING" => Some(0),
+        "PREWHERE" => Some(1),
+        c => ORDER.iter().position(|o| *o == c),
+    };
+    let Some(here) = rank(clause) else { return Vec::new() };
+    let Some(prev) = before.last() else { return Vec::new() };
+    if !ends_expr(src, prev) && prev.text(src) != "*" {
+        return Vec::new();
+    }
+    let up = |k: usize| before.get(k).map(|t| t.text(src).to_ascii_uppercase()).unwrap_or_default();
+    let n = before.len();
+    // In FROM: only once the table has its alias ("from t a g"), the word
+    // typed being likely that alias otherwise.
+    if here == 0 && matches!(clause, "FROM" | "JOIN") {
+        let named = n >= 2 && matches!(before[n - 2].kind, Tk::Word | Tk::Quoted | Tk::Close) && matches!(prev.kind, Tk::Word | Tk::Quoted) || up(n.wrapping_sub(2)) == "AS";
+        if !named || up(n - 1) == "AS" {
+            return Vec::new();
+        }
+    }
+    // A word that ends an expression but wants more (AND, NOT, BETWEEN … ).
+    if prev.kind == Tk::Keyword && !matches!(up(n - 1).as_str(), "NULL" | "TRUE" | "FALSE" | "END") {
+        return Vec::new();
+    }
+    // The clauses already at this level.
+    let mut had: Vec<&str> = Vec::new();
+    let mut depth = 0;
+    for k in (0..n).rev() {
+        match before[k].kind {
+            Tk::Close => depth += 1,
+            Tk::Open if depth == 0 => break,
+            Tk::Open => depth -= 1,
+            Tk::Keyword if depth == 0 => {
+                let u = up(k);
+                if u == "SELECT" {
+                    break;
+                }
+                let w = if u == "BY" { format!("{} BY", up(k.wrapping_sub(1))) } else { u };
+                if let Some(o) = ORDER.iter().find(|o| **o == w) {
+                    had.push(o);
+                }
+            }
+            _ => {}
+        }
+    }
+    let after = crate::i18n::t("следующее предложение", "next clause");
+    let mut out = Vec::new();
+    for (k, c) in ORDER.iter().enumerate().skip(here + 1) {
+        if had.contains(c) || (*c == "HAVING" && !had.contains(&"GROUP BY") && clause != "GROUP BY") {
+            continue;
+        }
+        let (label, insert) = match *c {
+            "LIMIT" if d == Dialect::Oracle => ("FETCH FIRST", format!("{} $0 {}", case.apply("FETCH FIRST"), case.apply("ROWS ONLY"))),
+            c => (c, format!("{} ", case.apply(c))),
+        };
+        let _ = k;
+        out.push(Item { label: label.to_string(), insert, kind: Kind::Clause, detail: after.into() });
+    }
+    out
 }
 
 /// A token an expression can end with, so a name after it is its alias:
@@ -1317,6 +1386,9 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
         if prev == "ON" {
             items.extend(join_guesses(look, &refs, d));
         }
+        if !prefix.is_empty() || forced {
+            items.extend(next_clauses(&src[stmt.start..start], &before, &clause, d, case));
+        }
         for r in &refs {
             if let Some(rel) = look(r) {
                 items.extend(rel.cols.iter().map(|(c, ty)| col(rel, c, ty, &r.alias)));
@@ -1347,7 +1419,7 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
             };
             // What the place itself suggests goes first: its own that start
             // with what's typed, then its own that hold it, then the rest.
-            let context = matches!(it.kind, Kind::Param | Kind::Expr | Kind::Join);
+            let context = matches!(it.kind, Kind::Param | Kind::Expr | Kind::Join | Kind::Clause);
             let rank = if context { s } else { s + 2 };
             // Snippets only by their exact start; keywords need a letter typed.
             if (it.kind == Kind::Snippet && s != 0 || matches!(it.kind, Kind::Keyword | Kind::Function | Kind::Snippet) && p.is_empty()) && qualifier.is_none() && !(forced && it.kind != Kind::Snippet) {
@@ -1751,5 +1823,34 @@ mod bare_tests {
             assert_eq!(quote(n, d), q);
         }
         assert_eq!(quote("$x", Dialect::Postgres), "\"$x\"");
+    }
+}
+#[cfg(test)]
+mod clause_tests {
+    use super::*;
+
+    fn first(src: &str, d: Dialect) -> Vec<String> {
+        hints(src, src.len(), d, &[], &[], &[], Case::Upper, false, false).map(|h| h.items.iter().take(2).map(|i| i.label.clone()).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn next_clause_first() {
+        let pg = Dialect::Postgres;
+        assert_eq!(first("select a, count(*) from users where id > 1 g", pg)[0], "GROUP BY");
+        assert_eq!(first("select a, count(*) from users group by a h", pg)[0], "HAVING");
+        assert_eq!(first("select a from users where id > 1 o", pg)[0], "ORDER BY");
+        assert_eq!(first("select a from users u\n w", pg)[0], "WHERE");
+        assert_eq!(first("select a from users order by a l", pg)[0], "LIMIT");
+        assert_eq!(first("select a from t order by a f", Dialect::Oracle)[0], "FETCH FIRST");
+        // Not where something's still wanted, nor where an alias goes.
+        assert_ne!(first("select a from users where id > g", pg).first().map(String::as_str), Some("GROUP BY"));
+        assert_ne!(first("select a from users where id > 1 and g", pg).first().map(String::as_str), Some("GROUP BY"));
+        assert_ne!(first("select a from users g", pg).first().map(String::as_str), Some("GROUP BY"));
+        // Not twice, nor HAVING with no GROUP BY.
+        assert_ne!(first("select a from users group by a order by a g", pg).first().map(String::as_str), Some("GROUP BY"));
+        let clauses = |src: &str| hints(src, src.len(), pg, &[], &[], &[], Case::Upper, false, false).map(|h| h.items.iter().filter(|i| i.kind == Kind::Clause).count()).unwrap_or(0);
+        assert_eq!(clauses("select a from users where x = 1 h"), 0);
+        // In a subquery: its own clauses.
+        assert_eq!(first("select * from (select a from users where id > 1 g", pg)[0], "GROUP BY");
     }
 }

@@ -13,6 +13,7 @@ pub mod lex;
 pub mod names;
 pub mod notebook;
 pub mod params;
+pub mod slips;
 pub mod outline;
 
 use std::ops::Range;

@@ -72,6 +72,10 @@ pub fn check(src: &str, d: Dialect, known: Option<&Known>) -> Vec<Issue> {
         blocks(src, &st, r.end, plsql, &mut out);
         if !plsql {
             clauses(src, &st, d, known, &mut out);
+            // One clause word put for another, clauses out of order.
+            for sl in super::slips::slips(&src[r.clone()], d) {
+                out.push(Issue { range: r.start + sl.range.start..r.start + sl.range.end, sev: Sev::Error, msg: sl.msg });
+            }
         }
         // PL/pgSQL bodies: their blocks too.
         if d == Dialect::Postgres && !st.iter().any(|t| t.is_word(src, "sql") && matches!(st.iter().rev().find(|x| x.end <= t.start && !x.trivia()), Some(p) if p.is_kw(src, "LANGUAGE"))) {
@@ -413,10 +417,19 @@ mod tests {
         assert_eq!(errs("select a from t where", Dialect::Postgres), vec![("where".into(), Sev::Error)]);
         assert_eq!(errs("select a from t where a = order by 1", Dialect::Postgres), vec![("=".into(), Sev::Error)]);
         assert_eq!(errs("delete from t", Dialect::Postgres), vec![("delete".into(), Sev::Warning)]);
-        assert_eq!(errs("select * from a join b where 1=1", Dialect::Postgres), vec![("join".into(), Sev::Warning)]);
+        assert_eq!(errs("select * from a join b where 1=1", Dialect::Postgres), vec![("join".into(), Sev::Warning), ("where".into(), Sev::Error)]);
         assert!(errs("select * from a cross join b; select count(*) from t; insert into t (a, b) values (1, 2)", Dialect::Postgres).is_empty());
         assert!(errs("select * from a left join b on a.id = b.id where a.x in (1, 2)", Dialect::Postgres).is_empty());
         assert!(errs("insert into t values (1) on conflict (id) do update set a = 1", Dialect::Postgres).is_empty());
+    }
+
+    #[test]
+    fn slips_found() {
+        crate::i18n::set_ru(false);
+        let e = check("select 1;\nselect * from orders on total > 1", Dialect::Postgres, None);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].msg.starts_with("ON belongs to a JOIN"));
+        assert_eq!(e[0].range, 31..33);
     }
 
     #[test]

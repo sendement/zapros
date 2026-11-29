@@ -227,6 +227,18 @@ pub fn col_spec(kind: Kind, c: &Column) -> String {
     }
 }
 
+/// A name typed for a database that folds case (PostgreSQL: lower,
+/// Oracle: upper) as the database keeps it bare, when it can go bare so
+/// ("OrderId" → orderid); else as typed (it'll need its quotes).
+pub fn folded(kind: Kind, name: &str) -> String {
+    let f = match kind {
+        Kind::Postgres => name.to_lowercase(),
+        Kind::Oracle => name.to_uppercase(),
+        _ => return name.to_string(),
+    };
+    if quote(&f, kind.dialect()) == f { f } else { name.to_string() }
+}
+
 /// The statements that make the table what was edited (in order: drops,
 /// renames, changes, adds, comments). Each without its ";".
 pub fn table_changes(kind: Kind, t: &TableDef, rows: &[ColEdit], comment: &str, idx: &[IndexEdit]) -> Vec<String> {
@@ -533,5 +545,14 @@ mod tests {
         assert_eq!(s, "BEGIN\n  DBMS_SCHEDULER.SET_ATTRIBUTE('SHOP.REFRESH_JOB', 'repeat_interval', 'FREQ=DAILY;BYHOUR=3;BYMINUTE=0;BYSECOND=0');\nEND;\n/\n");
         assert!(job_sql(Kind::Oracle, None, &c).contains("DBMS_SCHEDULER.CREATE_JOB(\n    job_name        => 'SHOP.REFRESH_JOB'"));
         assert_eq!(job_sql(Kind::Oracle, Some(&o), &o), "");
+    }
+
+    #[test]
+    fn names_folded_unless_asked() {
+        assert_eq!(folded(Kind::Postgres, "OrderId"), "orderid");
+        assert_eq!(folded(Kind::Oracle, "order_id"), "ORDER_ID");
+        assert_eq!(folded(Kind::Postgres, "My Col"), "My Col");
+        assert_eq!(folded(Kind::Postgres, "Select"), "Select");
+        assert_eq!(folded(Kind::ClickHouse, "OrderId"), "OrderId");
     }
 }

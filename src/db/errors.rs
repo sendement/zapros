@@ -718,6 +718,18 @@ pub fn understand(raw: &str, at: Option<usize>, sql: &str, rels: &[super::Relati
         }
     }
     add_guess(&mut p, sql, rels, d);
+    // A clause word put for another (ON for WHERE…): said, the one at the
+    // error's place (or the only one) first.
+    if !p.unknown {
+        let slips = crate::sql::slips::slips(sql, d);
+        let near = |s: &&crate::sql::slips::Slip| r.as_ref().is_some_and(|r| s.range.start <= r.end && r.start <= s.range.end);
+        if let Some(sl) = slips.iter().find(near).or_else(|| (slips.len() == 1).then(|| &slips[0])) {
+            p.hint = Some(sl.msg.clone());
+            if r.is_none() {
+                r = Some(sl.range.clone());
+            }
+        }
+    }
     (p, r)
 }
 
@@ -923,6 +935,21 @@ mod tests {
     fn r(sql: &str, s: &str) -> Range<usize> {
         let a = sql.find(s).unwrap();
         a..a + s.len()
+    }
+
+    #[test]
+    fn slips_said() {
+        crate::i18n::set_ru(false);
+        let sql = "select a, count(*) from t where count(*) > 1 group by a";
+        let (p, r) = understand("42803: aggregate functions are not allowed in WHERE", Some(32), sql, &[], Dialect::Postgres);
+        assert!(p.hint.as_deref().is_some_and(|h| h.contains("HAVING")), "{p:?}");
+        assert_eq!(r.map(|r| &sql[r]), Some("count"));
+        let sql = "select * from orders on total > 1";
+        let (p, _) = understand("42601: syntax error at or near \"on\"", Some(21), sql, &[], Dialect::Postgres);
+        assert!(p.hint.as_deref().is_some_and(|h| h.contains("WHERE")), "{p:?}");
+        let sql = "select case when x = 1 then 'a' else 'b' and as k from dual";
+        let (p, _) = understand("ORA-00905: missing keyword", None, sql, &[], Dialect::Oracle);
+        assert!(p.hint.as_deref().is_some_and(|h| h.contains("END")), "{p:?}");
     }
 
     #[test]
