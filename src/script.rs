@@ -42,9 +42,54 @@ pub enum Value {
     Date(NaiveDateTime, Prec),
     List(Vec<Value>),
     Dict(Vec<(String, Value)>),
+    /// A query of `@var x = query … @end query`: its text (its &x put in),
+    /// run only when its rows are wanted, then kept (one run for all
+    /// copies).
+    Query(std::sync::Arc<QueryVal>),
+}
+
+/// A query kept as a value: its SQL, and its answer once read.
+#[derive(Debug)]
+pub struct QueryVal {
+    pub sql: String,
+    got: std::sync::OnceLock<Table>,
+}
+
+impl PartialEq for QueryVal {
+    fn eq(&self, o: &Self) -> bool {
+        self.sql == o.sql
+    }
+}
+
+impl QueryVal {
+    pub fn new(sql: String) -> Self {
+        QueryVal { sql, got: std::sync::OnceLock::new() }
+    }
+
+    /// Its answer: read once, by the host's session.
+    fn table(&self, host: &mut dyn Host) -> Result<&Table, String> {
+        if let Some(t) = self.got.get() {
+            return Ok(t);
+        }
+        let t = host.query(&self.sql)?;
+        Ok(self.got.get_or_init(|| t))
+    }
+
+    /// Its rows were read already.
+    pub fn read(&self) -> bool {
+        self.got.get().is_some()
+    }
 }
 
 impl Value {
+    /// A query's rows as a value (one cell, a value; one column, a list;
+    /// more, a list of rows); any other value as it is.
+    fn data(self, host: &mut dyn Host) -> Result<Value, String> {
+        match self {
+            Value::Query(q) => Ok(from_table(q.table(host)?)),
+            v => Ok(v),
+        }
+    }
     fn kind(&self) -> &'static str {
         match self {
             Value::Null => "null",
@@ -54,6 +99,7 @@ impl Value {
             Value::Date(..) => "date",
             Value::List(_) => "list",
             Value::Dict(_) => "dictionary",
+            Value::Query(_) => "query",
         }
     }
 
@@ -67,6 +113,7 @@ impl Value {
             Value::Date(..) => true,
             Value::List(l) => !l.is_empty(),
             Value::Dict(d) => !d.is_empty(),
+            Value::Query(q) => q.got.get().is_none_or(|t| !t.rows.is_empty()),
         }
     }
 
@@ -101,6 +148,10 @@ impl Value {
             Value::Date(d, p) => date_text(d, *p),
             Value::List(l) => l.iter().map(Value::text).collect::<Result<Vec<_>, _>>()?.join(","),
             Value::Dict(_) => return Err("a dictionary can't go into SQL as it is: take a field of it".into()),
+            Value::Query(q) => match q.got.get() {
+                Some(t) => from_table(t).text()?,
+                None => return Err("the query hasn't been read: &{x | sql} puts its SQL in".into()),
+            },
         })
     }
 
@@ -122,6 +173,10 @@ impl Value {
             }
             Value::List(l) => l.iter().map(|v| v.sql(d)).collect::<Result<Vec<_>, _>>()?.join(", "),
             Value::Dict(_) => return Err("a dictionary can't go into SQL as it is: take a field of it".into()),
+            Value::Query(q) => match q.got.get() {
+                Some(t) => from_table(t).sql(d)?,
+                None => return Err("the query hasn't been read: &{x | sql} puts its SQL in".into()),
+            },
         })
     }
 
@@ -140,6 +195,10 @@ impl Value {
             Value::Null => "null".into(),
             Value::List(l) => format!("[{}]", l.iter().map(Value::shown_inner).collect::<Vec<_>>().join(", ")),
             Value::Dict(d) => format!("{{{}}}", d.iter().map(|(k, v)| format!("\"{k}\": {}", v.shown_inner())).collect::<Vec<_>>().join(", ")),
+            Value::Query(q) => match q.got.get() {
+                Some(t) => from_table(t).shown(),
+                None => format!("query: {}", q.sql.split_whitespace().collect::<Vec<_>>().join(" ")),
+            },
             v => v.text().unwrap_or_default(),
         }
     }
@@ -413,6 +472,9 @@ pub enum Conv {
     /// A date's period (a list's: each item's) cut by so many units:
     /// `2026 | range month`.
     Range(Option<Box<Expr>>, Prec),
+    /// As SQL to put in with &: a query's own text (`text`), or a table of
+    /// the rows (`rows`); by itself, the text unless the rows were read.
+    Sql(Option<bool>),
 }
 
 impl Conv {
@@ -830,6 +892,13 @@ impl P {
             }
             "reverse" => Conv::Reverse,
             "unique" | "distinct" => Conv::Unique,
+            "sql" => Conv::Sql(if self.eat_word("text") {
+                Some(true)
+            } else if self.eat_word("rows") {
+                Some(false)
+            } else {
+                None
+            }),
             "join" => Conv::Join(if self.arg_follows() { Some(Box::new(self.arg()?)) } else { None }),
             "range" => {
                 let is_unit = |p: &Self| matches!(p.peek(), Some(T::Name(w)) if unit(w).is_some());
@@ -1077,6 +1146,8 @@ pub enum Case {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Sql(Stmt),
+    /// `@var x = query [| …] [as text]` … SQL … `@end query`.
+    Query { line: usize, name: String, op: &'static str, sql: Stmt, rest: Option<Expr>, text: bool },
     Set { line: usize, name: String, op: &'static str, value: Option<Expr> },
     For { line: usize, names: Vec<String>, source: Source, body: Vec<Node> },
     While { line: usize, cond: Expr, body: Vec<Node> },
@@ -1098,6 +1169,8 @@ pub struct Program {
 #[derive(Debug)]
 enum Line {
     Node(Node),
+    /// `name = query …`: its SQL follows, up to @end query.
+    Query { name: String, op: &'static str, rest: Option<Expr>, text: bool },
     For(Vec<String>, Source),
     While(Expr),
     If(Expr),
@@ -1280,9 +1353,10 @@ pub fn paint(comment: &str, open: &mut Vec<Paint>) -> Option<Vec<(Range<usize>, 
             kind = match next.as_str() {
                 "for" | "while" => Paint::Loop,
                 "if" | "match" => Paint::Cond,
+                "query" => Paint::Var,
                 _ => top.unwrap_or(Paint::Misc),
             };
-            if matches!(next.as_str(), "for" | "while" | "if" | "match") {
+            if matches!(next.as_str(), "for" | "while" | "if" | "match" | "query") {
                 take_next(&mut head_end);
             }
         }
@@ -1293,6 +1367,7 @@ pub fn paint(comment: &str, open: &mut Vec<Paint>) -> Option<Vec<(Range<usize>, 
         "on" if next == "error" => take_next(&mut head_end),
         "for" | "while" => open.push(Paint::Loop),
         "if" | "match" => open.push(Paint::Cond),
+        _ if opens_query(body) => open.push(Paint::Var),
         _ => {}
     }
     if known {
@@ -1348,6 +1423,9 @@ pub fn paint(comment: &str, open: &mut Vec<Paint>) -> Option<Vec<(Range<usize>, 
                 kind
             } else if call && FUNCTIONS.contains(&w.as_str()) {
                 Paint::Func
+            } else if matches!(w.as_str(), "query" | "as" | "text") && opens_query(body) {
+                // (`= query [as text]`: the directive's words.)
+                kind
             } else if w == "as" && low == "for" {
                 // "as yyyymm": the mask; "as date yyyymm": as after a pipe.
                 let nxt: String = s[i..rest_end].trim_start().chars().take_while(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
@@ -1425,10 +1503,28 @@ pub fn shape(comment: &str) -> Option<Shape> {
     let word: String = body.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>().to_ascii_lowercase();
     Some(match word.as_str() {
         "for" | "while" | "if" | "match" => Shape::Open,
+        _ if opens_query(body) => Shape::Open,
         "elif" | "else" | "case" | "default" => Shape::Mid,
         "end" | "endfor" => Shape::Close,
         _ => Shape::Plain,
     })
+}
+
+/// A directive's text (after "@") that opens a query's block: `set x =
+/// query`, `x += query | …`, `var q = query as text`.
+pub fn opens_query(body: &str) -> bool {
+    let word: String = body.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>().to_ascii_lowercase();
+    if WORDS.contains(&word.as_str()) && !matches!(word.as_str(), "set" | "var") {
+        return false;
+    }
+    let Some(eq) = body.find('=') else { return false };
+    if body[eq + 1..].starts_with('=') {
+        return false;
+    }
+    let rest = body[eq + 1..].trim_start();
+    let Some(after) = rest.get(..5).filter(|w| w.eq_ignore_ascii_case("query")).map(|_| &rest[5..]) else { return false };
+    let after = after.trim_start();
+    after.is_empty() || after.starts_with('|') || after.get(..2).is_some_and(|w| w.eq_ignore_ascii_case("as")) && after[2..].starts_with(char::is_whitespace)
 }
 
 /// The variables a script's directives make (@set, @var, @for, name = …),
@@ -1591,8 +1687,12 @@ fn read_line(src: &str, line: usize) -> Result<Line, String> {
         "set" | "var" => {
             let name = p.name()?.to_ascii_lowercase();
             p.want_op("=")?;
-            let value = p.list_or_expr()?;
-            Line::Node(Node::Set { line, name, op: "=", value: Some(value) })
+            if let Some(q) = query_head(&mut p, &name, "=")? {
+                q
+            } else {
+                let value = p.list_or_expr()?;
+                Line::Node(Node::Set { line, name, op: "=", value: Some(value) })
+            }
         }
         "for" => {
             let mut names = vec![p.name()?.to_ascii_lowercase()];
@@ -1661,7 +1761,7 @@ fn read_line(src: &str, line: usize) -> Result<Line, String> {
                 match p.peek() {
                     Some(T::Name(w)) => {
                         let w = w.to_ascii_lowercase();
-                        let k = ["for", "while", "if", "match"].into_iter().find(|k| *k == w).ok_or(format!("\"@end {w}\": for, while, if or match"))?;
+                        let k = ["for", "while", "if", "match", "query"].into_iter().find(|k| *k == w).ok_or(format!("\"@end {w}\": for, while, if, match or query"))?;
                         p.i += 1;
                         Some(k)
                     }
@@ -1715,6 +1815,8 @@ fn read_line(src: &str, line: usize) -> Result<Line, String> {
                     e = Expr::Pipe(Box::new(e), p.conv()?);
                 }
                 Line::Node(Node::Set { line, name, op: "=", value: Some(e) })
+            } else if let Some(q) = if op == "=" || op == "+=" { query_head(&mut p, &name, op)? } else { None } {
+                q
             } else {
                 let value = if op == "++" || op == "--" { None } else { Some(p.list_or_expr()?) };
                 Line::Node(Node::Set { line, name, op, value })
@@ -1725,12 +1827,44 @@ fn read_line(src: &str, line: usize) -> Result<Line, String> {
     Ok(out)
 }
 
+/// `query` right after a directive's `=`: its SQL follows (only the bare
+/// word, then the line's end, `| …` or `as text`).
+fn query_head(p: &mut P, name: &str, op: &'static str) -> Result<Option<Line>, String> {
+    let is = matches!(p.peek(), Some(T::Name(w)) if w.eq_ignore_ascii_case("query"));
+    let then = p.t.get(p.i + 1);
+    if !is || !(then.is_none() || matches!(then, Some(T::Op("|"))) || matches!(then, Some(T::Name(w)) if w.eq_ignore_ascii_case("as"))) {
+        return Ok(None);
+    }
+    p.i += 1;
+    let text = if p.eat_word("as") {
+        if !p.eat_word("text") {
+            return Err(format!("\"query as text\" (its SQL kept as text){}", p.here()));
+        }
+        true
+    } else {
+        false
+    };
+    let mut rest = None;
+    if !text && p.is_op("|") {
+        let mut e = Expr::Var(QUERY_VAR.into());
+        while p.eat_op("|") {
+            e = Expr::Pipe(Box::new(e), p.conv()?);
+        }
+        rest = Some(e);
+    }
+    Ok(Some(Line::Query { name: name.to_string(), op, rest, text }))
+}
+
+/// The name a query's pipes on its `@var … = query | …` line take it by.
+const QUERY_VAR: &str = "query·";
+
 /// An open block while reading.
 enum Open {
     For { line: usize, names: Vec<String>, source: Source },
     While { line: usize, cond: Expr },
     If { line: usize, arms: Vec<(Expr, Vec<Node>)>, cond: Option<Expr> },
     Match { line: usize, subject: Expr, cases: Vec<(Case, Vec<Node>)>, case: Option<Case>, default: bool },
+    Query { line: usize, name: String, op: &'static str, rest: Option<Expr>, text: bool },
 }
 
 impl Open {
@@ -1740,12 +1874,13 @@ impl Open {
             Open::While { .. } => "while",
             Open::If { .. } => "if",
             Open::Match { .. } => "match",
+            Open::Query { .. } => "query",
         }
     }
 
     fn line(&self) -> usize {
         match self {
-            Open::For { line, .. } | Open::While { line, .. } | Open::If { line, .. } | Open::Match { line, .. } => *line,
+            Open::For { line, .. } | Open::While { line, .. } | Open::If { line, .. } | Open::Match { line, .. } | Open::Query { line, .. } => *line,
         }
     }
 }
@@ -1778,8 +1913,16 @@ pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool)
         from = r.end;
         let line = line_of(full, base + r.start);
         let wrong = |msg: String| Mistake { line, msg };
-        match read_line(&src, line).map_err(|m| wrong(format!("@{src}: {m}")))? {
+        let read = read_line(&src, line).map_err(|m| wrong(format!("@{src}: {m}")))?;
+        // Inside a query's block: only its SQL, and its end.
+        if let Some(Open::Query { line: ql, .. }) = &stack.last().unwrap().0
+            && !matches!(read, Line::End(_))
+        {
+            return Err(wrong(format!("@{src}: only SQL goes between \"= query\" (line {ql}) and its @end query")));
+        }
+        match read {
             Line::Node(n) => stack.last_mut().unwrap().1.push(n),
+            Line::Query { name, op, rest, text } => stack.push((Some(Open::Query { line, name, op, rest, text }), Vec::new())),
             Line::For(names, source) => stack.push((Some(Open::For { line, names, source }), Vec::new())),
             Line::While(cond) => stack.push((Some(Open::While { line, cond }), Vec::new())),
             Line::If(cond) => stack.push((Some(Open::If { line, arms: Vec::new(), cond: Some(cond) }), Vec::new())),
@@ -1859,6 +2002,13 @@ pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool)
                         };
                         Node::Match { line, subject, cases, other }
                     }
+                    Open::Query { line, name, op, rest, text } => {
+                        let mut body = body.into_iter();
+                        let (Some(Node::Sql(sql)), None) = (body.next(), body.next()) else {
+                            return Err(Mistake { line, msg: format!("@{name} = query: one statement between it and @end query") });
+                        };
+                        Node::Query { line, name, op, sql, rest, text }
+                    }
                 };
                 stack.last_mut().unwrap().1.push(node);
             }
@@ -1879,7 +2029,7 @@ impl Program {
         fn walk(nodes: &[Node], out: &mut Vec<String>) {
             for n in nodes {
                 match n {
-                    Node::Set { name, .. } => out.push(name.clone()),
+                    Node::Set { name, .. } | Node::Query { name, .. } => out.push(name.clone()),
                     Node::For { names, body, .. } => {
                         out.extend(names.iter().cloned());
                         walk(body, out);
@@ -1909,7 +2059,7 @@ impl Program {
         fn walk<'a>(nodes: &'a mut [Node], out: &mut Vec<&'a mut Stmt>) {
             for n in nodes {
                 match n {
-                    Node::Sql(s) => out.push(s),
+                    Node::Sql(s) | Node::Query { sql: s, .. } => out.push(s),
                     Node::For { body, .. } | Node::While { body, .. } => walk(body, out),
                     Node::If { arms, other, .. } => {
                         for (_, b) in arms.iter_mut() {
@@ -2042,6 +2192,27 @@ fn last_steps(nodes: &[Node], out: &mut Vec<*const Stmt>) {
 }
 
 impl Run<'_> {
+    /// `name op v`: set, or worked into its value (+=, -=…; a query's rows
+    /// read for it).
+    fn assign(&mut self, vars: &mut Vars, name: &str, op: &str, v: Value, line: usize) -> Result<(), Mistake> {
+        let v = if op == "=" {
+            v
+        } else {
+            let old = vars.get(name).cloned().ok_or(Mistake { line, msg: format!("\"{name}\" has no value yet") })?;
+            let old = old.data(&mut *self.host).map_err(|msg| Mistake { line, msg })?;
+            let v = v.data(&mut *self.host).map_err(|msg| Mistake { line, msg })?;
+            let bin = match op {
+                "+=" | "++" => "+",
+                "-=" | "--" => "-",
+                "*=" => "*",
+                _ => "/",
+            };
+            binary(bin, old, v).map_err(|msg| Mistake { line, msg })?
+        };
+        vars.set(name, v);
+        Ok(())
+    }
+
     fn block(&mut self, nodes: &[Node], vars: &mut Vars) -> Result<Flow, Mistake> {
         for n in nodes {
             if self.host.stopped() {
@@ -2063,7 +2234,7 @@ impl Run<'_> {
         match n {
             Node::Sql(st) => {
                 self.idle = 0;
-                let sql = put(&st.sql, vars, self.d).map_err(|msg| Mistake { line: 0, msg })?;
+                let sql = put_in(&st.sql, vars, self.d, false, Some(&mut *self.host)).map_err(|msg| Mistake { line: 0, msg })?;
                 let stmt = Stmt { sql, at: st.at };
                 let end = if self.last.contains(&(st as *const Stmt)) { self.host.last_sql(stmt) } else { self.host.sql(stmt) };
                 match end {
@@ -2073,24 +2244,25 @@ impl Run<'_> {
                     SqlEnd::Over => return Ok(Flow::Stop(End::Over)),
                 }
             }
+            Node::Query { line, name, op, sql, rest, text } => {
+                // Its &x put in now (in a loop: this pass's); run when its
+                // rows are wanted.
+                let sql = put_in(&sql.sql, vars, self.d, false, Some(&mut *self.host)).map_err(|msg| Mistake { line: *line, msg })?;
+                let mut v = if *text { Value::Str(sql) } else { Value::Query(std::sync::Arc::new(QueryVal::new(sql))) };
+                if let Some(e) = rest {
+                    vars.loops.push((QUERY_VAR.into(), v));
+                    let r = self.eval(e, vars, *line);
+                    vars.loops.pop();
+                    v = r?;
+                }
+                self.assign(vars, name, op, v, *line)?;
+            }
             Node::Set { line, name, op, value } => {
                 let v = match value {
                     Some(e) => self.eval(e, vars, *line)?,
                     None => Value::Int(1),
                 };
-                let v = if *op == "=" {
-                    v
-                } else {
-                    let old = vars.get(name).cloned().ok_or(Mistake { line: *line, msg: format!("\"{name}\" has no value yet") })?;
-                    let bin = match *op {
-                        "+=" | "++" => "+",
-                        "-=" | "--" => "-",
-                        "*=" => "*",
-                        _ => "/",
-                    };
-                    binary(bin, old, v).map_err(|msg| Mistake { line: *line, msg })?
-                };
-                vars.set(name, v);
+                self.assign(vars, name, op, v, *line)?;
             }
             Node::Print { line, args } => {
                 let mut s = String::new();
@@ -2502,11 +2674,10 @@ fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
     }
 }
 
-/// A query's answer as a value: one cell, a value; one column, a list;
-/// more, a list of rows (dictionaries by column).
-pub fn from_table(t: &Table) -> Value {
-    let cell = |k: usize, v: &Option<String>| -> Value {
-        let Some(s) = v else { return Value::Null };
+/// A cell of a query's answer as a value (numbers, dates by its column).
+fn cell_of(t: &Table, r: usize, k: usize) -> Value {
+    let Some(s) = &t.rows[r][k] else { return Value::Null };
+    {
         let col = &t.cols[k];
         let ty = col.ty.to_ascii_lowercase();
         if col.numeric {
@@ -2521,32 +2692,39 @@ pub fn from_table(t: &Table) -> Value {
             return Value::Date(d, p);
         }
         Value::Str(s.clone())
-    };
+    }
+}
+
+/// A query's answer as a value: one cell, a value; one column, a list;
+/// more, a list of rows (dictionaries by column).
+pub fn from_table(t: &Table) -> Value {
     match (t.cols.len(), t.rows.len()) {
-        (1, 1) => cell(0, &t.rows[0][0]),
+        (1, 1) => cell_of(t, 0, 0),
         (1, 0) => Value::Null,
-        (1, _) => Value::List(t.rows.iter().map(|r| cell(0, &r[0])).collect()),
-        _ => Value::List(t.rows.iter().map(|r| Value::Dict(t.cols.iter().enumerate().map(|(k, c)| (c.name.clone(), cell(k, &r[k]))).collect())).collect()),
+        (1, _) => Value::List((0..t.rows.len()).map(|r| cell_of(t, r, 0)).collect()),
+        _ => Value::List((0..t.rows.len()).map(|r| Value::Dict(t.cols.iter().enumerate().map(|(k, c)| (c.name.clone(), cell_of(t, r, k))).collect())).collect()),
     }
 }
 
 fn eval(e: &Expr, vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value, String> {
     Ok(match e {
         Expr::Lit(v) => v.clone(),
-        Expr::Var(n) => vars.get(n).cloned().ok_or(format!("\"{n}\" has no value"))?,
+        // (A query's rows read here, the first time they're wanted.)
+        Expr::Var(n) => vars.get(n).cloned().ok_or(format!("\"{n}\" has no value"))?.data(host)?,
         Expr::List(items) => Value::List(items.iter().map(|x| eval(x, vars, d, host)).collect::<Result<_, _>>()?),
         Expr::Dict(pairs) => Value::Dict(pairs.iter().map(|(k, x)| Ok((k.clone(), eval(x, vars, d, host)?))).collect::<Result<_, String>>()?),
         Expr::Template(pieces) => {
             let mut s = String::new();
             for p in pieces {
                 match p {
-                    Piece::Text(t) => s += &put_amp(t, vars, d)?,
+                    Piece::Text(t) if has_amp(t) => s += &put_in(t, vars, d, true, Some(&mut *host))?,
+                    Piece::Text(t) => s += t,
                     Piece::Expr(x) => s += &eval(x, vars, d, host)?.shown(),
                 }
             }
             Value::Str(s)
         }
-        Expr::Amp(t) => Value::Str(put_amp(t, vars, d)?),
+        Expr::Amp(t) => Value::Str(put_in(t, vars, d, true, Some(host))?),
         Expr::Query(q) => {
             let sql = put(q, vars, d)?;
             from_table(&host.query(&sql)?)
@@ -2612,6 +2790,7 @@ fn eval(e: &Expr, vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value,
             }
             op => binary(op, eval(a, vars, d, host)?, eval(b, vars, d, host)?)?,
         },
+        Expr::Pipe(x, Conv::Sql(mode)) => sql_of(x, *mode, vars, d, host)?,
         Expr::Pipe(x, c) if c.on_items() => on_items(eval(x, vars, d, host)?, c, vars, d, host)?,
         Expr::Pipe(x, c) => convert(eval(x, vars, d, host)?, c)?,
         Expr::Range(s) => {
@@ -2638,6 +2817,80 @@ fn eval(e: &Expr, vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value,
             v
         }
     })
+}
+
+/// Rows past which `| sql` (as a table of values) says it's a lot.
+const MANY_ROWS: usize = 1000;
+
+/// `x | sql`: SQL that gives what `x` holds, to put in with &. A query
+/// not read yet: its own text (run again where it's put); read (or
+/// `rows`): its rows as a table; any other value: as a table too.
+fn sql_of(x: &Expr, mode: Option<bool>, vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value, String> {
+    let q = match x {
+        Expr::Var(n) => match vars.get(n) {
+            Some(Value::Query(q)) => Some(q.clone()),
+            Some(_) => None,
+            None => return Err(format!("\"{n}\" has no value")),
+        },
+        _ => None,
+    };
+    if let Some(q) = &q {
+        if mode == Some(true) || (mode.is_none() && !q.read()) {
+            return Ok(Value::Str(q.sql.trim().trim_end_matches(';').trim_end().to_string()));
+        }
+    } else if mode == Some(true) {
+        return Err("| sql text: only a query's own value (@var x = query) has its text".into());
+    }
+    // Columns and rows of values.
+    let (cols, rows): (Vec<String>, Vec<Vec<Value>>) = match &q {
+        Some(q) => {
+            let t = q.table(host)?;
+            (t.cols.iter().map(|c| c.name.clone()).collect(), (0..t.rows.len()).map(|r| (0..t.cols.len()).map(|k| cell_of(t, r, k)).collect()).collect())
+        }
+        None => match eval(x, vars, d, host)? {
+            Value::List(items) if items.iter().all(|i| matches!(i, Value::Dict(_))) && !items.is_empty() => {
+                let Value::Dict(first) = &items[0] else { unreachable!() };
+                let cols: Vec<String> = first.iter().map(|(k, _)| k.clone()).collect();
+                let rows = items.iter().map(|i| cols.iter().map(|c| i.field(c).cloned().unwrap_or(Value::Null)).collect()).collect();
+                (cols, rows)
+            }
+            Value::List(items) => (vec!["value".into()], items.into_iter().map(|v| vec![v]).collect()),
+            Value::Dict(fields) => (fields.iter().map(|(k, _)| k.clone()).collect(), vec![fields.into_iter().map(|(_, v)| v).collect()]),
+            v => (vec!["value".into()], vec![vec![v]]),
+        },
+    };
+    if rows.len() > MANY_ROWS {
+        host.print(format!("| sql: {} rows put in as values — | sql text puts the query itself in, if a snapshot isn't needed", rows.len()));
+    }
+    Ok(Value::Str(rows_sql(&cols, &rows, d, q.is_some())?))
+}
+
+/// A table of values as a query: `select 1 as a, 'x' as b union all
+/// select …` (Oracle: from dual); none — the columns, no rows.
+pub fn rows_sql(cols: &[String], rows: &[Vec<Value>], d: Dialect, exact: bool) -> Result<String, String> {
+    // (A query's own names as they are; a value's bare where the database
+    // takes them so, its case folded: "a" is then x.a as usual.)
+    let name = |c: &str| {
+        let f = match d {
+            Dialect::Postgres => c.to_lowercase(),
+            Dialect::Oracle => c.to_uppercase(),
+            _ => c.to_string(),
+        };
+        if !exact && crate::sql::complete::quote(&f, d) == f { c.to_string() } else { crate::sql::complete::quote(c, d) }
+    };
+    let names: Vec<String> = cols.iter().map(|c| name(c)).collect();
+    let dual = if d == Dialect::Oracle { " from dual" } else { "" };
+    if rows.is_empty() {
+        let list = names.iter().map(|n| format!("NULL as {n}")).collect::<Vec<_>>().join(", ");
+        return Ok(format!("select {list}{dual} where 1 = 0"));
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        let vals = r.iter().map(|v| v.sql(d)).collect::<Result<Vec<_>, _>>()?;
+        let list = if i == 0 { vals.iter().zip(&names).map(|(v, n)| format!("{v} as {n}")).collect::<Vec<_>>().join(", ") } else { vals.join(", ") };
+        out.push(format!("select {list}{dual}"));
+    }
+    Ok(out.join("\nunion all\n"))
 }
 
 /// A collection's operation (| push, | pop, | map …).
@@ -2879,13 +3132,25 @@ impl Host for NoHost {
 /// first pass. What can't be told is left out.
 pub fn static_vars(text: &str, upto: usize, d: Dialect) -> Vars {
     let mut vars = Vars::default();
-    for (r, src) in directives(text, d) {
+    let found = directives(text, d);
+    for (i, (r, src)) in found.iter().enumerate() {
         if r.start >= upto {
             break;
         }
-        let Ok(line) = read_line(&src, 0) else { continue };
+        let Ok(line) = read_line(src, 0) else { continue };
         let ev = |e: &Expr, vars: &Vars| eval(e, vars, d, &mut NoHost).ok();
         match line {
+            // A query's block: its text (not run here), so `&{x | sql}`
+            // is known.
+            Line::Query { name, op, rest, text: as_text } => {
+                let body = crate::sql::runnable(&text[r.end..found.get(i + 1).map_or(text.len(), |n| n.0.start)], d);
+                match put(&body, &vars, d) {
+                    Ok(sql) if op == "=" && rest.is_none() => vars.set(&name, if as_text { Value::Str(sql) } else { Value::Query(std::sync::Arc::new(QueryVal::new(sql))) }),
+                    _ => {
+                        vars.globals.remove(&name);
+                    }
+                }
+            }
             Line::Node(Node::Set { name, op, value, .. }) => {
                 let v = match &value {
                     Some(e) => ev(e, &vars),
@@ -2989,7 +3254,7 @@ pub fn eval_plain(src: &str, vars: &Vars, d: Dialect) -> Result<Value, String> {
 /// ending the name. Names with no value stay as they are (strings and
 /// comments too).
 pub fn put(sql: &str, vars: &Vars, d: Dialect) -> Result<String, String> {
-    put_in(sql, vars, d, false)
+    put_in(sql, vars, d, false, None)
 }
 
 /// A `&` that would put something in: `&name`, `&{…}`.
@@ -2997,16 +3262,7 @@ fn has_amp(s: &str) -> bool {
     s.match_indices('&').any(|(i, _)| s[i + 1..].trim_start_matches('&').starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '{'))
 }
 
-/// A directive's string with its `&x`, `&x.field`, `&{…}` put in as text
-/// (anywhere in it; a name with no value stays as written; `:` untouched).
-pub fn put_amp(text: &str, vars: &Vars, d: Dialect) -> Result<String, String> {
-    if !has_amp(text) {
-        return Ok(text.to_string());
-    }
-    put_in(text, vars, d, true)
-}
-
-fn put_in(sql: &str, vars: &Vars, d: Dialect, plain: bool) -> Result<String, String> {
+fn put_in(sql: &str, vars: &Vars, d: Dialect, plain: bool, mut host: Option<&mut dyn Host>) -> Result<String, String> {
     if !sql.contains([':', '&']) {
         return Ok(sql.to_string());
     }
@@ -3049,7 +3305,16 @@ fn put_in(sql: &str, vars: &Vars, d: Dialect, plain: bool) -> Result<String, Str
                 i += 1;
                 continue;
             };
-            let v = eval_plain(&sql[j + 1..j + close], vars, d).map_err(|m| format!("{}: {m}", &sql[i..j + close + 1]))?;
+            let v = match host.as_deref_mut() {
+                // (A query's rows read where they're wanted.)
+                Some(h) => P::new(&sql[j + 1..j + close]).and_then(|mut p| {
+                    let e = p.list_or_expr()?;
+                    p.done()?;
+                    eval(&e, vars, d, h)
+                }),
+                None => eval_plain(&sql[j + 1..j + close], vars, d),
+            }
+            .map_err(|m| format!("{}: {m}", &sql[i..j + close + 1]))?;
             (v, j + close + 1)
         } else if ident_at(j) {
             let e = name_end(j);
@@ -3057,7 +3322,10 @@ fn put_in(sql: &str, vars: &Vars, d: Dialect, plain: bool) -> Result<String, Str
                 i = e;
                 continue;
             };
-            let mut v = v.clone();
+            let mut v = match (v, host.as_deref_mut()) {
+                (Value::Query(_), Some(h)) => v.clone().data(h).map_err(|m| format!("{}: {m}", &sql[i..e]))?,
+                _ => v.clone(),
+            };
             let mut e = e;
             // Fields: .name while it's a row / dictionary that has it.
             while b.get(e) == Some(&b'.') && ident_at(e + 1) {
@@ -3217,6 +3485,66 @@ mod tests {
     fn go(src: &str, host: &mut Fake) -> Result<End, Mistake> {
         let p = prog(src)?;
         run(&p, &mut Vars::default(), Dialect::ClickHouse, false, host)
+    }
+
+    #[test]
+    fn query_blocks() {
+        let mut h = Fake::default();
+        h.answers.insert("select id, name from t where n = 7".into(), table(&["id", "name"], &[&["1", "a"], &["2", "b"]]));
+        // Not read while only its text is put in.
+        let src = r#"-- @set n = 7
+-- @var top = query
+select id, name
+  from t
+ where n = &n;
+-- @end query
+with x as (&{top | sql})
+select * from x;
+-- @print(top | sql)
+"#;
+        assert_eq!(go(src, &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["with x as (select id, name\n  from t\n where n = 7)\nselect * from x", "> select id, name\n  from t\n where n = 7"]);
+        // Read once its rows are wanted; then | sql gives those rows.
+        let mut h = Fake::default();
+        h.answers.insert("select id, name from t".into(), table(&["id", "name"], &[&["1", "a"], &["2", "b"]]));
+        let src = "-- @var top = query\nselect id, name from t\n-- @end\n-- @for r in top\n-- @print(r.name)\n-- @end for\n-- @print(len(top))\nselect * from (&{top | sql}) s;\nselect &{top | sql text};";
+        assert_eq!(go(src, &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["? select id, name from t", "> a", "> b", "> 2", "select * from (select '1' as id, 'a' as name\nunion all\nselect '2', 'b') s", "select select id, name from t"]);
+        // Pipes on its line, as text, +=.
+        let mut h = Fake::default();
+        h.answers.insert("select id, name from t".into(), table(&["id", "name"], &[&["1", "a"], &["2", "b"]]));
+        let src = "-- @var names = query | map it.name | join '-'\nselect id, name from t\n-- @end query\n-- @var q = query as text\nselect 1\n-- @end query\n-- @print(names, ' ', q)";
+        assert_eq!(go(src, &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["? select id, name from t", "> a-b select 1"]);
+        // In a loop: each pass its own &i.
+        let mut h = Fake::default();
+        let src = "-- @for i in 1..2\n-- @var q = query\nselect &i\n-- @end query\n-- @print(q | sql)\n-- @end for";
+        assert_eq!(go(src, &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["> select 1", "> select 2"]);
+        // A value's own table; none.
+        assert_eq!(rows_sql(&["a".into()], &[], Dialect::Oracle, false).unwrap(), "select NULL as a from dual where 1 = 0");
+        assert_eq!(rows_sql(&["a".into(), "B".into()], &[vec![Value::Int(1), Value::Null]], Dialect::Postgres, true).unwrap(), "select 1 as a, NULL as \"B\"");
+    }
+
+    #[test]
+    fn query_blocks_wrong() {
+        let wrong = |src: &str| prog(src).err().map(|m| (m.line, m.msg)).unwrap_or_default();
+        assert_eq!(wrong("-- @var q = query\nselect 1;\nselect 2;\n-- @end query").0, 1);
+        assert!(wrong("-- @var q = query\n-- @set x = 1\nselect 1\n-- @end query").1.contains("only SQL"));
+        assert!(wrong("-- @var q = query\nselect 1\n-- @end for").1.contains("closes the @query"));
+        assert!(wrong("-- @var q = query\nselect 1").1.contains("isn't closed"));
+        // Not a block: a name that starts with query, == query.
+        assert!(prog("-- @set query_n = 1\n-- @set q = query_n + 1\n-- @if q == 2\nselect 1\n-- @end if").is_ok());
+        assert_eq!(shape("-- @var top = query"), Some(Shape::Open));
+        assert_eq!(shape("-- @rows += query | map it.id"), Some(Shape::Open));
+        assert_eq!(shape("-- @set q = query as text"), Some(Shape::Open));
+        assert_eq!(shape("-- @set q = query_n"), Some(Shape::Plain));
+        assert_eq!(shape("-- @end query"), Some(Shape::Close));
+        let mut open = Vec::new();
+        let show = |c: &str, open: &mut Vec<Paint>| paint(c, open).unwrap().into_iter().map(|(r, p)| format!("{}:{p:?}", &c[r])).collect::<Vec<_>>().join(" ");
+        assert_eq!(show("-- @var q = query as text", &mut open), "--:Mark @var:Var q:Name =:Op query:Var as:Var text:Var");
+        assert_eq!(show("-- @end query", &mut open), "--:Mark @end query:Var");
+        assert_eq!(show("-- @x = top | sql rows", &mut Vec::new()), "--:Mark @:Var x:Name =:Op top:Name |:Op sql:Var rows:Name");
     }
 
     #[test]

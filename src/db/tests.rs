@@ -1101,3 +1101,47 @@ fn clickhouse_script() {
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(printed, ["total 60", "k 6, next day 2026-11-02, 01.11.2026"]);
 }
+
+/// `@var x = query … @end query` and `&{x | sql}` (its text, its rows as
+/// literals) on each server.
+#[test]
+fn query_blocks_on_real_servers() {
+    for (var, kind) in [("ZAPROS_TEST_PG", Kind::Postgres), ("ZAPROS_TEST_CH", Kind::ClickHouse), ("ZAPROS_TEST_ORA", Kind::Oracle)] {
+        let Some((sp, pw)) = spec(var, kind) else { continue };
+        let dual = if kind == Kind::Oracle { " from dual" } else { "" };
+        let day = match kind {
+            Kind::ClickHouse => "toDate('2026-01-02')",
+            _ => "date '2026-01-02'",
+        };
+        let src = format!(
+            "-- @var q = query\nselect 1 as n, 'a''b' as s, {day} as d{dual}\nunion all\nselect 2, null, {day}{dual}\n-- @end query\n\
+             -- @set before = (select count(*) from (&{{q | sql}}) x)\n\
+             -- @print(len(q))\n\
+             -- @set rows = (select count(*) from (&{{q | sql}}) x)\n\
+             -- @set text = (select count(*) from (&{{q | sql text}}) x)\n\
+             -- @set none = (select count(*) from (&{{q | filter it.n > 5 | sql}}) x)\n\
+             -- @print(before, ' ', rows, ' ', text, ' ', none)\n"
+        );
+        let d = kind.dialect();
+        let prog = crate::script::parse(&src, 0, &src, d, false).unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let w = Worker::spawn(sp, pw.into(), tx, egui::Context::default());
+        w.send(Req::Script { run: 1, prog: Box::new(prog), vars: Box::default(), scope: None, limit: 500, go_on: false });
+        let mut printed = Vec::new();
+        let mut failed = Vec::new();
+        wait_for(&rx, |w| match w {
+            What::Note { text, .. } => {
+                printed.push(text);
+                None
+            }
+            What::ScriptError { line, msg, .. } => {
+                failed.push(format!("{line}: {msg}"));
+                None
+            }
+            What::Finished { run: 1, .. } => Some(()),
+            _ => None,
+        });
+        assert!(failed.is_empty(), "{kind:?}: {failed:?}");
+        assert_eq!(printed, ["2", "2 2 2 0"], "{kind:?}");
+    }
+}

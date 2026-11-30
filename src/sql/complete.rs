@@ -1098,7 +1098,8 @@ fn directive_hints(src: &str, at: usize, d: Dialect, forced: bool) -> Option<Hin
                         "for" => "for",
                         "while" => "while",
                         "if" => "if",
-                        _ => "match",
+                        "match" => "match",
+                        _ => "query",
                     });
                 }
                 Some(crate::script::Shape::Close) => {
@@ -1704,6 +1705,9 @@ mod tests {
         };
         assert_eq!(hs("-- @set q = 'select u.‸ from users u'")[..2], ["id", "name"]);
         assert!(hs("-- @set q = 'sel‸").iter().any(|l| l == "SELECT"), "{:?}", hs("-- @set q = 'sel‸"));
+        // A query block's columns through &{x | sql}.
+        let src = "-- @var big = query\nselect customer_id, sum(total) as s from orders group by 1\n-- @end query\nselect b.‸ from (&{big | sql}) b;";
+        assert_eq!(hs(src)[..2], ["customer_id", "s"]);
         let (r, labels, _) = h("-- @set shard = 1\nselect * from ev_&sh‸").unwrap();
         assert_eq!((r, labels), (36..38, vec!["shard".to_string()]));
         let (_, labels, _) = h("-- @for d in 1..3 step 1 ‸").map(|x| x).unwrap_or_default();

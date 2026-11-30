@@ -4136,3 +4136,27 @@ fn more_rows_after_a_script() {
         assert!(h.state().rt[&id].run.is_none(), "it's done");
     }
 }
+
+/// `@var x = query … @end query`: its rows read for a loop, its text (or
+/// its rows) put in a later query by `&{x | sql}`.
+#[test]
+fn query_block_in_a_script() {
+    let text = "-- @var big = query\nselect customer_id, sum(total) as s\n  from orders\n group by customer_id\n-- @end query\nselect c.name, b.s from customers c join (&{big | sql}) b on b.customer_id = c.id order by 1;\n-- @for r in big\n-- @print(r.customer_id, ': ', r.s)\n-- @end for\nselect count(*) as n from (&{big | sql rows}) x;\n";
+    let (mut h, _g) = harness("query-block", text, false);
+    let ctx = h.ctx.clone();
+    h.state_mut().run(&ctx, true, false);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    let rt = &h.state().rt[&id];
+    let log: Vec<&String> = rt.log.iter().map(|l| &l.text).collect();
+    assert_eq!(rt.results.len(), 2, "{log:?}");
+    // The join over the query's own text, then a count over its rows.
+    assert!(rt.results[0].table.rows.len() > 1, "{log:?}");
+    assert!(log.iter().any(|l| l.contains("join (select customer_id, sum(total) as s")), "{log:?}");
+    assert!(log.iter().any(|l| l.contains("from (select") && l.contains("union all")), "{log:?}");
+    let printed: Vec<&String> = rt.output.iter().map(|l| &l.text).collect();
+    assert!(!printed.is_empty() && printed.iter().all(|p| p.contains(": ")), "{printed:?}");
+    let n = rt.results[1].table.rows[0][0].clone().unwrap();
+    assert_eq!(n, printed.len().to_string());
+    shot(&mut h, "query-block");
+}

@@ -108,6 +108,54 @@ session as the script (so it sees the script's uncommitted changes):
 Column types come through: numbers as numbers, dates as dates, the rest as
 strings, NULL as `null`.
 
+### A query of its own lines: `= query … @end query`
+
+A long query goes under its directive as plain SQL, up to `@end query`
+(a bare `@end` too). It's coloured, hinted, checked, laid out and folded
+like any other SQL; its `&x` are put in when the block is reached (in a
+loop: each pass's).
+
+```sql
+-- @var top = query
+select customer_id, sum(total) s
+  from orders_&m
+ where d >= :start
+ group by 1
+ order by 2 desc
+-- @end query
+```
+
+- One statement between the two lines (`;` after it may be left out);
+  only SQL there, no directives.
+- **Read when wanted.** The query isn't run at the block: its rows are
+  read the first time they're wanted (`@for r in top`, `len(top)`,
+  `top[0].s`, `@print(top)`, `&top`), in the script's session, then kept.
+  The value is as for `(select …)` above.
+- **Pipes** go on the line: `-- @var ids = query | map it.id | unique`
+  (they read the rows at once). `-- @var q = query as text` keeps the SQL
+  as a string. `+=` works too: `-- @rows += query`.
+
+### A query's SQL in another one: `| sql`
+
+`x | sql` is SQL that gives what `x` holds, to put in with `&`:
+
+```sql
+with top as (&{top | sql})
+select c.name, t.s from customers c join top t on t.customer_id = c.id;
+```
+
+| `x` | `&{x \| sql}` puts in |
+|---|---|
+| a query whose rows weren't read | its own text (it runs again where it's put: no rows go through the client) |
+| a query whose rows were read (by a `@for` over it…) | those rows as a table: what the loop saw goes in |
+| a list of rows, a list, a value | a table of them (`select 1 as id, 'a' as name union all select …`; Oracle `from dual`) |
+
+`| sql text` always puts the query's text in, `| sql rows` always its rows
+(read then if they weren't). Past 1000 rows as values a note in Output
+says so: with no snapshot needed `| sql text` is lighter. An empty answer
+is a table with its columns and no rows. Hints know the query's columns
+through `&{x | sql}` before a run.
+
 ## 3. Variables
 
 ```sql
@@ -412,8 +460,9 @@ if         = "if" expr
 elif       = ("elif" | "else" "if") expr
 match      = "match" expr
 case       = "case" ( range | expr { "," expr } )
-set        = ("set" | "var") name "=" expr
-assign     = name ( ("=" | "+=" | "-=" | "*=" | "/=") expr | "|=" conv { "|" conv } | "++" | "--" )
+set        = ("set" | "var") name "=" ( expr | query )
+query      = "query" ( { "|" conv } | "as" "text" )   (then SQL lines, then "@end" [ "query" ])
+assign     = name ( ("=" | "+=") query | ("=" | "+=" | "-=" | "*=" | "/=") expr | "|=" conv { "|" conv } | "++" | "--" )
 for        = "for" name [ "," name ] [ "as" ( format | conv ) ] "in" source
 source     = range | expr
 range      = expr ".." expr [ pipe ] [ "step" [ number ] [ unit ] ]
@@ -437,6 +486,7 @@ conv       = "number" | "string" [ format ] | "list" | "date" [ format ]
            | "push" arg [ "at" arg ] | "pop" [ arg ] | "remove" arg
            | "map" fn | "filter" fn | "sort" [ "by" fn ] [ "desc" | "asc" ]
            | "reverse" | "unique" | "join" [ arg ] | "range" [ number ] unit
+           | "sql" [ "text" | "rows" ]
 arg        = expr                              (a "|" ends it, unless in brackets)
 fn         = [ name "=>" ] arg                 (without a name: "it")
 post       = atom { "." name | "[" expr "]" | "(" args ")" }

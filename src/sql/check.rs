@@ -273,7 +273,8 @@ fn clauses(src: &str, st: &[Tok], d: Dialect, known: Option<&Known>, out: &mut V
             if !free {
                 let mut j = k + 1;
                 let mut found = false;
-                while j < s.len() && depth[j] >= depth[k] && !(depth[j] == depth[k] && (is_end(j) || matches!(words[j].as_str(), "JOIN" | "WHERE" | "GROUP" | "ORDER" | "UNION" | "LIMIT" | "WINDOW" | "HAVING" | "PREWHERE" | "SETTINGS"))) {
+                // (A bracket opened after it closes at its depth: not its end.)
+                while j < s.len() && depth[j] >= depth[k] && !(depth[j] == depth[k] && (is_end(j) && s[j].kind != Tk::Close || matches!(words[j].as_str(), "JOIN" | "WHERE" | "GROUP" | "ORDER" | "UNION" | "LIMIT" | "WINDOW" | "HAVING" | "PREWHERE" | "SETTINGS"))) {
                     if depth[j] == depth[k] && matches!(words[j].as_str(), "ON" | "USING") {
                         found = true;
                         break;
@@ -420,6 +421,7 @@ mod tests {
         assert_eq!(errs("select * from a join b where 1=1", Dialect::Postgres), vec![("join".into(), Sev::Warning), ("where".into(), Sev::Error)]);
         assert!(errs("select * from a cross join b; select count(*) from t; insert into t (a, b) values (1, 2)", Dialect::Postgres).is_empty());
         assert!(errs("select * from a left join b on a.id = b.id where a.x in (1, 2)", Dialect::Postgres).is_empty());
+        assert!(errs("select * from a join (select x from b) s on s.x = a.x", Dialect::Postgres).is_empty());
         assert!(errs("insert into t values (1) on conflict (id) do update set a = 1", Dialect::Postgres).is_empty());
     }
 

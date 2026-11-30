@@ -265,7 +265,10 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   `| map it * 2`, `| filter it > 3`, `| sort by it.n desc`, `| unique`,
   `| join`, in place `@ls |= pop`);
   `@while` (a query in its condition: waiting for mutations), `@if` /
-  `@elif` / `@else`, `@match` / `@case`, `@print`, `@pause`, `@on error`.
+  `@elif` / `@else`, `@match` / `@case`, `@print`, `@pause`, `@on error`;
+  a long query as plain SQL lines under `@var top = query` up to `@end
+  query` (read only when its rows are wanted), put into a later query by
+  `&{top | sql}` — its own text, or the rows a loop over it saw.
   In SQL `:x` puts a value in, `&x` text as it is (`events_&i`,
   `&{d | date yyyymmdd}`), and in a directive's strings too
   (`@set t = 'events_&i'`). Progress by the results, Stop ends the loop; a
