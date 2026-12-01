@@ -90,7 +90,7 @@ pub fn lex(src: &str, d: Dialect) -> Vec<Tok> {
             continue;
         }
         let at_line_start = std::mem::replace(&mut line_start, false);
-        if c == b'-' && b.get(i + 1) == Some(&b'-') || (c == b'#' && d == Dialect::ClickHouse && b.get(i + 1) == Some(&b' ')) {
+        if c == b'-' && b.get(i + 1) == Some(&b'-') || (c == b'#' && (d == Dialect::MySql || d == Dialect::ClickHouse && b.get(i + 1) == Some(&b' '))) {
             while i < n && b[i] != b'\n' {
                 i += 1;
             }
@@ -124,7 +124,7 @@ pub fn lex(src: &str, d: Dialect) -> Vec<Tok> {
             open = o;
             kind = Tk::Str;
         } else if c == b'\'' || (matches!(c, b'E' | b'e' | b'N' | b'n' | b'B' | b'b' | b'X' | b'x') && b.get(i + 1) == Some(&b'\'')) {
-            let backslash = matches!(c, b'E' | b'e') && d == Dialect::Postgres || d == Dialect::ClickHouse;
+            let backslash = matches!(c, b'E' | b'e') && d == Dialect::Postgres || matches!(d, Dialect::ClickHouse | Dialect::MySql);
             if c != b'\'' {
                 i += 1;
             }
@@ -132,7 +132,13 @@ pub fn lex(src: &str, d: Dialect) -> Vec<Tok> {
             i = end;
             open = o;
             kind = Tk::Str;
-        } else if c == b'"' || c == b'`' && matches!(d, Dialect::ClickHouse | Dialect::Sqlite | Dialect::Generic) {
+        } else if c == b'"' && d == Dialect::MySql {
+            // (MySQL: a string, as '…' is.)
+            let (end, o) = quoted(b, i, c, true);
+            i = end;
+            open = o;
+            kind = Tk::Str;
+        } else if c == b'"' || c == b'`' && matches!(d, Dialect::ClickHouse | Dialect::Sqlite | Dialect::Generic | Dialect::MySql) {
             let (end, o) = quoted(b, i, c, d == Dialect::ClickHouse);
             i = end;
             open = o;
@@ -329,6 +335,7 @@ mod tests {
         assert_eq!(kinds("select 'a\\'b', `x y`", Dialect::ClickHouse)[3], (Tk::Quoted, "`x y`"));
         assert_eq!(kinds("select E'a\\'b'", Dialect::Postgres)[1], (Tk::Str, "E'a\\'b'"));
         assert_eq!(kinds("x::int", Dialect::Postgres)[1], (Tk::Op, "::"));
+        assert_eq!(kinds("select `a b`, \"it\\\"s\", 'x\\'y' # note", Dialect::MySql).iter().map(|t| t.0).collect::<Vec<_>>(), [Tk::Keyword, Tk::Quoted, Tk::Comma, Tk::Str, Tk::Comma, Tk::Str, Tk::LineComment]);
         let t = lex("select 'abc", Dialect::Postgres);
         assert!(t.last().unwrap().open);
         assert_eq!(kinds("begin null; end;\n/\nselect 1 / 2", Dialect::Oracle).iter().filter(|t| t.0 == Tk::Slash).count(), 1);

@@ -295,7 +295,16 @@ fn clause_at(nodes: &[Node], i: usize) -> Option<Vec<String>> {
         _ => None,
     };
     let s = t.s.as_str();
+    let prev = i.checked_sub(1).and_then(|k| match nodes.get(k) {
+        Some(Node::T(t)) => Some((t.k, t.s.as_str())),
+        _ => None,
+    });
     let words: Vec<&str> = match s {
+        // MySQL's upsert: one clause.
+        "ON" if w(1) == Some("DUPLICATE") && w(2) == Some("KEY") && w(3) == Some("UPDATE") => vec!["ON", "DUPLICATE", "KEY", "UPDATE"],
+        "UPDATE" if prev.is_some_and(|p| p.1 == "KEY") => return None,
+        // VALUES(col) after "=": MySQL's function, not the clause.
+        "VALUES" if prev.is_some_and(|p| matches!(p.0, K::Op | K::Comma | K::Open)) => return None,
         "SELECT" | "FROM" | "WHERE" | "HAVING" | "LIMIT" | "OFFSET" | "VALUES" | "SET" | "RETURNING" | "WITH" | "WINDOW" | "JOIN" | "UPDATE" | "PREWHERE" | "QUALIFY" | "SETTINGS" => vec![s],
         "GROUP" | "ORDER" | "PARTITION" if w(1) == Some("BY") => vec![s, "BY"],
         "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" => {
@@ -1010,7 +1019,7 @@ fn format_plain(src: &str, d: Dialect, o: Options, scripted: bool) -> String {
         }
         let st = &src[r.clone()];
         let toks = lex::lex(st, d);
-        let verbatim = super::is_plsql_block(st, d) || toks.iter().any(|t| t.kind == Tk::Str && t.text(st).starts_with('$')) || toks.iter().any(|t| t.open);
+        let verbatim = super::is_plsql_block(st, d) || super::is_routine_body(st, d) || toks.iter().any(|t| t.kind == Tk::Str && t.text(st).starts_with('$')) || toks.iter().any(|t| t.open);
         let pad = " ".repeat(depth * ind);
         // Unfinished, or laid out it'd say something else: as written,
         // only cased.
@@ -1723,5 +1732,22 @@ mod unfinished_tests {
         assert!(r.as_ref().is_none_or(|(t, _)| !t.contains("END") && t.to_lowercase() == pasted.to_lowercase()), "{r:?}");
         // Finished: laid out.
         assert_eq!(f("select case when a then 1 end x from t"), "SELECT CASE WHEN a THEN 1 END x\n  FROM t");
+    }
+}
+
+#[cfg(test)]
+mod mysql_tests {
+    use super::*;
+
+    #[test]
+    fn mysql_statements() {
+        let f = |s: &str| format(s, Dialect::MySql, Options::default());
+        let a = f("select `o`.id, \"it's\" as x from orders o where o.total>10 # note\norder by 1 desc limit 10, 5");
+        assert!(a.contains("\"it's\" AS x") && a.contains("# note") && a.contains("LIMIT 10, 5"), "{a}");
+        let u = f("insert into t (a,b) values (1,'x') on duplicate key update b=values(b)");
+        assert!(u.contains("ON DUPLICATE KEY UPDATE b = VALUES"), "{u}");
+        assert_eq!(u.lines().count(), 3, "{u}");
+        let p = "create procedure p(in n int) begin declare i int default 0; if n > 0 then set i = n; end if; select i; end";
+        assert_eq!(f(p), p);
     }
 }

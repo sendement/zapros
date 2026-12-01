@@ -324,6 +324,16 @@ pub fn sql_type(kind: Kind, g: Guess) -> String {
         (Kind::Sqlite, Guess::Int | Guess::Big | Guess::Bool) => "INTEGER".into(),
         (Kind::Sqlite, Guess::Num) => "REAL".into(),
         (Kind::Sqlite, _) => "TEXT".into(),
+        (Kind::MySql, Guess::Int) => "int".into(),
+        (Kind::MySql, Guess::Big) => "bigint".into(),
+        (Kind::MySql, Guess::Num) => "double".into(),
+        (Kind::MySql, Guess::Bool) => "tinyint(1)".into(),
+        (Kind::MySql, Guess::Date) => "date".into(),
+        (Kind::MySql, Guess::Stamp) => "datetime".into(),
+        // (A key can't be text; long rows outgrow varchar.)
+        (Kind::MySql, Guess::Text(n)) if n <= 500 => format!("varchar({})", room(n)),
+        (Kind::MySql, Guess::Text(n)) if n <= 16000 => "text".into(),
+        (Kind::MySql, Guess::Text(_)) => "longtext".into(),
     }
 }
 
@@ -339,6 +349,7 @@ pub fn type_choices(kind: Kind) -> &'static [&'static str] {
         Kind::Oracle => &["NUMBER", "NUMBER(10)", "NUMBER(19)", "NUMBER(1)", "BINARY_DOUBLE", "DATE", "TIMESTAMP", "VARCHAR2(255 CHAR)", "VARCHAR2(4000 CHAR)", "CLOB"],
         Kind::ClickHouse => &["Int32", "Int64", "UInt32", "UInt64", "Float64", "Decimal(18, 4)", "Bool", "Date", "DateTime", "DateTime64(3)", "String", "LowCardinality(String)", "UUID"],
         Kind::Sqlite => &["INTEGER", "REAL", "NUMERIC", "TEXT", "BLOB"],
+        Kind::MySql => &["int", "bigint", "decimal(18,4)", "double", "tinyint(1)", "date", "datetime", "varchar(255)", "varchar(1000)", "text", "longtext", "json"],
     }
 }
 
@@ -488,6 +499,7 @@ pub fn literal(kind: Kind, ty: &str, v: Option<&str>) -> String {
     let t = t.strip_prefix("nullable(").unwrap_or(&t);
     let s = |v: &str| match kind {
         Kind::ClickHouse => crate::db::ch::literal(v),
+        Kind::MySql => crate::db::my::literal(v),
         _ => format!("'{}'", v.replace('\'', "''")),
     };
     let numeric = ["int", "number", "numeric", "decimal", "real", "float", "double", "binary_double", "serial"].iter().any(|w| t.contains(w)) && !t.contains("interval");

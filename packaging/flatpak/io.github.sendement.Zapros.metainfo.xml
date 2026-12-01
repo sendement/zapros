@@ -4,8 +4,8 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>zapros</name>
-  <summary>SQL IDE for PostgreSQL, ClickHouse, Oracle and SQLite</summary>
-  <summary xml:lang="ru">Среда для SQL: PostgreSQL, ClickHouse, Oracle и SQLite</summary>
+  <summary>SQL IDE for PostgreSQL, MySQL, ClickHouse, Oracle and SQLite</summary>
+  <summary xml:lang="ru">Среда для SQL: PostgreSQL, MySQL, ClickHouse, Oracle и SQLite</summary>
   <developer id="io.github.sendement">
     <name>Sendem</name>
   </developer>

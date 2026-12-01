@@ -1,7 +1,7 @@
 # zapros
 
-An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
-**Oracle** and **SQLite**.
+An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
+**MariaDB**, **ClickHouse**, **Oracle** and **SQLite**.
 
 ![zapros](docs/screenshot.png)
 
@@ -28,7 +28,8 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   one session for scripts, one for the object tree and hints. Slow links,
   dropped connections and long queries never block the window; a lost
   link is re-opened on the next request; a query can be stopped (PG cancel
-  request, ClickHouse `KILL QUERY`, Oracle break, SQLite interrupt), and one
+  request, MySQL and ClickHouse `KILL QUERY`, Oracle break, SQLite
+  interrupt), and one
   the server won't stop can be abandoned (its session is made anew). A
   ClickHouse session still busy a few seconds on (SESSION_IS_LOCKED) gives
   way to a new one, with a note in Messages.
@@ -36,8 +37,8 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   (see **Sessions**): runs in one session take turns, and Stop is for one
   run — a run still waiting its turn is just dropped, the one running in
   another notebook goes on.
-  Links a firewall or a VPN drops silently are caught: PostgreSQL TCP
-  keepalives (a dead link is told within about a minute), Oracle
+  Links a firewall or a VPN drops silently are caught: PostgreSQL and
+  MySQL TCP keepalives (a dead link is told within about a minute), Oracle
   `EXPIRE_TIME` probes each minute, and a session idle for over a minute
   is pinged (10 s) before use, made anew when it doesn't answer. ClickHouse
   over HTTP has no heartbeat, so a query whose answer is awaited is looked
@@ -67,15 +68,17 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   back, Stop, rename, restart and "move the current tab here" are at hand.
   A session nobody is in any more is closed, unless something still runs
   there or it holds changes not committed.
-- **Transactions** (PostgreSQL, Oracle, SQLite): auto-commit per
+- **Transactions** (PostgreSQL, MySQL, Oracle, SQLite): auto-commit per
   session (off by default), switchable from the toolbar. A SQLite
   transaction that only read is ended at once. With it off, changes gather
   until Commit or Roll back; the toolbar and status line show when some
   are pending, and switching auto-commit on, disconnecting or closing the
   window asks what to do with them. In PostgreSQL each statement runs under
   a savepoint, so one that fails is undone alone and the transaction goes
-  on. ClickHouse has no transactions: the controls hide.
-- **Errors in plain words** (PostgreSQL, ClickHouse, Oracle, SQLite): the
+  on. MySQL commits by itself before DDL (CREATE, ALTER, DROP…): what's
+  pending is counted from that point. ClickHouse has no transactions: the
+  controls hide.
+- **Errors in plain words** (PostgreSQL, MySQL, ClickHouse, Oracle, SQLite): the
   server's answer read by its code — "no column «totl»", "the statement ends
   too early", "column «total» must be in GROUP BY…" — with the name it's
   about lit red in the code the way a pick is, its line faintly red to the
@@ -450,6 +453,25 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   Ctrl+Shift+Z, Ctrl+D a copy, Delete; tools by keys V R O D T B E A.
 - **SQLite triggers** (`CREATE TRIGGER … BEGIN …; END;`) run and split
   as one statement.
+- **MySQL / MariaDB.** Databases in the tree with their tables (a comment
+  or "~N rows"), views, functions, procedures, triggers and events;
+  columns, keys and indexes of a table; their code by `SHOW CREATE`.
+  Procedures, functions, triggers and events with a `BEGIN … END` body
+  (`IF … END IF`, `WHILE … END WHILE`, `REPEAT`, `LOOP`) run as one
+  statement without `DELIMITER`, are checked block by block and left as
+  written by the formatter. `` `names` ``, `"strings"` and `#` comments
+  are read MySQL's way; `ON DUPLICATE KEY UPDATE` is laid as one clause.
+  Rows past the limit stop the query on the server (`KILL QUERY` from a
+  side connection), so a big table isn't read to its end; server warnings
+  (`SHOW WARNINGS`) go to Messages; `BINARY` / `BLOB` values that aren't
+  text show as `0x…`, `bit` as a number. Errors by their code: unknown
+  table, column or function (with what was meant), the syntax error's
+  "near …" lit where it is, duplicates, `NULL`, values too long or wrong,
+  foreign keys, `GROUP BY` under `ONLY_FULL_GROUP_BY`, lock waits and
+  deadlocks, rights, safe update mode. The table designer writes `MODIFY
+  COLUMN` with the column whole, `RENAME INDEX`, BTREE / HASH / FULLTEXT /
+  SPATIAL indexes; import makes `varchar`, `text`, `datetime`,
+  `tinyint(1)`. TLS: disable / prefer / require.
 - **The side panel put away** by its button at the window's corner (it
   stays there either way; Ctrl+B),
   a double click on its edge, or its edge pulled well past its narrowest;

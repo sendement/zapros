@@ -29,10 +29,11 @@ pub enum Dialect {
     ClickHouse,
     Oracle,
     Sqlite,
+    MySql,
 }
 
 impl Dialect {
-    pub const ALL: [Dialect; 5] = [Dialect::Generic, Dialect::Postgres, Dialect::ClickHouse, Dialect::Oracle, Dialect::Sqlite];
+    pub const ALL: [Dialect; 6] = [Dialect::Generic, Dialect::Postgres, Dialect::ClickHouse, Dialect::Oracle, Dialect::Sqlite, Dialect::MySql];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -41,6 +42,7 @@ impl Dialect {
             Dialect::ClickHouse => "ClickHouse",
             Dialect::Oracle => "Oracle",
             Dialect::Sqlite => "SQLite",
+            Dialect::MySql => "MySQL",
         }
     }
 }
@@ -74,6 +76,17 @@ const CH: &[&str] = &[
     "DATABASES", "TABLES", "PROCESSLIST", "MODIFY", "CODEC", "ALIAS", "EPHEMERAL", "PROJECTION", "MUTATION", "WATCH", "LIVE", "REFRESH", "EVERY", "APPEND", "EXCHANGE", "QUALIFY",
 ];
 
+const MY: &[&str] = &[
+    "AUTO_INCREMENT", "ENGINE", "CHARSET", "CHARACTER", "UNSIGNED", "ZEROFILL", "REPLACE", "IGNORE", "DUPLICATE", "STRAIGHT_JOIN", "SQL_CALC_FOUND_ROWS", "HIGH_PRIORITY", "LOW_PRIORITY", "DELAYED",
+    "REGEXP", "RLIKE", "DIV", "XOR", "SOUNDS", "DELIMITER", "DECLARE", "HANDLER", "CONTINUE", "EXIT", "SIGNAL", "RESIGNAL", "SQLSTATE", "SQLEXCEPTION", "SQLWARNING", "LOOP", "LEAVE", "ITERATE", "REPEAT",
+    "UNTIL", "WHILE", "DO", "RETURN", "RETURNS", "ELSEIF", "CURSOR", "OPEN", "CLOSE", "CALL", "DETERMINISTIC", "READS", "MODIFIES", "SQL", "DEFINER", "INVOKER", "SECURITY", "EVENT", "SCHEDULE", "EVERY",
+    "STARTS", "ENDS", "COMPLETION", "PRESERVE", "ENABLE", "DISABLE", "LOCK", "UNLOCK", "TABLES", "SHARE", "MODE", "SKIP", "LOCKED", "NOWAIT", "FORCE", "STATUS", "VARIABLES", "PROCESSLIST", "KILL",
+    "QUERY", "DATABASES", "COLUMNS", "FIELDS", "GENERATED", "ALWAYS", "STORED", "VIRTUAL", "FULLTEXT", "SPATIAL", "BTREE", "HASH", "OUT", "INOUT", "INTERVAL", "LOAD", "DATA", "INFILE", "OUTFILE",
+    "TERMINATED", "ENCLOSED", "ESCAPED", "LINES", "STARTING", "OPTIMIZE", "ANALYZE", "REPAIR", "CHECKSUM", "FLUSH", "MODIFY", "CHANGE", "AFTER", "FIRST", "ALGORITHM", "INSTANT", "INPLACE", "COPY",
+    "PARTITIONS", "PARTITIONING", "LESS", "THAN", "MAXVALUE", "WARNINGS", "ERRORS", "PRIVILEGES", "IDENTIFIED", "ROLLUP", "DUAL", "LATERAL", "RECURSIVE", "SEPARATOR", "MEMBER", "JSON_TABLE",
+    "NESTED", "PATH", "ORDINALITY", "COLLATE", "BINARY", "SIGNED", "TEMPTABLE", "UNDEFINED", "MERGE", "ACCOUNT", "USER", "ROLE", "SESSION", "GLOBAL", "PERSIST",
+];
+
 const LITE: &[&str] = &["AUTOINCREMENT", "PRAGMA", "VACUUM", "ATTACH", "DETACH", "GLOB", "REGEXP", "ABORT", "FAIL", "IGNORE", "CONFLICT", "INSTEAD", "RAISE", "WITHOUT", "ROWID", "STRICT", "RETURNING", "DO", "NOTHING", "INDEXED"];
 
 /// A word that may come before JOIN in a join's name (LEFT, OUTER, GLOBAL,
@@ -88,6 +101,7 @@ pub fn keywords(d: Dialect) -> Vec<&'static str> {
         Dialect::Oracle => ORA,
         Dialect::ClickHouse => CH,
         Dialect::Sqlite => LITE,
+        Dialect::MySql => MY,
         Dialect::Generic => &[],
     };
     let mut v: Vec<&str> = COMMON.iter().chain(extra).copied().collect();
@@ -151,6 +165,14 @@ pub fn functions(d: Dialect) -> Vec<&'static str> {
             "avg", "min", "max",
         ],
         Dialect::Sqlite => &["DATE", "TIME", "DATETIME", "JULIANDAY", "STRFTIME", "IFNULL", "IIF", "INSTR", "PRINTF", "GROUP_CONCAT", "JSON_EXTRACT", "JSON_OBJECT", "JSON_ARRAY", "RANDOM", "TYPEOF", "TOTAL", "CHANGES", "LAST_INSERT_ROWID", "HEX", "QUOTE", "UNICODE", "CHAR", "LIKELIHOOD", "ZEROBLOB"],
+        Dialect::MySql => &[
+            "NOW", "CURDATE", "CURTIME", "SYSDATE", "UTC_TIMESTAMP", "DATE_FORMAT", "STR_TO_DATE", "DATE_ADD", "DATE_SUB", "DATEDIFF", "TIMESTAMPDIFF", "TIMESTAMPADD", "UNIX_TIMESTAMP", "FROM_UNIXTIME",
+            "LAST_DAY", "DAYOFWEEK", "DAYOFMONTH", "DAYOFYEAR", "WEEK", "WEEKDAY", "QUARTER", "MAKEDATE", "IFNULL", "IF", "ISNULL", "GROUP_CONCAT", "CONCAT_WS", "LOCATE", "INSTR", "FIND_IN_SET", "FIELD",
+            "ELT", "SUBSTRING_INDEX", "LEFT", "RIGHT", "REVERSE", "REPEAT", "SPACE", "CHAR_LENGTH", "HEX", "UNHEX", "MD5", "SHA1", "SHA2", "UUID", "UUID_TO_BIN", "BIN_TO_UUID", "RAND", "TRUNCATE", "FORMAT",
+            "CONV", "JSON_EXTRACT", "JSON_UNQUOTE", "JSON_OBJECT", "JSON_ARRAY", "JSON_ARRAYAGG", "JSON_OBJECTAGG", "JSON_CONTAINS", "JSON_SET", "JSON_REMOVE", "JSON_LENGTH", "JSON_KEYS", "JSON_TABLE",
+            "REGEXP_LIKE", "REGEXP_REPLACE", "REGEXP_SUBSTR", "LAST_INSERT_ID", "ROW_COUNT", "FOUND_ROWS", "DATABASE", "SCHEMA", "VERSION", "CONNECTION_ID", "CURRENT_USER", "SLEEP", "BENCHMARK",
+            "INET_ATON", "INET_NTOA", "BIT_COUNT", "ANY_VALUE", "STD", "STDDEV", "VARIANCE", "PERCENT_RANK", "CUME_DIST", "NTH_VALUE", "CONVERT_TZ", "TIME_FORMAT", "SEC_TO_TIME", "TIME_TO_SEC",
+        ],
         Dialect::Generic => &[],
     };
     let mut v: Vec<&str> = FUNCTIONS.iter().chain(extra).copied().collect();
@@ -183,6 +205,11 @@ pub fn unquote(s: &str) -> &str {
     inner.strip_suffix(['"', '`', ']']).unwrap_or(inner)
 }
 
+/// A name's text: its quotes off if it has any.
+pub fn unquote_any(s: &str) -> &str {
+    if s.starts_with(['"', '`', '[']) { unquote(s) } else { s }
+}
+
 /// The first `n` words of a statement, lower case (comments skipped).
 pub fn first_words(sql: &str, n: usize) -> Vec<String> {
     let t = lex::lex(sql, Dialect::Generic);
@@ -202,6 +229,22 @@ pub fn is_plsql_block(sql: &str, d: Dialect) -> bool {
     }
     let toks = lex::lex(sql, d);
     plsql_start(sql, &toks)
+}
+
+/// A MySQL routine (CREATE … PROCEDURE / FUNCTION / TRIGGER / EVENT)
+/// with a BEGIN … END body: its ";"s are inside it.
+pub fn is_routine_body(sql: &str, d: Dialect) -> bool {
+    if d != Dialect::MySql {
+        return false;
+    }
+    let toks = lex::lex(sql, d);
+    mysql_routine(sql, &toks) && toks.iter().any(|t| t.kind == Tk::Keyword && t.text(sql).eq_ignore_ascii_case("BEGIN"))
+}
+
+/// CREATE [DEFINER = …] PROCEDURE / FUNCTION / TRIGGER / EVENT.
+fn mysql_routine(src: &str, toks: &[Tok]) -> bool {
+    let w = lead_words(src, &toks[..toks.len().min(40)], 12);
+    w.first().is_some_and(|x| x == "CREATE") && w[1..].iter().take_while(|x| !matches!(x.as_str(), "AS" | "(" | "TABLE" | "VIEW" | "INDEX")).any(|x| matches!(x.as_str(), "TRIGGER" | "PROCEDURE" | "FUNCTION" | "EVENT"))
 }
 
 fn plsql_start(src: &str, toks: &[Tok]) -> bool {
@@ -241,13 +284,36 @@ pub fn split(src: &str, d: Dialect, blank_lines: bool) -> Vec<Range<usize>> {
             block = d == Dialect::Oracle && plsql_start(src, &toks[k..(k + 16).min(toks.len())]);
             let w = lead_words(src, &toks[k..(k + 12).min(toks.len())], 3);
             trigger = matches!(d, Dialect::Sqlite | Dialect::Generic) && w.first().is_some_and(|x| x == "CREATE") && w[1..].iter().any(|x| x == "TRIGGER");
+            if d == Dialect::MySql {
+                // CREATE [DEFINER = …] PROCEDURE / FUNCTION / TRIGGER / EVENT:
+                // its BEGIN … END body holds ";"s.
+                trigger = mysql_routine(src, &toks[k..(k + 40).min(toks.len())]);
+            }
             nest = 0;
         }
         if trigger && matches!(t.kind, Tk::Keyword | Tk::Word) {
-            match t.text(src).to_ascii_uppercase().as_str() {
-                "BEGIN" | "CASE" => nest += 1,
-                "END" => nest -= 1,
-                _ => {}
+            let up = t.text(src).to_ascii_uppercase();
+            if d == Dialect::MySql {
+                // IF / WHILE / LOOP / REPEAT blocks too (END IF…); not
+                // IF(…), IF EXISTS, REPEAT(…), nor the word after END.
+                let next = toks[k + 1..].iter().find(|t| !t.trivia());
+                let prev = toks[..k].iter().rev().find(|t| !t.trivia());
+                let after_end = prev.is_some_and(|p| p.text(src).eq_ignore_ascii_case("END"));
+                let call = next.is_some_and(|n| n.kind == Tk::Open);
+                let guard = next.is_some_and(|n| n.text(src).eq_ignore_ascii_case("EXISTS") || n.text(src).eq_ignore_ascii_case("NOT"));
+                match up.as_str() {
+                    "BEGIN" | "CASE" | "LOOP" if !after_end => nest += 1,
+                    "IF" if !after_end && !call && !guard => nest += 1,
+                    "WHILE" | "REPEAT" if !after_end && !call => nest += 1,
+                    "END" => nest -= 1,
+                    _ => {}
+                }
+            } else {
+                match up.as_str() {
+                    "BEGIN" | "CASE" => nest += 1,
+                    "END" => nest -= 1,
+                    _ => {}
+                }
             }
         }
         let block = block || (trigger && nest > 0);
@@ -337,6 +403,18 @@ impl Case {
 #[cfg(test)]
 mod trigger_tests {
     use super::*;
+
+    #[test]
+    fn mysql_routine_is_one_statement() {
+        let src = "CREATE DEFINER=`root`@`%` PROCEDURE p(IN n INT)\nBEGIN\n  DECLARE i INT DEFAULT 0;\n  IF n > 0 THEN\n    SET i = IF(n > 5, 5, n);\n  END IF;\n  WHILE i > 0 DO\n    SET i = i - 1;\n  END WHILE;\n  DROP TABLE IF EXISTS t;\n  SELECT CASE WHEN i = 0 THEN 'a' ELSE 'b' END;\nEND;\nselect 1;";
+        let parts: Vec<&str> = split(src, Dialect::MySql, true).into_iter().map(|r| &src[r]).collect();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].ends_with("END;"));
+        let src = "create trigger t before insert on o for each row set new.a = 1;\nselect 2;";
+        assert_eq!(split(src, Dialect::MySql, true).len(), 2);
+        let src = "create table t (a int);\nselect 2;";
+        assert_eq!(split(src, Dialect::MySql, true).len(), 2);
+    }
 
     #[test]
     fn sqlite_trigger_is_one_statement() {

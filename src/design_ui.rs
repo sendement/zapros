@@ -177,6 +177,7 @@ fn types(kind: Kind) -> &'static [&'static str] {
         Kind::Oracle => &["NUMBER", "INTEGER", "NUMBER(12,2)", "VARCHAR2(255 CHAR)", "CHAR(1)", "CLOB", "BLOB", "DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "RAW(16)"],
         Kind::ClickHouse => &["UInt8", "UInt32", "UInt64", "Int32", "Int64", "Float64", "Decimal(12,2)", "String", "LowCardinality(String)", "Date", "DateTime", "DateTime64(3)", "UUID", "Bool", "Array(String)"],
         Kind::Sqlite => &["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC"],
+        Kind::MySql => &["int", "bigint", "smallint", "tinyint(1)", "decimal(12,2)", "double", "varchar(255)", "char(36)", "text", "longtext", "date", "datetime", "timestamp", "json", "blob", "binary(16)"],
     }
 }
 
@@ -322,7 +323,7 @@ fn indexes_ui(ui: &mut egui::Ui, kind: Kind, te: &mut TableEdit) {
     let (filter_head, has_filter) = match kind {
         Kind::Postgres | Kind::Sqlite => (t("Условие (WHERE)", "Condition (WHERE)"), true),
         Kind::ClickHouse => ("GRANULARITY", true),
-        Kind::Oracle => ("", false),
+        Kind::Oracle | Kind::MySql => ("", false),
     };
     egui::Grid::new("indexes").num_columns(7).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
         for h in ["", t("Имя", "Name"), if ch { t("Выражение", "Expression") } else { t("Колонки / выражения", "Columns / expressions") }, if ch { "" } else { "UNIQUE" }, if methods.is_empty() { "" } else { t("Тип", "Type") }, filter_head, ""] {

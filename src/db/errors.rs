@@ -61,6 +61,7 @@ pub fn explain(raw: &str, d: Dialect) -> Plain {
         Dialect::Oracle => ora(raw),
         Dialect::ClickHouse => ch(raw),
         Dialect::Sqlite => lite(raw),
+        Dialect::MySql => my(raw),
         Dialect::Generic => None,
     }
     .or_else(|| {
@@ -69,6 +70,8 @@ pub fn explain(raw: &str, d: Dialect) -> Plain {
             ora(raw)
         } else if raw.starts_with("Code: ") {
             ch(raw)
+        } else if raw.starts_with("ERROR ") {
+            my(raw)
         } else {
             None
         }
@@ -78,7 +81,7 @@ pub fn explain(raw: &str, d: Dialect) -> Plain {
         p.text = first_line(raw);
     }
     // (A cluster's server's names aren't this one's: not looked up here.)
-    let unknown = if p.host.is_some() { &[][..] } else { &["42703", "42P01", "42883", "ORA-00904", "ORA-00942", "UNKNOWN_IDENTIFIER", "UNKNOWN_EXPRESSION_IDENTIFIER", "UNKNOWN_TABLE", "UNKNOWN_FUNCTION"][..] };
+    let unknown = if p.host.is_some() { &[][..] } else { &["42703", "42P01", "42883", "ORA-00904", "ORA-00942", "UNKNOWN_IDENTIFIER", "UNKNOWN_EXPRESSION_IDENTIFIER", "UNKNOWN_TABLE", "UNKNOWN_FUNCTION", "ERROR 1054", "ERROR 1146", "ERROR 1305", "ERROR 1630"][..] };
     if p.code.as_deref().is_some_and(|c| unknown.iter().any(|u| c == *u || c.ends_with(&format!(" {u}")))) {
         p.unknown = true;
     }
@@ -745,6 +748,159 @@ fn lite(raw: &str) -> Option<Plain> {
     } else if head.contains("datatype mismatch") {
         p.text = t("Не тот тип данных", "Data type mismatch").into();
     } else {
+        p.text = head.to_string();
+    }
+    Some(p)
+}
+
+// --------------------------------------------------------------------- MySQL
+
+/// The text quoted after `pre` ("for column 'x'" → x).
+fn quoted_after(s: &str, pre: &str) -> Option<String> {
+    let i = s.find(pre)? + pre.len();
+    let rest = s[i..].trim_start();
+    let q = rest.chars().next().filter(|c| matches!(c, '\'' | '`' | '"'))?;
+    let body = &rest[1..];
+    body.find(q).map(|e| body[..e].to_string())
+}
+
+fn my(raw: &str) -> Option<Plain> {
+    // "ERROR 1054 (42S22): Unknown column 'totl' in 'field list'"
+    let rest = raw.strip_prefix("ERROR ")?;
+    let (num, rest) = rest.split_once(' ')?;
+    let num: u16 = num.parse().ok()?;
+    let head = rest.split_once("): ").map_or(rest, |(_, h)| h).lines().next().unwrap_or("").trim();
+    let mut p = Plain { code: Some(format!("ERROR {num}")), ..Default::default() };
+    let q = quoted(head);
+    let named = |p: &mut Plain, ru: &str, en: &str, thing: Thing, n: Option<String>| {
+        if let Some(n) = n {
+            p.text = msg(ru, en, &n);
+            p.name = Some((n, thing));
+        }
+    };
+    let hint = |p: &mut Plain, ru: &str, en: &str| p.hint = Some(t_owned(ru, en));
+    match num {
+        1054 => named(&mut p, "Нет такого поля «{}»", "No column «{}»", Thing::Column, q),
+        1146 => named(&mut p, "Нет такой таблицы «{}»", "No table «{}»", Thing::Table, q.map(|n| last_part(&n))),
+        1305 | 1630 => {
+            // "FUNCTION shop.lenght does not exist"
+            let n = head.split_whitespace().nth(1).map(|n| last_part(n));
+            named(&mut p, "Нет такой функции «{}»", "No function «{}»", Thing::Function, n);
+        }
+        1064 => {
+            let near = quoted_after(head, "near");
+            match near.as_deref().map(str::trim) {
+                Some("") | None if head.contains("near ''") => {
+                    p.text = t_owned("Запрос оборвался: после этого места чего-то не хватает", "The statement ends too early: something's missing after this");
+                    p.at_end = true;
+                }
+                Some(n) if !n.is_empty() => {
+                    let word = n.split(|c: char| c.is_whitespace() || c == '(' || c == ',' || c == ';').find(|w| !w.is_empty()).unwrap_or(n).to_string();
+                    named(&mut p, "Синтаксическая ошибка у «{}»", "Syntax error at «{}»", Thing::Other, Some(word));
+                }
+                _ => p.text = t_owned("Синтаксическая ошибка", "Syntax error"),
+            }
+        }
+        1052 => {
+            named(&mut p, "Неоднозначное поле «{}»: оно есть в нескольких таблицах", "Ambiguous column «{}»: more than one table has it", Thing::Column, q);
+            hint(&mut p, "Укажите таблицу: t.поле", "Say which table: t.column");
+        }
+        1062 => {
+            let v = q.unwrap_or_default();
+            p.text = format!("{} {v}", t("Такое значение уже есть (должно быть уникальным):", "This value already exists (must be unique):"));
+            if let Some(k) = quoted_after(head, "for key") {
+                p.hint = Some(format!("{} {}", t("Ключ:", "Key:"), last_part(&k)));
+            }
+            p.name = Some((v, Thing::Value));
+        }
+        1048 => named(&mut p, "Поле «{}» не может быть пустым (NULL)", "Column «{}» can't be empty (NULL)", Thing::Column, q),
+        1364 => {
+            named(&mut p, "У поля «{}» нет значения по умолчанию — его надо указать", "Column «{}» has no default: give it a value", Thing::Column, q);
+        }
+        1406 => named(&mut p, "Значение не помещается в поле «{}»", "The value is too long for column «{}»", Thing::Column, quoted_after(head, "for column")),
+        1264 => named(&mut p, "Число вне допустимого диапазона поля «{}»", "Out of range value for column «{}»", Thing::Column, quoted_after(head, "for column")),
+        1366 | 1292 | 1265 | 1411 => {
+            // "Incorrect integer value: 'abc' for column 'n' at row 1"
+            let v = q.clone().unwrap_or_default();
+            p.text = match quoted_after(head, "for column") {
+                Some(c) => format!("{} «{v}» {} «{c}»", t("Неподходящее значение", "Wrong value"), t("для поля", "for column")),
+                None => format!("{} «{v}»", t("Неподходящее значение", "Wrong value")),
+            };
+            p.name = Some((v, Thing::Value));
+        }
+        1452 => {
+            p.text = t_owned("Нет такой строки в связанной таблице (внешний ключ)", "No such row in the referenced table (foreign key)");
+            if let Some(r) = head.split("REFERENCES ").nth(1) {
+                p.hint = Some(format!("{} {}", t("Ссылка на", "References"), r.trim_end_matches(')').trim()));
+            }
+        }
+        1451 => p.text = t_owned("На эту строку ссылаются другие таблицы (внешний ключ)", "Other tables refer to this row (foreign key)"),
+        1049 => named(&mut p, "Нет такой базы «{}»", "No database «{}»", Thing::Other, q),
+        1045 => {
+            p.text = t_owned("Неверный пользователь или пароль", "Wrong user or password");
+            hint(&mut p, "MySQL различает пользователей по хосту: 'user'@'%' и 'user'@'localhost' — разные", "MySQL tells users apart by host: 'user'@'%' and 'user'@'localhost' are different");
+        }
+        1044 => named(&mut p, "Нет доступа к базе «{}»", "No access to database «{}»", Thing::Other, quoted_after(head, "to database")),
+        1142 | 1143 => {
+            let what = head.split_whitespace().next().unwrap_or("").to_string();
+            let tbl = quoted_after(head, "for table").map(|n| last_part(&n));
+            p.text = match &tbl {
+                Some(n) => format!("{} {what} {} «{n}»", t("Нет прав на", "Not allowed to"), t("для таблицы", "on table")),
+                None => format!("{} {what}", t("Нет прав на", "Not allowed to")),
+            };
+            p.name = tbl.map(|n| (n, Thing::Table));
+        }
+        1227 | 1370 => p.text = t_owned("Недостаточно прав для этого", "Not enough privileges for this"),
+        1205 => {
+            p.text = t_owned("Не дождались блокировки: строку держит другая транзакция", "Lock wait timeout: another transaction holds the row");
+            hint(&mut p, "Завершите (COMMIT / ROLLBACK) ту транзакцию или повторите позже", "End (COMMIT / ROLLBACK) that transaction or try again later");
+        }
+        1213 => {
+            p.text = t_owned("Взаимная блокировка (deadlock): транзакция отменена целиком", "Deadlock: the whole transaction was rolled back");
+            hint(&mut p, "Повторите транзакцию", "Run the transaction again");
+        }
+        1050 => named(&mut p, "Таблица «{}» уже существует", "Table «{}» already exists", Thing::Table, q.map(|n| last_part(&n))),
+        1060 => named(&mut p, "Поле «{}» уже есть", "Column «{}» already exists", Thing::Column, q),
+        1061 => named(&mut p, "Индекс «{}» уже есть", "Index «{}» already exists", Thing::Other, q),
+        1091 => named(&mut p, "Нет такого поля или ключа «{}»", "No such column or key «{}»", Thing::Other, q),
+        1055 => {
+            let c = quoted_after(head, "nonaggregated column").map(|n| last_part(&n));
+            named(&mut p, "Поле «{}» не в GROUP BY и не под агрегатной функцией", "Column «{}» isn't in GROUP BY nor under an aggregate", Thing::Column, c);
+            hint(&mut p, "Добавьте его в GROUP BY или оберните в агрегат (MAX, ANY_VALUE…)", "Add it to GROUP BY or wrap it in an aggregate (MAX, ANY_VALUE…)");
+        }
+        1111 => {
+            p.text = t_owned("Агрегатная функция здесь нельзя", "An aggregate can't be used here");
+            hint(&mut p, "Условия на агрегаты пишутся в HAVING, а не в WHERE", "Conditions on aggregates go in HAVING, not WHERE");
+        }
+        1242 => p.text = t_owned("Подзапрос вернул больше одной строки", "The subquery returned more than one row"),
+        1241 => p.text = t_owned("Не то число колонок у операнда (подзапрос или кортеж)", "Wrong number of columns in an operand (a subquery or a tuple)"),
+        1136 => p.text = t_owned("Число значений не совпадает с числом полей", "Column count doesn't match the values"),
+        1093 => {
+            named(&mut p, "Нельзя менять таблицу «{}» и читать её в подзапросе", "Can't change table «{}» and read it in a subquery", Thing::Table, q);
+            hint(&mut p, "Оберните подзапрос ещё в один: (SELECT … FROM (SELECT …) AS x)", "Wrap the subquery in another one: (SELECT … FROM (SELECT …) AS x)");
+        }
+        1175 => {
+            p.text = t_owned("Безопасный режим: UPDATE / DELETE без условия по ключу", "Safe update mode: UPDATE / DELETE without a key condition");
+            hint(&mut p, "Добавьте WHERE по ключу или SET SQL_SAFE_UPDATES = 0", "Add a WHERE on a key, or SET SQL_SAFE_UPDATES = 0");
+        }
+        1792 | 1290 | 1836 => p.text = t_owned("Только чтение: изменения здесь запрещены", "Read-only: changes aren't allowed here"),
+        1317 => p.text = t_owned("Запрос отменён", "The statement was cancelled"),
+        3024 => p.text = t_owned("Превышено время выполнения (max_execution_time)", "Maximum execution time exceeded (max_execution_time)"),
+        1582 | 1318 => named(&mut p, "Не то число аргументов у «{}»", "Wrong number of arguments for «{}»", Thing::Function, q),
+        1046 => {
+            p.text = t_owned("Не выбрана база", "No database selected");
+            hint(&mut p, "Напишите база.таблица или выполните USE база", "Write db.table or run USE db");
+        }
+        1109 => named(&mut p, "Неизвестная таблица «{}»", "Unknown table «{}»", Thing::Table, q),
+        1066 => named(&mut p, "Таблица или алиас «{}» указаны дважды", "Table or alias «{}» used twice", Thing::Table, q),
+        1248 => {
+            p.text = t_owned("У подзапроса в FROM должен быть алиас", "A subquery in FROM needs an alias");
+            hint(&mut p, "(SELECT …) AS x", "(SELECT …) AS x");
+        }
+        1153 => p.text = t_owned("Пакет больше max_allowed_packet", "The packet is bigger than max_allowed_packet"),
+        _ => p.text = head.to_string(),
+    }
+    if p.text.is_empty() {
         p.text = head.to_string();
     }
     Some(p)

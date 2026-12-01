@@ -92,6 +92,8 @@ pub fn schema_name(name: &str, d: Dialect, always: bool) -> String {
     }
     if d == Dialect::ClickHouse {
         format!("`{}`", name.replace('`', "\\`"))
+    } else if d == Dialect::MySql {
+        format!("`{}`", name.replace('`', "``"))
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
@@ -540,7 +542,7 @@ pub fn join_kinds(d: Dialect) -> Vec<&'static str> {
     let mut v = vec!["JOIN", "LEFT JOIN", "INNER JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN", "LEFT OUTER JOIN", "RIGHT OUTER JOIN", "FULL OUTER JOIN", "NATURAL JOIN"];
     match d {
         Dialect::Oracle => v.extend(["CROSS APPLY", "OUTER APPLY"]),
-        Dialect::Postgres => v.extend(["LEFT JOIN LATERAL", "CROSS JOIN LATERAL", "JOIN LATERAL"]),
+        Dialect::Postgres | Dialect::MySql => v.extend(["LEFT JOIN LATERAL", "CROSS JOIN LATERAL", "JOIN LATERAL"]),
         Dialect::ClickHouse => v.extend([
             "GLOBAL JOIN", "GLOBAL LEFT JOIN", "GLOBAL INNER JOIN", "GLOBAL ANY LEFT JOIN", "GLOBAL ANY INNER JOIN", "ANY JOIN", "ANY LEFT JOIN", "ANY INNER JOIN", "ALL LEFT JOIN", "ALL INNER JOIN", "ASOF JOIN", "ASOF LEFT JOIN",
             "LEFT SEMI JOIN", "RIGHT SEMI JOIN", "LEFT ANTI JOIN", "RIGHT ANTI JOIN", "ARRAY JOIN", "LEFT ARRAY JOIN", "PASTE JOIN",
@@ -992,8 +994,19 @@ fn reserved(name: &str, d: Dialect) -> bool {
         "FOREIGN", "FROM", "GROUP", "HAVING", "IN", "INDEX", "INNER", "INSERT", "INTERSECT", "INTO", "IS", "ISNULL", "JOIN", "LEFT", "LIMIT", "NATURAL", "NOT", "NOTNULL", "NULL", "ON", "OR", "ORDER", "OUTER", "PRIMARY", "REFERENCES",
         "RIGHT", "SELECT", "SET", "TABLE", "THEN", "TO", "TRANSACTION", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES", "WHEN", "WHERE",
     ];
+    // MySQL's reserved words (the ones a name would clash with).
+    const MY: &[&str] = &[
+        "ADD", "ALL", "ALTER", "ANALYZE", "AND", "AS", "ASC", "BETWEEN", "BY", "CALL", "CASCADE", "CASE", "CHANGE", "CHECK", "COLLATE", "COLUMN", "CONDITION", "CONSTRAINT", "CONVERT", "CREATE", "CROSS",
+        "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "DATABASE", "DATABASES", "DEFAULT", "DELETE", "DESC", "DESCRIBE", "DISTINCT", "DIV", "DROP", "DUAL", "ELSE", "ELSEIF",
+        "EXISTS", "EXPLAIN", "FALSE", "FETCH", "FOR", "FORCE", "FOREIGN", "FROM", "FULLTEXT", "GENERATED", "GRANT", "GROUP", "GROUPS", "HAVING", "IF", "IGNORE", "IN", "INDEX", "INNER", "INSERT", "INTERVAL",
+        "INTO", "IS", "JOIN", "KEY", "KEYS", "KILL", "LEADING", "LEAVE", "LEFT", "LIKE", "LIMIT", "LINES", "LOAD", "LOCK", "MATCH", "MOD", "NATURAL", "NOT", "NULL", "ON", "OPTION", "OR", "ORDER", "OUT",
+        "OUTER", "PARTITION", "PRIMARY", "PROCEDURE", "RANGE", "RANK", "READ", "REFERENCES", "REGEXP", "RENAME", "REPEAT", "REPLACE", "REQUIRE", "RETURN", "REVOKE", "RIGHT", "RLIKE", "ROW", "ROWS",
+        "SCHEMA", "SELECT", "SET", "SHOW", "SPATIAL", "SQL", "TABLE", "THEN", "TO", "TRAILING", "TRIGGER", "TRUE", "UNION", "UNIQUE", "UNLOCK", "UNSIGNED", "UPDATE", "USAGE", "USE", "USING", "VALUES",
+        "WHEN", "WHERE", "WHILE", "WINDOW", "WITH", "WRITE", "XOR",
+    ];
     let up = name.to_ascii_uppercase();
     match d {
+        Dialect::MySql => MY.contains(&up.as_str()),
         Dialect::Oracle => ORA.contains(&up.as_str()),
         Dialect::Postgres => PG.contains(&up.as_str()),
         Dialect::Sqlite => LITE.contains(&up.as_str()),
@@ -1012,7 +1025,7 @@ pub fn quote(name: &str, d: Dialect) -> String {
     // database takes them so.
     let also = |c: char| match d {
         Dialect::Oracle => c == '$' || c == '#',
-        Dialect::Postgres | Dialect::Sqlite => c == '$',
+        Dialect::Postgres | Dialect::Sqlite | Dialect::MySql => c == '$',
         _ => false,
     };
     // (ClickHouse reads only Latin letters bare.)
@@ -1027,6 +1040,8 @@ pub fn quote(name: &str, d: Dialect) -> String {
         name.to_string()
     } else if d == Dialect::ClickHouse {
         format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"))
+    } else if d == Dialect::MySql {
+        format!("`{}`", name.replace('`', "``"))
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
     }

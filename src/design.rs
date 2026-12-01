@@ -65,6 +65,7 @@ pub fn index_methods(kind: Kind) -> &'static [&'static str] {
         Kind::Oracle => &["NORMAL", "BITMAP"],
         Kind::ClickHouse => &["minmax", "set(100)", "bloom_filter(0.01)", "ngrambf_v1(3, 256, 2, 0)", "tokenbf_v1(256, 2, 0)"],
         Kind::Sqlite => &[],
+        Kind::MySql => &["BTREE", "HASH", "FULLTEXT", "SPATIAL"],
     }
 }
 
@@ -108,12 +109,21 @@ pub fn create_index(kind: Kind, t: &TableDef, x: &IndexDef) -> String {
             format!("ALTER TABLE {tn} ADD INDEX {name} ({cols}) TYPE {ty} GRANULARITY {g}")
         }
         Kind::Sqlite => format!("CREATE {unique}INDEX {name} ON {tn} ({cols}){filter}"),
+        Kind::MySql => {
+            let m = x.method.trim().to_ascii_uppercase();
+            match m.as_str() {
+                "FULLTEXT" | "SPATIAL" => format!("CREATE {m} INDEX {name} ON {tn} ({cols})"),
+                "HASH" => format!("CREATE {unique}INDEX {name} ON {tn} ({cols}) USING HASH"),
+                _ => format!("CREATE {unique}INDEX {name} ON {tn} ({cols})"),
+            }
+        }
     }
 }
 
 fn drop_index(kind: Kind, t: &TableDef, name: &str) -> String {
     match kind {
         Kind::ClickHouse => format!("ALTER TABLE {} DROP INDEX {}", table_name(kind, t), quote(name, kind.dialect())),
+        Kind::MySql => format!("DROP INDEX {} ON {}", quote(name, kind.dialect()), table_name(kind, t)),
         _ => format!("DROP INDEX {}", index_full(kind, t, name)),
     }
 }
@@ -144,6 +154,8 @@ pub fn index_changes(kind: Kind, t: &TableDef, rows: &[IndexEdit]) -> (Vec<Strin
                 }
                 if same_body && matches!(kind, Kind::Postgres | Kind::Oracle) {
                     before.push(format!("ALTER INDEX {} RENAME TO {}", index_full(kind, t, &o.name), index_name(kind, &x.name)));
+                } else if same_body && kind == Kind::MySql {
+                    before.push(format!("ALTER TABLE {} RENAME INDEX {} TO {}", table_name(kind, t), quote(&o.name, kind.dialect()), index_name(kind, &x.name)));
                 } else if new_ok {
                     // Anything else: made anew.
                     before.push(drop_index(kind, t, &o.name));
@@ -197,6 +209,7 @@ pub fn edits_of(t: &TableDef) -> Vec<ColEdit> {
 fn str_lit(kind: Kind, s: &str) -> String {
     match kind {
         Kind::ClickHouse => crate::db::ch::literal(s),
+        Kind::MySql => crate::db::my::literal(s),
         _ => format!("'{}'", s.replace('\'', "''")),
     }
 }
@@ -221,6 +234,10 @@ pub fn col_spec(kind: Kind, c: &Column) -> String {
         Kind::ClickHouse => {
             let com = if c.comment.is_empty() { String::new() } else { format!(" COMMENT {}", str_lit(kind, &c.comment)) };
             format!("{name} {}{def}{com}", ch_nullable(&c.ty, c.nullable))
+        }
+        Kind::MySql => {
+            let com = if c.comment.is_empty() { String::new() } else { format!(" COMMENT {}", str_lit(kind, &c.comment)) };
+            format!("{name} {}{}{def}{com}", c.ty.trim(), if c.nullable { " NULL" } else { " NOT NULL" })
         }
         // Oracle: DEFAULT before NOT NULL.
         _ => format!("{name} {}{def}{}", c.ty.trim(), if c.nullable { "" } else { " NOT NULL" }),
@@ -250,7 +267,8 @@ pub fn table_changes(kind: Kind, t: &TableDef, rows: &[ColEdit], comment: &str, 
     let col_comment = |c: &Column, out: &mut Vec<String>| match kind {
         Kind::Postgres | Kind::Oracle => out.push(format!("COMMENT ON COLUMN {tn}.{} IS {}", quote(&c.name, d), str_lit(kind, &c.comment))),
         Kind::ClickHouse => out.push(format!("ALTER TABLE {tn} COMMENT COLUMN {} {}", quote(&c.name, d), str_lit(kind, &c.comment))),
-        Kind::Sqlite => {}
+        // (MySQL: in the column's own MODIFY.)
+        Kind::Sqlite | Kind::MySql => {}
     };
     for r in rows.iter().filter(|r| r.dropped && r.from.is_some()) {
         let o = &t.cols[r.from.unwrap()];
@@ -302,6 +320,12 @@ pub fn table_changes(kind: Kind, t: &TableDef, rows: &[ColEdit], comment: &str, 
                     out.push(if c.default.trim().is_empty() { format!("ALTER TABLE {tn} MODIFY COLUMN {name} REMOVE DEFAULT") } else { format!("ALTER TABLE {tn} MODIFY COLUMN {name} DEFAULT {}", c.default.trim()) });
                 }
             }
+            Kind::MySql => {
+                // The column given whole (MODIFY forgets what's left out).
+                if ty_changed || null_changed || def_changed || c.comment != o.comment {
+                    out.push(format!("ALTER TABLE {tn} MODIFY COLUMN {}", col_spec(kind, c)));
+                }
+            }
             Kind::Sqlite => {
                 if ty_changed || null_changed || def_changed {
                     out.push(format!("-- SQLite: {name} — {}", crate::i18n::t("тип, NULL и значение по умолчанию меняются только пересозданием таблицы", "type, NULL and default change only by making the table anew")));
@@ -318,7 +342,7 @@ pub fn table_changes(kind: Kind, t: &TableDef, rows: &[ColEdit], comment: &str, 
             Kind::Oracle => format!("ALTER TABLE {tn} ADD ({})", col_spec(kind, c)),
             _ => format!("ALTER TABLE {tn} ADD COLUMN {}", col_spec(kind, c)),
         });
-        if !c.comment.is_empty() && kind != Kind::ClickHouse {
+        if !c.comment.is_empty() && !matches!(kind, Kind::ClickHouse | Kind::MySql) {
             col_comment(c, &mut comments);
         }
     }
@@ -327,6 +351,7 @@ pub fn table_changes(kind: Kind, t: &TableDef, rows: &[ColEdit], comment: &str, 
         match kind {
             Kind::Postgres | Kind::Oracle => out.push(format!("COMMENT ON TABLE {tn} IS {}", str_lit(kind, comment))),
             Kind::ClickHouse => out.push(format!("ALTER TABLE {tn} MODIFY COMMENT {}", str_lit(kind, comment))),
+            Kind::MySql => out.push(format!("ALTER TABLE {tn} COMMENT = {}", str_lit(kind, comment))),
             Kind::Sqlite => {}
         }
     }

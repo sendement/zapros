@@ -318,6 +318,48 @@ fn postgres_tree_and_notices() {
 }
 
 #[test]
+fn mysql_tree_routine_and_error() {
+    let Ok(v) = std::env::var("ZAPROS_TEST_MY") else { return };
+    let p: Vec<String> = v.split(':').map(String::from).collect();
+    let script = "drop procedure if exists zz_ui;\n\ncreate procedure zz_ui(in n int)\nbegin\n  declare i int default 0;\n  while i < n do\n    set i = i + 1;\n  end while;\n  select i as done;\nend;\n\ncall zz_ui(3);\n\nselect o.id, c.name, o.total, o.state, o.uid from orders o join customers c on c.id = o.customer_id;\n";
+    let (mut h, _g) = harness("my", script, false);
+    let my = Spec { id: "my".into(), name: "shop (MySQL)".into(), kind: Kind::MySql, host: p[0].clone(), port: p[1].parse().unwrap(), database: p[2].clone(), user: p[3].clone(), save_password: true, tls: Tls::Disable, color: Some([0, 117, 143]), ..Default::default() };
+    crate::secrets::set("my", &p[4]).unwrap();
+    h.state_mut().conns.list.push(my);
+    h.state_mut().ws_mut().conn = Some("my".into());
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "my", None);
+    settle(&mut h);
+    for p in [vec![], vec!["shop".to_string()], vec!["shop".into(), "tables".into()], vec!["shop".into(), "procedures".into()], vec!["shop".into(), "events".into()]] {
+        h.state_mut().open_nodes.insert(("my".into(), p));
+        settle(&mut h);
+    }
+    focus_editor(&mut h, 0);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    settle(&mut h);
+    let rt = h.state().rt.get(&h.state().tab().id).unwrap();
+    let log: Vec<String> = rt.log.iter().map(|l| l.text.clone()).collect();
+    let n = rt.results.len();
+    shot(&mut h, "mysql");
+    assert_eq!(n, 2, "{log:?}");
+    // A wrong column: in plain words, lit red where it is.
+    let t = h.state_mut().tab_mut();
+    t.text = "select o.id, o.totl\n  from orders o;\n".into();
+    focus_editor(&mut h, 3);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let rt = h.state().rt.get(&h.state().tab().id).unwrap();
+    let log: Vec<String> = rt.log.iter().map(|l| l.text.clone()).collect();
+    assert!(log.iter().any(|l| l.contains("totl")), "{log:?}");
+    shot(&mut h, "mysql-error");
+    h.state_mut().conn_edit = Some(crate::dialogs::ConnEdit::new(None));
+    h.state_mut().conn_edit.as_mut().unwrap().spec.kind = Kind::MySql;
+    h.state_mut().conn_edit.as_mut().unwrap().spec.port = 3306;
+    settle(&mut h);
+    shot(&mut h, "mysql-connection");
+}
+
+#[test]
 fn big_script_stays_quick() {
     let one = "select c.name, count(o.id) from customers c join orders o on o.customer_id = c.id where c.active = 1 group by c.name;\n";
     let script = one.repeat(5000);

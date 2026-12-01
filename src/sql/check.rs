@@ -67,9 +67,10 @@ pub fn check(src: &str, d: Dialect, known: Option<&Known>) -> Vec<Issue> {
     for r in split(src, d, false) {
         let k = toks.partition_point(|t| t.start < r.start);
         let st: Vec<Tok> = toks[k..].iter().take_while(|t| t.end <= r.end).copied().collect();
-        let plsql = d == Dialect::Oracle && super::plsql_start(src, &st[..st.len().min(16)]);
+        let my = super::is_routine_body(&src[r.clone()], d);
+        let plsql = d == Dialect::Oracle && super::plsql_start(src, &st[..st.len().min(16)]) || my;
         brackets(src, &st, r.end, &mut out);
-        blocks(src, &st, r.end, plsql, &mut out);
+        blocks(src, &st, r.end, plsql, my, &mut out);
         if !plsql {
             clauses(src, &st, d, known, &mut out);
             // One clause word put for another, clauses out of order.
@@ -85,7 +86,7 @@ pub fn check(src: &str, d: Dialect, known: Option<&Known>) -> Vec<Issue> {
                 let body = b.start + tag..b.end - tag;
                 let inner: Vec<Tok> = lex::lex(&src[body.clone()], d).into_iter().map(|t| Tok { start: t.start + body.start, end: t.end + body.start, ..t }).collect();
                 brackets(src, &inner, body.end, &mut out);
-                blocks(src, &inner, body.end, true, &mut out);
+                blocks(src, &inner, body.end, true, false, &mut out);
             }
         }
     }
@@ -144,8 +145,9 @@ fn up(src: &str, t: &Tok) -> String {
 }
 
 /// CASE … END; in PL/SQL also BEGIN … END, IF … END IF, LOOP … END LOOP,
-/// and CREATE PACKAGE (BODY) … END.
-fn blocks(src: &str, st: &[Tok], end: usize, plsql: bool, out: &mut Vec<Issue>) {
+/// and CREATE PACKAGE (BODY) … END; a MySQL routine's WHILE … END WHILE,
+/// REPEAT … END REPEAT too (`my`).
+fn blocks(src: &str, st: &[Tok], end: usize, plsql: bool, my: bool, out: &mut Vec<Issue>) {
     let s: Vec<&Tok> = st.iter().filter(|t| !t.trivia()).collect();
     let words: Vec<String> = s.iter().map(|t| up(src, t)).collect();
     let mut stack: Vec<(&str, usize)> = Vec::new();
@@ -154,6 +156,8 @@ fn blocks(src: &str, st: &[Tok], end: usize, plsql: bool, out: &mut Vec<Issue>) 
             "CASE" => tr("CASE без END", "CASE without END"),
             "IF" => tr("IF без END IF", "IF without END IF"),
             "LOOP" => tr("LOOP без END LOOP", "LOOP without END LOOP"),
+            "WHILE" => tr("WHILE без END WHILE", "WHILE without END WHILE"),
+            "REPEAT" => tr("REPEAT без END REPEAT", "REPEAT without END REPEAT"),
             "PACKAGE" => tr("Пакет без END", "Package without END"),
             _ => tr("BEGIN без END", "BEGIN without END"),
         };
@@ -167,19 +171,24 @@ fn blocks(src: &str, st: &[Tok], end: usize, plsql: bool, out: &mut Vec<Issue>) 
         let w = words[k].as_str();
         let prev = if k > 0 { words[k - 1].as_str() } else { "" };
         let next = words.get(k + 1).map_or("", String::as_str);
+        // (MySQL: IF(…) and REPEAT(…) are calls; IF [NOT] EXISTS a guard.)
+        let call = s.get(k + 1).is_some_and(|t| t.kind == Tk::Open);
         match w {
             "CASE" if prev != "END" => stack.push(("CASE", k)),
             "BEGIN" if plsql => stack.push(("BEGIN", k)),
-            "IF" if plsql && prev != "END" => stack.push(("IF", k)),
+            "IF" if plsql && prev != "END" && !(my && (call || matches!(next, "EXISTS" | "NOT"))) => stack.push(("IF", k)),
             "LOOP" if plsql && prev != "END" => stack.push(("LOOP", k)),
+            "WHILE" | "REPEAT" if my && prev != "END" && !call => stack.push((if w == "WHILE" { "WHILE" } else { "REPEAT" }, k)),
             "END" if s[k].kind == Tk::Keyword => {
                 let want: &[&str] = match next {
                     "IF" if plsql => &["IF"],
                     "LOOP" if plsql => &["LOOP"],
+                    "WHILE" if my => &["WHILE"],
+                    "REPEAT" if my => &["REPEAT"],
                     "CASE" => &["CASE"],
                     _ => &["CASE", "BEGIN", "PACKAGE"],
                 };
-                if matches!(next, "IF" | "LOOP" | "CASE") {
+                if matches!(next, "IF" | "LOOP" | "CASE") || my && matches!(next, "WHILE" | "REPEAT") {
                     k += 1;
                 }
                 // Openers left unclosed inside go first.
@@ -290,7 +299,7 @@ fn clauses(src: &str, st: &[Tok], d: Dialect, known: Option<&Known>, out: &mut V
     }
     // UPDATE / DELETE without WHERE (top level).
     let first = words[0].as_str();
-    if matches!(first, "UPDATE" | "DELETE") && !(0..s.len()).any(|k| depth[k] == 0 && words[k] == "WHERE") && !(d == Dialect::Sqlite && words.contains(&"LIMIT".to_string())) {
+    if matches!(first, "UPDATE" | "DELETE") && !(0..s.len()).any(|k| depth[k] == 0 && words[k] == "WHERE") && !(matches!(d, Dialect::Sqlite | Dialect::MySql) && words.contains(&"LIMIT".to_string())) {
         warn(0, tr("Без WHERE изменит все строки", "No WHERE: every row changes"), out);
     }
     if let Some(known) = known.filter(|k| !k.tables.is_empty()) {
@@ -395,6 +404,9 @@ mod tests {
         assert_eq!(errs("select (a from t", Dialect::Postgres), vec![("(a from t".into(), Sev::Error)]);
         assert_eq!(errs("select a) from t", Dialect::Postgres), vec![(")".into(), Sev::Error)]);
         assert_eq!(errs("select 'abc from t", Dialect::Postgres), vec![("'abc from t".into(), Sev::Error)]);
+        let p = "create procedure p(n int)\nbegin\n  declare i int default 0;\n  drop table if exists t;\n  if n > 0 then set i = if(n > 5, 5, n); end if;\n  while i > 0 do set i = i - 1; end while;\n  repeat set i = i + 1; until i > 3 end repeat;\n  l: loop leave l; end loop;\n  select case when i = 0 then 'a' else 'b' end, repeat('x', 2);\nend";
+        assert!(errs(p, Dialect::MySql).is_empty(), "{:?}", errs(p, Dialect::MySql));
+        assert!(!errs("create procedure p() begin while 1 do select 1; end", Dialect::MySql).is_empty());
         let e = errs("select case when a then 1 from t", Dialect::Postgres);
         assert_eq!(e, vec![("case when a then 1 from t".into(), Sev::Error)]);
         assert!(errs("select case when a then 1 end, case b when 1 then 2 else 3 end from t", Dialect::Postgres).is_empty());

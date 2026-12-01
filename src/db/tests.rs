@@ -1,5 +1,6 @@
 //! Against real servers, when told where they are:
-//! ZAPROS_TEST_PG=host:port:db:user:password, ZAPROS_TEST_CH=…, ZAPROS_TEST_ORA=host:port:service:user:password.
+//! ZAPROS_TEST_PG=host:port:db:user:password, ZAPROS_TEST_CH=…, ZAPROS_TEST_ORA=host:port:service:user:password,
+//! ZAPROS_TEST_MY=… (MySQL).
 
 use std::time::{Duration, Instant};
 
@@ -107,6 +108,101 @@ fn clickhouse() {
     assert_eq!(t.rows[0][0].as_deref(), Some("1"));
     let e = open(&sp, "nope").err().unwrap();
     assert!(e.message.contains("516") || e.message.contains("Authentication"), "{}", e.message);
+}
+
+#[test]
+fn mysql() {
+    let Some((sp, pw)) = spec("ZAPROS_TEST_MY", Kind::MySql) else { return };
+    let mut s = open(&sp, &pw).unwrap();
+    assert!(s.version().starts_with("MySQL") || s.version().starts_with("MariaDB"), "{}", s.version());
+    common(&mut *s, "select a.n * 1000 + b.n from nums a, nums b", "select sleep(30)", "select * from customers where idd = 1");
+    let t = rows(s.run_limit("select o.id, c.name, o.total, o.state, o.uid, o.note, c.active from orders o join customers c on c.id = o.customer_id order by o.id", 10, &mut |_| {}).unwrap());
+    assert_eq!(t.cols[2].ty, "decimal");
+    assert!(t.cols[2].numeric && t.cols[0].numeric && !t.cols[1].numeric);
+    assert_eq!(t.cols[3].ty, "enum");
+    assert_eq!(t.rows[0][1].as_deref(), Some("Анна"));
+    assert_eq!(t.rows[0][4].as_deref(), Some("0x00112233445566778899AABBCCDDEEFF"));
+    assert_eq!(t.rows[1][4], None);
+    assert_eq!(t.rows[2][5].as_deref(), Some("it's"));
+    // Warnings come as notes.
+    let mut notes = Vec::new();
+    rows(s.run_limit("select cast('12abc' as unsigned) x", 10, &mut |n| notes.push(n)).unwrap());
+    assert!(notes.iter().any(|n| n.contains("1292")), "{notes:?}");
+    // A function, a procedure with OUT through a user variable.
+    let t = rows(s.run_limit("select vip(1), vip(3)", 10, &mut |_| {}).unwrap());
+    assert_eq!((t.rows[0][0].as_deref(), t.rows[0][1].as_deref()), (Some("1"), Some("0")));
+    s.run_limit("update customers set active = 0 where id = 1", 10, &mut |_| {}).unwrap();
+    s.run_limit("call touch_customer(1, @n)", 10, &mut |_| {}).unwrap();
+    assert_eq!(rows(s.run_limit("select @n", 10, &mut |_| {}).unwrap()).rows[0][0].as_deref(), Some("1"));
+    // A routine's body with its ";"s goes as one statement.
+    let src = "drop procedure if exists zz_p;\ncreate procedure zz_p() begin declare i int default 2; while i > 0 do set i = i - 1; end while; select i; end;\ncall zz_p();";
+    for r in crate::sql::split(src, crate::sql::Dialect::MySql, true) {
+        s.run_limit(&crate::sql::runnable(&src[r], crate::sql::Dialect::MySql), 10, &mut |_| {}).unwrap();
+    }
+    s.run_limit("drop procedure zz_p", 10, &mut |_| {}).unwrap();
+    // Changes: counted; by hand, kept till commit.
+    assert!(matches!(s.run_limit("update customers set active = 1 - active where id in (1, 2)", 10, &mut |_| {}).unwrap(), Outcome::Done(Some(2))));
+    s.set_auto(false);
+    s.run_limit("update customers set name = 'Zed' where id = 3", 10, &mut |_| {}).unwrap();
+    s.tx_after("update customers set name = 'Zed' where id = 3", true);
+    assert!(s.pending());
+    s.finish(false).unwrap();
+    assert!(!s.pending());
+    assert_eq!(rows(s.run_limit("select name from customers where id = 3", 10, &mut |_| {}).unwrap()).rows[0][0].as_deref(), Some("Карл"));
+    s.set_auto(true);
+    let p = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let dbs = s.children(&[]).unwrap();
+    assert_eq!(dbs[0].name, "shop", "{dbs:?}");
+    assert!(dbs.iter().any(|d| d.name == "other"));
+    let tables = s.children(&p(&["shop", "tables"])).unwrap();
+    assert!(tables.iter().any(|t| t.name == "customers" && t.note == "Покупатели"), "{tables:?}");
+    assert!(s.children(&p(&["shop", "views"])).unwrap().iter().any(|t| t.name == "big_orders"));
+    assert!(s.children(&p(&["shop", "functions"])).unwrap().iter().any(|t| t.name == "vip"));
+    assert!(s.children(&p(&["shop", "procedures"])).unwrap().iter().any(|t| t.name == "touch_customer"));
+    assert!(s.children(&p(&["shop", "triggers"])).unwrap().iter().any(|t| t.name == "orders_note"));
+    assert!(s.children(&p(&["shop", "events"])).unwrap().iter().any(|t| t.name == "nightly"));
+    assert!(s.children(&p(&["shop", "tables", "orders", "indexes"])).unwrap().iter().any(|i| i.name == "orders_customer"));
+    assert!(s.children(&p(&["shop", "tables", "orders", "keys"])).unwrap().iter().any(|k| k.note.contains("FOREIGN KEY")));
+    assert_eq!(s.children(&p(&["shop", "views", "big_orders"])).unwrap().len(), 3);
+    let ddl = s.source(&p(&["shop", "tables", "orders"]), ObjKind::Table).unwrap();
+    assert!(ddl.contains("CREATE TABLE `orders`") && ddl.contains("FOREIGN KEY"), "{ddl}");
+    assert!(s.source(&p(&["shop", "functions", "vip"]), ObjKind::Function).unwrap().contains("RETURN IF"));
+    assert!(s.source(&p(&["shop", "procedures", "touch_customer"]), ObjKind::Procedure).unwrap().contains("ROW_COUNT"));
+    assert!(s.source(&p(&["shop", "views", "big_orders"]), ObjKind::View).unwrap().contains("VIEW `big_orders`"));
+    assert!(s.source(&p(&["shop", "triggers", "orders_note"]), ObjKind::Trigger).unwrap().contains("BEFORE INSERT"));
+    assert!(s.source(&p(&["shop", "events", "nightly"]), ObjKind::Job).unwrap().contains("EVERY 1 DAY"));
+    assert!(s.source(&p(&["shop", "tables", "orders", "indexes", "orders_customer"]), ObjKind::Index).unwrap().starts_with("CREATE INDEX `orders_customer`"));
+    let rels = s.relations(&[]).unwrap();
+    assert!(rels.iter().any(|r| r.name == "customers" && !r.qualify && r.cols.iter().any(|c| c.0 == "email")));
+    let r = s.routines().unwrap();
+    let t = r.iter().find(|r| r.name == "touch_customer").unwrap();
+    assert_eq!(t.args.iter().map(|a| (a.name.as_str(), a.mode.as_str())).collect::<Vec<_>>(), [("p_id", "IN"), ("p_n", "OUT")]);
+    assert_eq!(s.locate(None, "big_orders", false).unwrap().unwrap().1, ObjKind::View);
+    assert_eq!(s.locate(None, "vip", true).unwrap().unwrap().0, p(&["shop", "functions", "vip"]));
+    assert!(s.find_objects("cust").unwrap().iter().any(|f| f.name == "customers"));
+    assert!(s.search_code("row_count").unwrap().iter().any(|f| f.name == "touch_customer" && !f.lines.is_empty()));
+    // The errors: in plain words, at their place.
+    let sql = "select o.totl from orders o";
+    let e = s.run_limit(sql, 10, &mut |_| {}).unwrap_err();
+    assert_eq!(e.at, Some(9), "{e:?}");
+    let sql = "select id\nfrom orders\nwhere id = 1 an total > 2";
+    let e = s.run_limit(sql, 10, &mut |_| {}).unwrap_err();
+    assert!(e.message.starts_with("ERROR 1064"), "{}", e.message);
+    assert_eq!(e.at, sql.find(" an ").map(|i| i + 1), "{e:?}");
+    let e = s.run_limit("select * from ordrs", 10, &mut |_| {}).unwrap_err();
+    let (pl, r) = crate::db::errors::understand(&e.message, e.at, "select * from ordrs", &rels, crate::sql::Dialect::MySql);
+    assert!(pl.text.contains("ordrs") && pl.meant.contains(&"orders".to_string()), "{pl:?}");
+    assert_eq!(r, Some(14..19));
+    let e = s.run_limit("insert into customers (id, name) values (1, 'x')", 10, &mut |_| {}).unwrap_err();
+    assert!(crate::db::errors::explain(&e.message, crate::sql::Dialect::MySql).code.as_deref() == Some("ERROR 1062"), "{}", e.message);
+    // Cancel then a hung session ended from another one.
+    let id = s.server_id().unwrap();
+    let mut other = open(&sp, &pw).unwrap();
+    other.kill(&id).unwrap();
+    let e = s.run_limit("select 1", 10, &mut |_| {}).unwrap_err();
+    assert!(e.lost, "{e:?}");
+    let e = open(&sp, "nope").err().unwrap();
+    assert!(e.message.contains("1045"), "{}", e.message);
 }
 
 #[cfg(feature = "oracle")]
@@ -610,7 +706,7 @@ fn index_designer_on_real_servers() {
     std::fs::create_dir_all(&dir).unwrap();
     let lite = Spec { kind: Kind::Sqlite, database: dir.join("ix.db").to_string_lossy().into_owned(), ..Default::default() };
     let mut cases: Vec<(Spec, String)> = vec![(lite, String::new())];
-    for (v, k) in [("ZAPROS_TEST_PG", Kind::Postgres), ("ZAPROS_TEST_ORA", Kind::Oracle), ("ZAPROS_TEST_CH", Kind::ClickHouse)] {
+    for (v, k) in [("ZAPROS_TEST_PG", Kind::Postgres), ("ZAPROS_TEST_ORA", Kind::Oracle), ("ZAPROS_TEST_CH", Kind::ClickHouse), ("ZAPROS_TEST_MY", Kind::MySql)] {
         if let Some(c) = spec(v, k) {
             cases.push(c);
         }
@@ -624,6 +720,7 @@ fn index_designer_on_real_servers() {
             Kind::Oracle => (sp.user.to_uppercase(), "ZZ_IX".into(), vec![sp.user.to_uppercase(), "tables".into(), "ZZ_IX".into()]),
             Kind::ClickHouse => ("default".into(), "zz_ix".into(), vec!["default".into(), "tables".into(), "zz_ix".into()]),
             Kind::Sqlite => (String::new(), "zz_ix".into(), vec!["tables".into(), "zz_ix".into()]),
+            Kind::MySql => (sp.database.clone(), "zz_ix".into(), vec![sp.database.clone(), "tables".into(), "zz_ix".into()]),
         };
         let _ = run(&mut s, "drop table zz_ix");
         match kind {
@@ -654,6 +751,7 @@ fn index_designer_on_real_servers() {
             Kind::ClickHouse => IndexDef { name: "ix_b".into(), cols: "b".into(), method: "bloom_filter(0.01)".into(), granularity: "1".into(), ..Default::default() },
             Kind::Postgres | Kind::Sqlite => IndexDef { name: "zz_ix_b".into(), cols: "b DESC".into(), unique: true, filter: "b IS NOT NULL".into(), ..Default::default() },
             Kind::Oracle => IndexDef { name: "zz_ix_b".into(), cols: "b DESC".into(), method: "NORMAL".into(), ..Default::default() },
+            Kind::MySql => IndexDef { name: "zz_ix_b".into(), cols: "b DESC".into(), unique: true, method: "BTREE".into(), ..Default::default() },
         };
         rows.push(IndexEdit { from: None, idx: b, dropped: false });
         let stmts = table_changes(kind, &def, &edits_of(&def), &def.comment, &rows);
@@ -670,9 +768,8 @@ fn index_designer_on_real_servers() {
         let b = def2.indexes.iter().find(|x| x.name.to_lowercase() == b_name).unwrap_or_else(|| panic!("{kind:?}: {names:?} after {stmts:?}"));
         match kind {
             Kind::Postgres | Kind::Sqlite => assert!(b.unique && b.cols.to_lowercase().contains("desc") && b.filter.to_lowercase().contains("not null"), "{kind:?}: {b:?}"),
-            Kind::Oracle => assert!(b.cols.to_uppercase().contains("DESC"), "{b:?}"),
+            Kind::Oracle | Kind::MySql => assert!(b.cols.to_uppercase().contains("DESC"), "{b:?}"),
             Kind::ClickHouse => assert!(b.method.starts_with("bloom_filter"), "{b:?}"),
-            _ => {}
         }
         // Nothing changed: no statements; then the renamed one dropped.
         assert!(table_changes(kind, &def2, &edits_of(&def2), &def2.comment, &index_edits_of(&def2)).is_empty(), "{kind:?}");
@@ -750,7 +847,7 @@ fn import_on_real_servers() {
     assert_eq!(data.rows.len(), 1203);
     let lite = Spec { kind: Kind::Sqlite, database: dir.join("imp.db").to_string_lossy().into_owned(), ..Default::default() };
     let mut cases: Vec<(Spec, String)> = vec![(lite, String::new())];
-    for (v, k) in [("ZAPROS_TEST_PG", Kind::Postgres), ("ZAPROS_TEST_ORA", Kind::Oracle), ("ZAPROS_TEST_CH", Kind::ClickHouse)] {
+    for (v, k) in [("ZAPROS_TEST_PG", Kind::Postgres), ("ZAPROS_TEST_ORA", Kind::Oracle), ("ZAPROS_TEST_CH", Kind::ClickHouse), ("ZAPROS_TEST_MY", Kind::MySql)] {
         if let Some(c) = spec(v, k) {
             cases.push(c);
         }
@@ -763,6 +860,7 @@ fn import_on_real_servers() {
             Kind::Oracle => sp.user.to_uppercase(),
             Kind::ClickHouse => "default".to_string(),
             Kind::Sqlite => String::new(),
+            Kind::MySql => sp.database.clone(),
         };
         let mut cols = import::columns(kind, &data);
         let types: Vec<String> = cols.iter().map(|c| c.ty.clone()).collect();

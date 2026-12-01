@@ -57,7 +57,7 @@ en: Joins the group's values into a string with a separator, in the order given.
 ex: SELECT customer_id, LISTAGG(product, ', ') WITHIN GROUP (ORDER BY product) AS products
 ex:   FROM order_items GROUP BY customer_id;
 
-@ group_concat | lite | f
+@ group_concat | lite my | f
 sig: group_concat(expr [, separator])
 ru: Склеивает значения группы в строку (по умолчанию через запятую).
 en: Joins the group's values into a string (a comma by default).
@@ -128,7 +128,7 @@ ru: Место в окне; равные делят место. rank пропу�
 en: The place in the window; equals share it. rank skips numbers after ties (1,1,3), dense_rank doesn't (1,1,2).
 ex: SELECT name, score, dense_rank() OVER (ORDER BY score DESC) AS place FROM players;
 
-@ lag, lead | pg ora lite | f
+@ lag, lead | pg ora lite my | f
 sig: lag(expr [, offset [, default]]) OVER (…) / lead(…)
 ru: Значение из предыдущей (lag) или следующей (lead) строки окна.
 en: The value from the previous (lag) or next (lead) row of the window.
@@ -195,7 +195,7 @@ ru: Второй аргумент, если expr не NULL, иначе трет�
 en: The second argument when expr isn't NULL, else the third.
 ex: SELECT NVL2(shipped_at, 'отправлен', 'ждёт') FROM orders;
 
-@ ifnull | lite ch | f
+@ ifnull | lite ch my | f
 sig: ifnull(x, default)
 ru: default, если x — NULL, иначе x.
 en: default when x is NULL, else x.
@@ -207,7 +207,7 @@ ru: Сравнивает expr с вариантами и даёт результ
 en: Compares expr with the options and gives the first match's result (NULL equals NULL here).
 ex: SELECT DECODE(status, 'P', 'оплачен', 'C', 'отменён', 'новый') FROM orders;
 
-@ if | ch | f
+@ if | ch my | f
 sig: if(cond, then, else)
 ru: then, если условие истинно, иначе else.
 en: then when the condition holds, else else.
@@ -225,7 +225,7 @@ ru: then, если условие истинно, иначе else (SQLite 3.32+)
 en: then when the condition holds, else else (SQLite 3.32+).
 ex: SELECT iif(total > 100, 'big', 'small') FROM orders;
 
-@ greatest, least | pg ora ch | f
+@ greatest, least | pg ora ch my | f
 sig: greatest(a, b, …) / least(a, b, …)
 ru: Наибольшее / наименьшее из перечисленных значений (не агрегат: по одной строке).
 en: The greatest / least of the values listed (not an aggregate: within a row).
@@ -383,6 +383,12 @@ ru: length — длина строки в БАЙТАХ (и длина масси
 en: length is the string's length in BYTES (and an array's length); characters: lengthUTF8.
 ex: SELECT length('привет'), lengthUTF8('привет');  -- 12, 6
 
+@ length, char_length | my | f
+sig: LENGTH(s) | CHAR_LENGTH(s)
+ru: LENGTH — длина строки в БАЙТАХ (кириллица — по 2 байта на букву); в символах — CHAR_LENGTH.
+en: LENGTH is the string's length in BYTES; in characters: CHAR_LENGTH.
+ex: SELECT LENGTH('привет'), CHAR_LENGTH('привет');  -- 12, 6
+
 @ lower, upper | * | f
 sig: lower(s) / upper(s)
 ru: Строка в нижнем / верхнем регистре. В ClickHouse для кириллицы — lowerUTF8 / upperUTF8.
@@ -455,19 +461,19 @@ ru: Массив частей строки по разделителю.
 en: An array of the string's parts by the separator.
 ex: SELECT string_to_array('a,b,c', ',');
 
-@ regexp_replace | pg ora ch | f
+@ regexp_replace | pg ora ch my | f
 sig: regexp_replace(s, pattern, replacement [, flags])
 ru: Замена по регулярному выражению. PostgreSQL: флаг 'g' — заменить все; ClickHouse: replaceRegexpAll.
 en: Replacement by a regular expression. PostgreSQL: flag 'g' replaces all; ClickHouse: replaceRegexpAll.
 ex: SELECT regexp_replace(phone, '\D', '', 'g') FROM customers;
 
-@ regexp_like | ora | f
+@ regexp_like | ora my | f
 sig: REGEXP_LIKE(s, pattern [, flags])
 ru: Истина, если строка подходит под регулярное выражение ('i' — без учёта регистра).
 en: True when the string matches the regular expression ('i' ignores case).
 ex: SELECT * FROM customers WHERE REGEXP_LIKE(email, '^[a-z]+@', 'i');
 
-@ regexp_substr | ora | f
+@ regexp_substr | ora my | f
 sig: REGEXP_SUBSTR(s, pattern [, from [, nth [, flags [, group]]]])
 ru: Часть строки, подошедшая под регулярное выражение.
 en: The part of the string matching the regular expression.
@@ -497,7 +503,7 @@ ru: Заменяет символы по одному: i-й символ from н
 en: Replaces characters one by one: from's i-th with to's i-th (extra ones removed).
 ex: SELECT translate(phone, '()- ', '') FROM customers;
 
-@ left, right | pg | f
+@ left, right | pg my | f
 sig: left(s, n) / right(s, n)
 ru: Первые / последние n символов строки.
 en: The string's first / last n characters.
@@ -547,7 +553,7 @@ ru: Степень, корень, экспонента, натуральный �
 en: Power, square root, exponent, natural and decimal logarithm (Oracle: LOG(base, x)).
 ex: SELECT power(1 + rate, years) FROM deposits;
 
-@ random, rand | pg lite ch | f
+@ random, rand | pg lite ch my | f
 sig: random() | rand() (ClickHouse)
 ru: Случайное число: PostgreSQL — от 0 до 1, SQLite — целое, ClickHouse rand() — UInt32.
 en: A random number: PostgreSQL 0 to 1, SQLite an integer, ClickHouse rand() a UInt32.
@@ -611,7 +617,7 @@ ex: SELECT typeof(total), count(*) FROM orders GROUP BY 1;
 
 # ----------------------------------------------------------- dates
 
-@ now, current_timestamp | pg ch lite | f
+@ now, current_timestamp | pg ch lite my | f
 sig: now() | current_timestamp
 ru: Текущие дата и время (в PostgreSQL — момент начала транзакции).
 en: The current date and time (in PostgreSQL, when the transaction began).
@@ -822,7 +828,7 @@ ru: Порядок строк результата; без ORDER BY порядо
 en: The result's row order; without ORDER BY there is no guaranteed order.
 ex: SELECT * FROM orders ORDER BY created_at DESC NULLS LAST;
 
-@ limit, offset | pg ch lite | k
+@ limit, offset | pg ch lite my | k
 sig: LIMIT n [OFFSET m] | LIMIT m, n (ClickHouse) | LIMIT n BY expr (ClickHouse)
 ru: Не больше n строк, пропустив первые m. В ClickHouse LIMIT n BY x — по n строк на каждое x.
 en: At most n rows, skipping the first m. In ClickHouse LIMIT n BY x: n rows per x.
@@ -924,13 +930,13 @@ ru: Приведение типа (короткая запись CAST).
 en: A type cast (short for CAST).
 ex: SELECT '42'::int, now()::date, total::numeric(10, 2) FROM orders;
 
-@ -> | pg lite | o
+@ -> | pg lite my | o
 sig: json -> 'key' | json -> index
 ru: Поле JSON по ключу или элемент по индексу — результат JSON.
 en: A JSON field by key or element by index, as JSON.
 ex: SELECT payload -> 'user' FROM events;
 
-@ ->> | pg lite | o
+@ ->> | pg lite my | o
 sig: json ->> 'key'
 ru: Поле JSON по ключу — результат текстом.
 en: A JSON field by key, as text.
@@ -1609,3 +1615,79 @@ en: Leave the loop, or go on to its next pass.
 ex: -- @if i > 3
 ex: -- @break
 ex: -- @end if
+
+# ------------------------------------------------------------------ MySQL
+
+@ date_format | my | f
+sig: DATE_FORMAT(date, format)
+ru: Дата строкой по маске: %Y год, %m месяц, %d день, %H часы, %i минуты, %s секунды.
+en: A date as text by a mask: %Y year, %m month, %d day, %H hours, %i minutes, %s seconds.
+ex: SELECT DATE_FORMAT(created, '%d.%m.%Y %H:%i') FROM orders;
+
+@ str_to_date | my | f
+sig: STR_TO_DATE(text, format)
+ru: Строка в дату по той же маске, что у DATE_FORMAT.
+en: Text to a date by the same mask as DATE_FORMAT's.
+ex: SELECT STR_TO_DATE('31.12.2024', '%d.%m.%Y');
+
+@ date_add, date_sub | my | f
+sig: DATE_ADD(date, INTERVAL n unit)
+ru: Дата плюс (минус) промежуток: DAY, MONTH, HOUR, MINUTE…
+en: A date plus (minus) an interval: DAY, MONTH, HOUR, MINUTE…
+ex: SELECT * FROM orders WHERE created > DATE_SUB(NOW(), INTERVAL 7 DAY);
+
+@ timestampdiff | my | f
+sig: TIMESTAMPDIFF(unit, from, to)
+ru: Разница между датами в единицах unit (SECOND, MINUTE, HOUR, DAY, MONTH, YEAR).
+en: The difference between dates in unit (SECOND, MINUTE, HOUR, DAY, MONTH, YEAR).
+ex: SELECT TIMESTAMPDIFF(DAY, created, NOW()) AS age_days FROM orders;
+
+@ datediff | my | f
+sig: DATEDIFF(to, from)
+ru: Сколько дней между датами (to − from).
+en: Days between the dates (to − from).
+ex: SELECT DATEDIFF(shipped, created) FROM orders;
+
+@ concat_ws | my pg | f
+sig: CONCAT_WS(separator, a, b, …)
+ru: Склеивает строки через разделитель, пропуская NULL.
+en: Joins strings with a separator, skipping NULLs.
+ex: SELECT CONCAT_WS(' ', first_name, last_name) FROM customers;
+
+@ substring_index | my | f
+sig: SUBSTRING_INDEX(text, delimiter, count)
+ru: Часть строки до count-го разделителя (с отрицательным count — с конца).
+en: The text up to the count-th delimiter (a negative count: from the end).
+ex: SELECT SUBSTRING_INDEX(email, '@', -1) AS domain FROM customers;
+
+@ find_in_set | my | f
+sig: FIND_IN_SET(value, 'a,b,c')
+ru: Номер значения в списке через запятую (0 — нет).
+en: The value's place in a comma-separated list (0: not there).
+ex: SELECT * FROM products WHERE FIND_IN_SET('red', tags) > 0;
+
+@ last_insert_id | my | f
+sig: LAST_INSERT_ID()
+ru: Последнее значение AUTO_INCREMENT, выданное в этом сеансе.
+en: The last AUTO_INCREMENT value given out in this session.
+ex: INSERT INTO orders (customer_id, total) VALUES (1, 10);
+ex: SELECT LAST_INSERT_ID();
+
+@ json_extract | my | f
+sig: JSON_EXTRACT(doc, '$.path') · doc->'$.path' · doc->>'$.path'
+ru: Значение из JSON по пути; ->> — сразу без кавычек (как JSON_UNQUOTE).
+en: A value from JSON by a path; ->> gives it unquoted (as JSON_UNQUOTE).
+ex: SELECT doc->>'$.customer.name' FROM events WHERE JSON_EXTRACT(doc, '$.kind') = 'buy';
+
+@ duplicate | my | k
+sig: INSERT … ON DUPLICATE KEY UPDATE col = VALUES(col)
+ru: Вставка или обновление, если строка с таким ключом уже есть.
+en: Insert, or update when a row with that key is already there.
+ex: INSERT INTO stock (sku, qty) VALUES ('a1', 5)
+ex:   ON DUPLICATE KEY UPDATE qty = qty + VALUES(qty);
+
+@ auto_increment | my | k
+sig: id INT PRIMARY KEY AUTO_INCREMENT
+ru: Поле само получает следующий номер при вставке.
+en: The column takes the next number by itself on insert.
+ex: CREATE TABLE notes (id INT PRIMARY KEY AUTO_INCREMENT, body TEXT);

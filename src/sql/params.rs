@@ -121,7 +121,11 @@ fn is_number(v: &str) -> bool {
 
 /// A value as it goes in.
 pub fn value(v: &str, how: As, d: Dialect) -> String {
-    let quoted = || if d == Dialect::ClickHouse { crate::db::ch::literal(v) } else { format!("'{}'", v.replace('\'', "''")) };
+    let quoted = || match d {
+        Dialect::ClickHouse => crate::db::ch::literal(v),
+        Dialect::MySql => crate::db::my::literal(v),
+        _ => format!("'{}'", v.replace('\'', "''")),
+    };
     match how {
         As::Null => "NULL".into(),
         As::Raw => v.to_string(),

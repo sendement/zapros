@@ -25,6 +25,10 @@ fn own(d: Dialect) -> &'static [&'static str] {
             "COLLECT", "FORALL", "IMMEDIATE", "EXECUTE", "PRAGMA", "MERGE", "MATCHED", "APPLY", "LATERAL",
         ],
         Dialect::Postgres => &["DECLARE", "BEGIN", "RETURNS", "RETURN", "LOOP", "EXIT", "ELSIF", "IF", "RAISE", "PERFORM", "EXECUTE", "FOR", "WHILE", "LATERAL", "CONFLICT", "DO", "NOTHING", "VACUUM", "ANALYZE"],
+        Dialect::MySql => &[
+            "DECLARE", "BEGIN", "RETURNS", "RETURN", "LOOP", "LEAVE", "ITERATE", "REPEAT", "UNTIL", "ELSEIF", "IF", "WHILE", "DO", "HANDLER", "SIGNAL", "CALL", "REPLACE", "IGNORE", "DUPLICATE",
+            "ENGINE", "AUTO_INCREMENT", "UNSIGNED", "SHOW", "DESCRIBE", "LATERAL", "REGEXP", "DIV", "XOR", "MODIFY", "CHANGE", "AFTER",
+        ],
         _ => &["PRAGMA", "VACUUM", "CONFLICT", "DO", "NOTHING", "REPLACE"],
     }
 }

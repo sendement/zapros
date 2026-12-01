@@ -11,6 +11,7 @@ pub mod errors;
 pub mod ora;
 pub mod pg;
 pub mod lite;
+pub mod my;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,10 +26,11 @@ pub enum Kind {
     ClickHouse,
     Oracle,
     Sqlite,
+    MySql,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Postgres, Kind::ClickHouse, Kind::Oracle, Kind::Sqlite];
+    pub const ALL: [Kind; 5] = [Kind::Postgres, Kind::MySql, Kind::ClickHouse, Kind::Oracle, Kind::Sqlite];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -36,6 +38,7 @@ impl Kind {
             Kind::ClickHouse => "ClickHouse",
             Kind::Oracle => "Oracle",
             Kind::Sqlite => "SQLite",
+            Kind::MySql => "MySQL",
         }
     }
 
@@ -45,6 +48,7 @@ impl Kind {
             Kind::ClickHouse => 8123,
             Kind::Oracle => 1521,
             Kind::Sqlite => 0,
+            Kind::MySql => 3306,
         }
     }
 
@@ -59,6 +63,7 @@ impl Kind {
             Kind::ClickHouse => crate::sql::Dialect::ClickHouse,
             Kind::Oracle => crate::sql::Dialect::Oracle,
             Kind::Sqlite => crate::sql::Dialect::Sqlite,
+            Kind::MySql => crate::sql::Dialect::MySql,
         }
     }
 }
@@ -72,7 +77,7 @@ pub struct Spec {
     pub kind: Kind,
     pub host: String,
     pub port: u16,
-    /// PostgreSQL / ClickHouse: database; Oracle: service name (or a full
+    /// PostgreSQL / ClickHouse / MySQL: database; Oracle: service name (or a full
     /// connect string when host is empty); SQLite: file.
     pub database: String,
     pub user: String,
@@ -479,6 +484,7 @@ pub fn open(spec: &Spec, password: &str) -> Res<Box<dyn Session>> {
         #[cfg(not(feature = "oracle"))]
         Kind::Oracle => Err(Failure::new("built without Oracle support")),
         Kind::Sqlite => lite::Lite::open(spec).map(|s| Box::new(s) as Box<dyn Session>),
+        Kind::MySql => my::My::open(spec, password).map(|s| Box::new(s) as Box<dyn Session>),
     }
 }
 

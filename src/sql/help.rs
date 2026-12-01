@@ -54,6 +54,7 @@ fn tag(d: Dialect) -> &'static str {
         Dialect::ClickHouse => "ch",
         Dialect::Oracle => "ora",
         Dialect::Sqlite => "lite",
+        Dialect::MySql => "my",
         Dialect::Generic => "",
     }
 }
@@ -234,6 +235,8 @@ mod tests {
         assert!(lookup("::", Dialect::Oracle, false).is_none());
         assert!(lookup("coalesce", Dialect::Oracle, true).is_some());
         assert!(lookup("nvl", Dialect::Postgres, true).is_none());
+        assert!(lookup("date_format", Dialect::MySql, true).is_some() && lookup("date_format", Dialect::Postgres, true).is_none());
+        assert!(lookup("json_extract", Dialect::MySql, true).unwrap().about().contains("->>") || lookup("json_extract", Dialect::MySql, true).unwrap().sig.contains("->>"));
         // Where it stands: ORDER BY in KEEP, OVER, WITHIN GROUP, an
         // aggregate, a MergeTree table; DENSE_RANK in KEEP; BY as its ORDER.
         let title = |sql: &str, word: &str, d: Dialect| {

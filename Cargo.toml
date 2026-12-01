@@ -3,7 +3,7 @@ name = "zapros"
 version = "0.14.0"
 edition = "2024"
 license = "MIT"
-description = "SQL IDE for Oracle, PostgreSQL, ClickHouse and SQLite"
+description = "SQL IDE for Oracle, PostgreSQL, MySQL, ClickHouse and SQLite"
 
 [features]
 default = ["oracle"]
@@ -26,6 +26,7 @@ postgres-native-tls = "0.5"
 native-tls = "0.2"
 ureq = { version = "3", features = ["json"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "native-tls", "buffer-pool", "client_ed25519"] }
 rusqlite = { version = "0.37", features = ["bundled", "column_decltype"] }
 oracle = { version = "0.6", optional = true, features = ["chrono"] }
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }

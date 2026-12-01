@@ -2,14 +2,14 @@
 pkgname=zapros
 pkgver=0.14.0
 pkgrel=1
-pkgdesc="SQL IDE for PostgreSQL, ClickHouse, Oracle and SQLite"
+pkgdesc="SQL IDE for PostgreSQL, MySQL, ClickHouse, Oracle and SQLite"
 arch=('x86_64')
 url="https://github.com/sendement/zapros"
 license=('MIT')
 depends=(
   'gcc-libs'
   'glibc'
-  'openssl'          # TLS to PostgreSQL and ClickHouse
+  'openssl'          # TLS to PostgreSQL, MySQL and ClickHouse
   'dbus'             # the desktop keyring
   # loaded at runtime by winit/glow
   'libxkbcommon'

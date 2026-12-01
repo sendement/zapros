@@ -880,7 +880,7 @@ fn columns_of(app: &App, d: &board::Drop) -> Vec<(String, String)> {
 /// Where the tree keeps a table's columns.
 fn columns_path(app: &App, conn: &str, path: &[String]) -> Vec<String> {
     let mut p = path.to_vec();
-    if app.spec(conn).is_some_and(|s| matches!(s.kind, crate::db::Kind::Postgres | crate::db::Kind::Oracle)) {
+    if app.spec(conn).is_some_and(|s| matches!(s.kind, crate::db::Kind::Postgres | crate::db::Kind::Oracle | crate::db::Kind::MySql)) {
         p.push("columns".into());
     }
     p

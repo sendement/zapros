@@ -23,6 +23,7 @@ pub fn folder_label(key: &str) -> &'static str {
         "types" => t("Типы", "Types"),
         "synonyms" => t("Синонимы", "Synonyms"),
         "jobs" => t("Джобы", "Jobs"),
+        "events" => t("События", "Events"),
         "dictionaries" => t("Словари", "Dictionaries"),
         "columns" => t("Колонки", "Columns"),
         "keys" => t("Ключи и ограничения", "Keys and constraints"),

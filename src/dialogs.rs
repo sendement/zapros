@@ -341,6 +341,7 @@ fn conn_edit(app: &mut App, ctx: &egui::Context) {
                 Kind::Sqlite => "~/data/app.db",
                 Kind::ClickHouse => "default",
                 Kind::Postgres => "postgres",
+                Kind::MySql => t("пусто — все базы", "empty: every database"),
             };
             ui.add(egui::TextEdit::singleline(&mut s.database).hint_text(hint).desired_width(FIELD_W));
             ui.end_row();
@@ -351,6 +352,7 @@ fn conn_edit(app: &mut App, ctx: &egui::Context) {
                         .hint_text(match s.kind {
                             Kind::Oracle => "system / sys as sysdba",
                             Kind::ClickHouse => "default",
+                            Kind::MySql => "root",
                             _ => "postgres",
                         })
                         .desired_width(FIELD_W),
@@ -375,7 +377,7 @@ fn conn_edit(app: &mut App, ctx: &egui::Context) {
                             }
                         }
                     }
-                    Kind::Postgres => {
+                    Kind::Postgres | Kind::MySql => {
                         for (v, n) in [(Tls::Disable, "disable"), (Tls::Prefer, "prefer"), (Tls::Require, "require")] {
                             ui.radio_value(&mut s.tls, v, n);
                         }
