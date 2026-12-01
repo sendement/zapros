@@ -3042,6 +3042,32 @@ fn outline_by_keys() {
 }
 
 #[test]
+fn server_error_lit_red_where_it_is() {
+    let text = "select name,\n       totl\n  from customers;\n";
+    let (mut h, _g) = harness("err-red", text, false);
+    focus_editor(&mut h, 3);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let rt = &h.state().rt[&h.state().tab().id];
+    let (r, _) = rt.server_err.clone().expect("the server's error");
+    assert_eq!(&text[r], "totl");
+    // The wrong name red the way a pick is; (the caret's elsewhere).
+    focus_editor(&mut h, 0);
+    for _ in 0..5 {
+        h.step();
+    }
+    let img = h.render().unwrap();
+    shot(&mut h, "err-red");
+    // Red in the editor (under "totl").
+    let row = |y: u32| (0..img.width()).filter(|&x| {
+        let p = img.get_pixel(x, y);
+        p[0] as i32 - p[1] as i32 > 50 && p[0] as i32 - p[2] as i32 > 50
+    }).count();
+    let tops: Vec<u32> = (100..400).filter(|&y| row(y) > 20).collect();
+    assert!(!tops.is_empty(), "something red in the editor");
+}
+
+#[test]
 fn tree_refreshes_in_place_and_is_kept() {
     let (mut h, _g) = harness("tree-keep", SCRIPT, false);
     let ctx = h.ctx.clone();

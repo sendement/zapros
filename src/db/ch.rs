@@ -180,11 +180,16 @@ fn fail_in(body: &str, sql: &str) -> Failure {
         });
         if let Some(n) = name.filter(|n| !n.is_empty()) {
             let n = n.rsplit('.').next().unwrap_or(&n).to_string();
-            at = sql.match_indices(&n).map(|(i, _)| i).find(|&i| {
-                let before = sql[..i].chars().next_back();
-                let after = sql[i + n.len()..].chars().next();
-                before.is_none_or(|c| !c.is_alphanumeric() && c != '_') && after.is_none_or(|c| !c.is_alphanumeric() && c != '_')
-            });
+            // (As a name: not in a comment or a string.)
+            use crate::sql::lex::Tk;
+            at = crate::sql::lex::lex(sql, crate::sql::Dialect::ClickHouse)
+                .into_iter()
+                .find(|t| match t.kind {
+                    Tk::Word | Tk::Keyword => t.text(sql) == n,
+                    Tk::Quoted => crate::sql::unquote(t.text(sql)) == n,
+                    _ => false,
+                })
+                .map(|t| t.start);
         }
     }
     Failure { message, at, lost: false }

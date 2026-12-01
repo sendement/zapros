@@ -78,8 +78,18 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
 - **Errors in plain words** (PostgreSQL, ClickHouse, Oracle, SQLite): the
   server's answer read by its code — "no column «totl»", "the statement ends
   too early", "column «total» must be in GROUP BY…" — with the name it's
-  about underlined in the code (the server's position, or where the name
-  is). An unknown name is read in its context, whatever the server's
+  about lit red in the code the way a pick is, its line faintly red to the
+  edge (the server's position, or where the name is — a table where tables
+  go, a column where columns do, never in a comment or a string).
+  ClickHouse clusters: which shard or replica it came from ("no table
+  «orders_local» on server ch-2:9000", a column one shard lacks, types
+  that differ, a user a shard doesn't let in) with what to do (`ON
+  CLUSTER`, `ALTER … ON CLUSTER … ADD COLUMN`), the Distributed table of
+  the statement underlined for its shard's local one; shards out of reach
+  (`skip_unavailable_shards`), an unknown cluster, `ON CLUSTER` failed on a
+  server or not done in time, IN / JOIN without GLOBAL (that IN lit),
+  inserts into Distributed with no sharding key, read-only replicas,
+  Keeper, replica paths, macros. An unknown name is read in its context, whatever the server's
   words: a wrong alias before a dot ("no table or alias «x» in the
   statement — maybe «o.total»?", the aliases whose tables have that
   column; for `x.*` just the aliases there are), a column its alias'

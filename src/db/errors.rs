@@ -38,6 +38,8 @@ pub struct Plain {
     pub unknown: bool,
     /// The statement ends too early.
     pub at_end: bool,
+    /// A cluster's server it came from (a shard, a replica): "ch-2:9000".
+    pub host: Option<String>,
 }
 
 impl Plain {
@@ -75,7 +77,8 @@ pub fn explain(raw: &str, d: Dialect) -> Plain {
     if p.text.is_empty() {
         p.text = first_line(raw);
     }
-    let unknown = ["42703", "42P01", "42883", "ORA-00904", "ORA-00942", "UNKNOWN_IDENTIFIER", "UNKNOWN_EXPRESSION_IDENTIFIER", "UNKNOWN_TABLE", "UNKNOWN_FUNCTION"];
+    // (A cluster's server's names aren't this one's: not looked up here.)
+    let unknown = if p.host.is_some() { &[][..] } else { &["42703", "42P01", "42883", "ORA-00904", "ORA-00942", "UNKNOWN_IDENTIFIER", "UNKNOWN_EXPRESSION_IDENTIFIER", "UNKNOWN_TABLE", "UNKNOWN_FUNCTION"][..] };
     if p.code.as_deref().is_some_and(|c| unknown.iter().any(|u| c == *u || c.ends_with(&format!(" {u}")))) {
         p.unknown = true;
     }
@@ -371,10 +374,98 @@ fn ora(raw: &str) -> Option<Plain> {
 
 // ----------------------------------------------------------------- ClickHouse
 
+/// A server of the cluster in the text: "ch-2:9000", "10.0.0.5:9440"
+/// (a name or address and a port).
+fn host_in(s: &str) -> Option<String> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    let b = s.as_bytes();
+    for (i, _) in s.match_indices(':') {
+        let port: String = s[i + 1..].chars().take_while(char::is_ascii_digit).collect();
+        if !(2..=5).contains(&port.len()) {
+            continue;
+        }
+        let start = s[..i].rfind(|c: char| !ok(c)).map_or(0, |k| k + 1);
+        let name = &s[start..i];
+        // (Not a time, not "Code: 60".)
+        if name.is_empty() || name.chars().all(|c| c.is_ascii_digit()) || b.get(i + 1 + port.len()) == Some(&b':') {
+            continue;
+        }
+        return Some(format!("{name}:{port}"));
+    }
+    None
+}
+
+/// An error a cluster's server sent back (a shard's, or one ON CLUSTER
+/// failed on): the error itself, said with where it was and what that
+/// means for a cluster.
+fn ch_remote(num: &str, body: &str) -> Option<Plain> {
+    // ON CLUSTER: "There was an error on [ch-2:9000]: Code: 57. … (…)".
+    let (host, inner, ddl) = if let Some(i) = body.find("There was an error on [") {
+        let rest = &body[i + 23..];
+        let (h, inner) = rest.split_once("]: ")?;
+        (h.to_string(), inner.to_string(), true)
+    } else if let Some(i) = body.find("Received from ") {
+        // "Received from ch-2:9000. DB::Exception: Table … doesn't exist. (…)"
+        let rest = &body[i + 14..];
+        let (h, inner) = rest.split_once(". ")?;
+        let inner = inner.strip_prefix("DB::Exception: ").unwrap_or(inner);
+        (h.to_string(), format!("Code: {num}. DB::Exception: {inner}"), false)
+    } else {
+        return None;
+    };
+    let mut p = ch(&inner)?;
+    // (The server's long advice after the first line left out.)
+    if let Some(first) = p.text.lines().next().filter(|_| p.text.contains('\n')) {
+        p.text = first.trim().to_string();
+    }
+    let name = p.code.as_deref().and_then(|c| c.split_whitespace().nth(1)).unwrap_or("").to_string();
+    let on = format!("{} {host}", t("на сервере", "on server"));
+    p.text = format!("{} ({on})", p.text);
+    // (The names there are the shard's own: the local table, its columns —
+    // not this server's, not to be matched against them.)
+    p.unknown = false;
+    p.host = Some(host);
+    let hint: &str = match name.as_str() {
+        _ if ddl && name == "TABLE_ALREADY_EXISTS" => t(
+            "На этом сервере таблица уже была (создана без ON CLUSTER?): CREATE TABLE IF NOT EXISTS … ON CLUSTER …, или удалите её там",
+            "This server already had the table (made without ON CLUSTER?): CREATE TABLE IF NOT EXISTS … ON CLUSTER …, or drop it there",
+        ),
+        _ if ddl => t(
+            "Запрос ON CLUSTER не выполнился на этом сервере, на остальных мог пройти — что где сделано, видно в system.distributed_ddl_queue",
+            "The ON CLUSTER statement failed on this server and may have gone through on the rest: system.distributed_ddl_queue shows where",
+        ),
+        "UNKNOWN_TABLE" | "UNKNOWN_DATABASE" => t(
+            "Таблица (база) есть не на всех шардах. Создайте её на каждом: CREATE … ON CLUSTER <кластер> — или проверьте, на какую локальную таблицу смотрит Distributed",
+            "The table (database) isn't on every shard. Make it on each: CREATE … ON CLUSTER <cluster> — or check which local table the Distributed one points at",
+        ),
+        "UNKNOWN_IDENTIFIER" | "UNKNOWN_EXPRESSION_IDENTIFIER" | "NO_SUCH_COLUMN_IN_TABLE" | "THERE_IS_NO_COLUMN" | "NOT_FOUND_COLUMN_IN_BLOCK" => t(
+            "Схема таблицы на шардах разошлась: на этом поля нет. Добавьте его везде: ALTER TABLE <локальная> ON CLUSTER <кластер> ADD COLUMN …",
+            "The table's shape differs between shards: this one lacks the column. Add it everywhere: ALTER TABLE <local> ON CLUSTER <cluster> ADD COLUMN …",
+        ),
+        "TYPE_MISMATCH" | "CANNOT_CONVERT_TYPE" | "ILLEGAL_TYPE_OF_ARGUMENT" | "NO_COMMON_TYPE" => t(
+            "Типы поля на шардах разные: выровняйте их — ALTER TABLE <локальная> ON CLUSTER <кластер> MODIFY COLUMN …",
+            "The column's type differs between shards: make them alike — ALTER TABLE <local> ON CLUSTER <cluster> MODIFY COLUMN …",
+        ),
+        "ACCESS_DENIED" | "AUTHENTICATION_FAILED" | "REQUIRED_PASSWORD" => t(
+            "Шард не пустил пользователя: у каждого сервера свои пользователи — нужен такой же там, или user / password (secret) в remote_servers конфига",
+            "The shard didn't let the user in: each server has its own users — one alike there, or user / password (secret) in remote_servers",
+        ),
+        _ => t("Ошибка пришла с этого сервера кластера; на остальных запрос мог пройти", "The error came from this server of the cluster; the rest may have run it"),
+    };
+    p.hint = Some(match p.hint.take() {
+        Some(h) => format!("{h}\n{hint}"),
+        None => hint.to_string(),
+    });
+    Some(p)
+}
+
 fn ch(raw: &str) -> Option<Plain> {
     let rest = raw.strip_prefix("Code: ")?;
     let (num, rest) = rest.split_once(". ")?;
-    let body = rest.strip_prefix("DB::Exception: ").unwrap_or(rest);
+    let body = rest.strip_prefix("DB::Exception: ").or_else(|| rest.strip_prefix("DB::NetException: ")).unwrap_or(rest);
+    if let Some(p) = ch_remote(num, body) {
+        return Some(p);
+    }
     // "… (UNKNOWN_IDENTIFIER) (version 24.x)": the name in the last brackets
     // of capitals.
     let name = body
@@ -441,7 +532,7 @@ fn ch(raw: &str) -> Option<Plain> {
             let n = s.strip_prefix("Database ").and_then(|r| r.split_whitespace().next()).map(|n| n.trim_matches('`').to_string()).or(q);
             named(&mut p, "Нет такой базы данных «{}»", "No database «{}»", Thing::Other, n);
         }
-        "SYNTAX_ERROR" => {
+        "SYNTAX_ERROR" if !s.contains("No macro") => {
             // failed at position 26 (FORMAT…) (line 2, col 8): … Expected one of: …
             let tok = s.split("failed at position ").nth(1).and_then(|r| r.split_once('(').and_then(|(_, b)| b.split(')').next().map(str::to_string)));
             let ours = tok.as_ref().is_some_and(|t| t.starts_with("JSONCompact") || t.starts_with("FORMAT") || t == "end of query");
@@ -487,12 +578,98 @@ fn ch(raw: &str) -> Option<Plain> {
             named(&mut p, "Таблица «{}» уже существует", "Table «{}» already exists", Thing::Table, n);
         }
         "MEMORY_LIMIT_EXCEEDED" => p.text = t("Запросу не хватило памяти (лимит сервера)", "The query ran out of memory (the server's limit)").into(),
-        "TIMEOUT_EXCEEDED" => p.text = t("Превышено время выполнения", "Time limit exceeded").into(),
+        "TIMEOUT_EXCEEDED" if !s.contains("distributed_ddl_task_timeout") => p.text = t("Превышено время выполнения", "Time limit exceeded").into(),
         "QUERY_WAS_CANCELLED" => p.text = t("Запрос отменён", "The query was cancelled").into(),
         "ACCESS_DENIED" => p.text = format!("{} {s}", t("Нет прав:", "No permission:")),
         "AUTHENTICATION_FAILED" | "REQUIRED_PASSWORD" => p.text = t("Неверный логин или пароль", "Wrong user name or password").into(),
         "UNKNOWN_SETTING" => named(&mut p, "Нет такой настройки «{}»", "No setting «{}»", Thing::Other, q),
         "TOO_MANY_ROWS_OR_BYTES" => p.text = t("Превышен лимит строк или байт результата", "Too many rows or bytes in the result").into(),
+        // Clusters: shards out of reach, clusters unknown, Keeper, replicas.
+        // "All attempts to get table structure failed … There is no table
+        // `db`.`t_local` on server: ch-2:9000": a shard without the table.
+        _ if body.contains("There is no table ") => {
+            let rest = body.split("There is no table ").nth(1).unwrap_or("");
+            let table = rest.split(" on server").next().unwrap_or("").replace('`', "");
+            let h = rest.split("on server: ").nth(1).and_then(host_in);
+            p.text = match &h {
+                Some(h) => format!("{} ({} {h})", msg("Нет таблицы «{}»", "No table «{}»", &table), t("на сервере", "on server")),
+                None => msg("На одном из шардов нет таблицы «{}»", "A shard has no table «{}»", &table),
+            };
+            p.name = Some((table, Thing::Table));
+            p.host = h;
+            p.hint = Some(t(
+                "Таблица (база) есть не на всех шардах. Создайте её на каждом: CREATE … ON CLUSTER <кластер> — или проверьте, на какую локальную таблицу смотрит Distributed",
+                "The table (database) isn't on every shard. Make it on each: CREATE … ON CLUSTER <cluster> — or check which local table the Distributed one points at",
+            ).into());
+        }
+        "ALL_CONNECTION_TRIES_FAILED" | "NETWORK_ERROR" | "SOCKET_TIMEOUT" | "NO_REMOTE_SHARD_AVAILABLE" | "NO_REMOTE_SHARD_FOUND" | "ALL_REPLICAS_LOST" => {
+            let h = host_in(body);
+            p.text = match &h {
+                Some(h) => msg("Не достучаться до сервера кластера «{}»", "Can't reach the cluster's server «{}»", h),
+                None => t("Не достучаться до сервера кластера (шард недоступен)", "Can't reach a server of the cluster (a shard is down)").into(),
+            };
+            p.host = h;
+            p.hint = Some(t(
+                "Шард выключен или сеть рвётся: system.clusters покажет errors_count и estimated_recovery_time. Без недоступных шардов: SETTINGS skip_unavailable_shards = 1",
+                "The shard is down or the network drops: system.clusters shows errors_count and estimated_recovery_time. Without the shards out of reach: SETTINGS skip_unavailable_shards = 1",
+            ).into());
+        }
+        "BAD_GET" | "CLUSTER_DOESNT_EXIST" if s.contains("cluster") => {
+            named(&mut p, "Нет кластера «{}»", "No cluster «{}»", Thing::Other, q.or_else(|| s.split("cluster ").nth(1).and_then(|r| r.split_whitespace().next()).map(|n| n.trim_matches(['\'', '`', '.']).to_string())));
+            p.hint = Some(t("Кластеры этого сервера: SELECT DISTINCT cluster FROM system.clusters — они задаются в remote_servers конфига", "This server's clusters: SELECT DISTINCT cluster FROM system.clusters — set in remote_servers of the config").into());
+        }
+        "DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED" => {
+            p.text = t("Подзапрос IN / JOIN по распределённой таблице внутри распределённого запроса запрещён", "An IN / JOIN subquery on a distributed table inside a distributed query is denied").into();
+            p.hint = Some(t(
+                "Напишите GLOBAL IN / GLOBAL JOIN — подзапрос выполнится один раз и разошлётся по шардам; или возьмите в подзапросе локальную таблицу (настройка distributed_product_mode)",
+                "Write GLOBAL IN / GLOBAL JOIN: the subquery runs once and goes out to the shards; or use the local table in it (setting distributed_product_mode)",
+            ).into());
+        }
+        "TIMEOUT_EXCEEDED" if s.contains("distributed_ddl_task_timeout") => {
+            let left = s.split("There are ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("?");
+            p.text = format!("{} ({}: {left})", t("Запрос ON CLUSTER не дождался всех серверов", "The ON CLUSTER statement didn't hear from every server"), t("не ответили", "not done"));
+            p.hint = Some(t(
+                "Он доделается в фоне на тех, что живы; system.distributed_ddl_queue покажет, где ещё нет. Проверьте, что все серверы кластера запущены и Keeper доступен",
+                "It goes on in the background where the servers are up; system.distributed_ddl_queue shows where it's not done. Check every server of the cluster runs and Keeper is reachable",
+            ).into());
+        }
+        "STORAGE_REQUIRES_PARAMETER" if s.contains("sharding key") => {
+            p.text = t("Вставка в Distributed-таблицу с несколькими шардами без ключа шардирования", "An insert into a Distributed table of several shards with no sharding key").into();
+            p.hint = Some(t(
+                "Задайте ключ: ENGINE = Distributed(кластер, база, таблица, rand()) — или вставляйте в локальные таблицы шардов (insert_distributed_one_random_shard = 1 — в случайный шард)",
+                "Give it a key: ENGINE = Distributed(cluster, db, table, rand()) — or insert into the shards' local tables (insert_distributed_one_random_shard = 1: a random shard)",
+            ).into());
+        }
+        "TABLE_IS_READ_ONLY" => {
+            p.text = t("Реплика только для чтения", "The replica is read-only").into();
+            p.hint = Some(t(
+                "Обычно потеряна связь с Keeper (ZooKeeper) или у реплики нет метаданных: system.replicas (is_readonly), SYSTEM RESTART REPLICA <таблица>",
+                "Mostly the replica lost Keeper (ZooKeeper) or its metadata: system.replicas (is_readonly), SYSTEM RESTART REPLICA <table>",
+            ).into());
+        }
+        "NO_ZOOKEEPER" | "KEEPER_EXCEPTION" | "ZOOKEEPER_EXCEPTION" => {
+            p.text = format!("{}: {s}", t("Ошибка ZooKeeper / ClickHouse Keeper", "ZooKeeper / ClickHouse Keeper error"));
+            p.hint = Some(t(
+                "Keeper нужен Replicated-таблицам и запросам ON CLUSTER: секция zookeeper конфига, system.zookeeper_connection",
+                "Keeper serves Replicated tables and ON CLUSTER statements: the config's zookeeper section, system.zookeeper_connection",
+            ).into());
+        }
+        "REPLICA_ALREADY_EXISTS" | "REPLICA_IS_ALREADY_EXIST" => {
+            p.text = t("Реплика с таким путём в Keeper уже есть", "A replica with that path is already in Keeper").into();
+            p.hint = Some(t(
+                "Путь ReplicatedMergeTree совпал у двух таблиц или остался от удалённой: макросы '/clickhouse/tables/{shard}/{database}/{table}', '{replica}' — или SYSTEM DROP REPLICA",
+                "The ReplicatedMergeTree path is shared by two tables or left from a dropped one: macros '/clickhouse/tables/{shard}/{database}/{table}', '{replica}' — or SYSTEM DROP REPLICA",
+            ).into());
+        }
+        "ALL_REPLICAS_ARE_STALE" => {
+            p.text = t("Все реплики шарда отстают", "Every replica of a shard lags behind").into();
+            p.hint = Some(t("Реплики не успевают за записью: system.replicas (absolute_delay); max_replica_delay_for_distributed_queries, fallback_to_stale_replicas_for_distributed_queries", "The replicas fall behind: system.replicas (absolute_delay); max_replica_delay_for_distributed_queries, fallback_to_stale_replicas_for_distributed_queries").into());
+        }
+        _ if s.contains("No macro") => {
+            let m = q.clone().or_else(|| s.split("No macro ").nth(1).and_then(|r| r.split_whitespace().next()).map(|n| n.trim_matches(['\'', '`']).to_string()));
+            named(&mut p, "В конфиге сервера нет макроса «{}»", "The server's config has no macro «{}»", Thing::Other, m);
+            p.hint = Some(t("Макросы {shard}, {replica}, {cluster} задаются в <macros> на каждом сервере: SELECT * FROM system.macros", "Macros {shard}, {replica}, {cluster} are set in <macros> on each server: SELECT * FROM system.macros").into());
+        }
         _ if name.starts_with("CANNOT_PARSE") => {
             let v = quoted(s);
             p.text = format!("{}: {}", t("Не разобрать значение", "Can't parse the value"), s.split(": ").next().unwrap_or(s));
@@ -604,18 +781,69 @@ pub fn place(sql: &str, at: Option<usize>, p: &Plain, d: Dialect) -> Option<Rang
         }
         toks[a].start..toks[b].end
     };
-    let hits: Vec<usize> = match &p.name {
+    let up = |k: usize| toks.get(k).map(|t| t.text(sql).to_ascii_uppercase()).unwrap_or_default();
+    // Where a table's name goes: after FROM / JOIN… (its schema's dot before).
+    let head = |k: usize| if k >= 2 && toks[k - 1].kind == Tk::Dot { k - 2 } else { k };
+    let table_slot = |k: usize| {
+        let h = head(k);
+        let before = if h > 0 { up(h - 1) } else { String::new() };
+        // (A comma: in FROM's list only.)
+        let comma_in_from = || (0..h - 1).rev().map(up).find(|w| matches!(w.as_str(), "FROM" | "SELECT" | "WHERE" | "ON" | "GROUP" | "ORDER" | "SET" | "VALUES" | "BY" | "HAVING")).is_some_and(|w| w == "FROM");
+        matches!(before.as_str(), "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "APPLY" | "EXISTS" | "DESCRIBE" | "TRUNCATE") || (before == "," && comma_in_from())
+    };
+    let mut hits: Vec<usize> = match &p.name {
         Some((n, thing)) => {
             let n = n.trim_matches(['"', '`']);
             let part = n.rsplit('.').next().unwrap_or(n);
-            if *thing == Thing::Value {
-                toks.iter().enumerate().filter(|(_, t)| matches!(t.kind, Tk::Str | Tk::Number) && t.text(sql).contains(part)).map(|(k, _)| k).collect()
-            } else {
-                toks.iter().enumerate().filter(|(_, t)| ident(sql, t).is_some_and(|w| w.eq_ignore_ascii_case(part))).map(|(k, _)| k).collect()
+            let find = |part: &str| -> Vec<usize> {
+                if *thing == Thing::Value {
+                    toks.iter().enumerate().filter(|(_, t)| matches!(t.kind, Tk::Str | Tk::Number) && t.text(sql).contains(part)).map(|(k, _)| k).collect()
+                } else {
+                    toks.iter().enumerate().filter(|(_, t)| ident(sql, t).is_some_and(|w| w.eq_ignore_ascii_case(part))).map(|(k, _)| k).collect()
+                }
+            };
+            let mut found = find(part);
+            // A shard's local table (orders_local) for the Distributed one
+            // the statement names (orders).
+            if found.is_empty() && *thing == Thing::Table && p.host.is_some() {
+                for suffix in ["_local", "_shard", "_replicated", "_repl", "_l", "_loc"] {
+                    if let Some(base) = part.strip_suffix(suffix).filter(|b| !b.is_empty()) {
+                        found = find(base);
+                        if !found.is_empty() {
+                            break;
+                        }
+                    }
+                }
             }
+            // Of those, where such a thing goes: a table where tables go; a
+            // column not where a table, a call or a qualifier does.
+            let fit: Vec<usize> = match thing {
+                Thing::Table => found.iter().copied().filter(|&k| table_slot(k)).collect(),
+                Thing::Column => found.iter().copied().filter(|&k| !table_slot(k) && !toks.get(k + 1).is_some_and(|t| matches!(t.kind, Tk::Open | Tk::Dot))).collect(),
+                Thing::Function => found.iter().copied().filter(|&k| toks.get(k + 1).is_some_and(|t| t.kind == Tk::Open)).collect(),
+                _ => Vec::new(),
+            };
+            if fit.is_empty() { found } else { fit }
         }
         None => Vec::new(),
     };
+    // IN / JOIN on a distributed table inside a distributed query: the
+    // first one without GLOBAL (an IN with a subquery).
+    if p.code.as_deref().is_some_and(|c| c.ends_with("DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED")) {
+        let bare = |k: usize| k == 0 || up(k - 1) != "GLOBAL" && !(k >= 2 && up(k - 2) == "GLOBAL" && crate::sql::join_word(&up(k - 1)));
+        let ins = (0..toks.len()).filter(|&k| up(k) == "IN" && toks.get(k + 1).is_some_and(|t| t.kind == Tk::Open) && up(k + 2) == "SELECT" && bare(k));
+        let joins = (0..toks.len()).filter(|&k| up(k) == "JOIN" && bare(k));
+        hits = ins.chain(joins).collect();
+        hits.sort_unstable();
+        if let Some(&k) = hits.first() {
+            // With its LEFT / ANY… before it.
+            let mut a = k;
+            while a > 0 && crate::sql::join_word(&up(a - 1)) {
+                a -= 1;
+            }
+            return Some(toks[a].start..toks[k].end);
+        }
+    }
     let tok_at = |pos: usize| toks.iter().position(|t| t.start <= pos && pos < t.end).or_else(|| toks.iter().position(|t| t.start >= pos));
     let pos = at.filter(|&a| a < sql.trim_end().len());
     if p.at_end || (at.is_some() && pos.is_none()) {
@@ -935,6 +1163,70 @@ mod tests {
     fn r(sql: &str, s: &str) -> Range<usize> {
         let a = sql.find(s).unwrap();
         a..a + s.len()
+    }
+
+    #[test]
+    fn clickhouse_clusters() {
+        crate::i18n::set_ru(false);
+        let d = Dialect::ClickHouse;
+        let at = |sql: &str, r: Option<Range<usize>>| r.map(|r| sql[r].to_string());
+        // A shard without the local table: said with the shard, the
+        // Distributed table in the statement underlined.
+        let sql = "select count() from orders o where o.total > 1";
+        let (p, r) = understand("Code: 60. DB::Exception: Received from ch-2:9000. DB::Exception: Table default.orders_local does not exist. (UNKNOWN_TABLE)", None, sql, &[], d);
+        assert_eq!(p.host.as_deref(), Some("ch-2:9000"));
+        assert!(p.text.starts_with("No table «default.orders_local»") && p.text.contains("ch-2:9000"), "{p:?}");
+        assert!(p.hint.as_deref().is_some_and(|h| h.contains("ON CLUSTER")), "{p:?}");
+        assert_eq!(at(sql, r).as_deref(), Some("orders"));
+        // A column one shard lacks.
+        let sql = "select id, discount from orders";
+        let (p, r) = understand("Code: 47. DB::Exception: Received from ch-3:9000. DB::Exception: Missing columns: 'discount' while processing query: 'SELECT id, discount FROM default.orders_local', required columns: 'id' 'discount'. (UNKNOWN_IDENTIFIER)", None, sql, &[], d);
+        assert!(p.text.contains("discount") && p.text.contains("ch-3:9000") && p.hint.as_deref().is_some_and(|h| h.contains("ADD COLUMN")), "{p:?}");
+        assert!(!p.unknown);
+        assert_eq!(at(sql, r).as_deref(), Some("discount"));
+        // ON CLUSTER failed on one server.
+        let p = explain("Code: 57. DB::Exception: There was an error on [ch-2:9000]: Code: 57. DB::Exception: Table default.t already exists. (TABLE_ALREADY_EXISTS) (version 24.3.1.1). (TABLE_ALREADY_EXISTS)", d);
+        assert!(p.text.starts_with("Table «default.t» already exists") && p.host.as_deref() == Some("ch-2:9000") && p.hint.as_deref().is_some_and(|h| h.contains("IF NOT EXISTS")), "{p:?}");
+        // A shard without the table, as a server says it.
+        let sql = "select * from remote('ch-2:9000', default, orders_local)";
+        let (p, r) = understand("Code: 519. DB::NetException: All attempts to get table structure failed. Log: \n\nCode: 279. DB::NetException: All connection tries failed. Log: \n\nThere is no table `default`.`orders_local` on server: ch-2:9000\n\n. (ALL_CONNECTION_TRIES_FAILED) (version 26.10.3.7 (official build))\n\n. (NO_REMOTE_SHARD_AVAILABLE) (version 26.10.3.7 (official build))", None, sql, &[], d);
+        assert!(p.text == "No table «default.orders_local» (on server ch-2:9000)" && p.hint.as_deref().is_some_and(|h| h.contains("ON CLUSTER")), "{p:?}");
+        assert_eq!(at(sql, r).as_deref(), Some("orders_local"));
+        // Not let in on a shard.
+        let p = explain("Code: 516. DB::Exception: Received from 127.0.0.2:9000. DB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name\n\nIf you use ClickHouse Cloud, the password can be reset\n\n. (AUTHENTICATION_FAILED) (version 26.10.3.7 (official build))", d);
+        assert!(p.text == "Wrong user name or password (on server 127.0.0.2:9000)" && p.hint.as_deref().is_some_and(|h| h.contains("remote_servers")), "{p:?}");
+        // A shard out of reach.
+        let p = explain("Code: 279. DB::Exception: All connection tries failed. Log: \n\nCode: 210. DB::NetException: Connection refused (ch-4:9000). (NETWORK_ERROR) (version 24.3.1.1)\n\n. (ALL_CONNECTION_TRIES_FAILED) (version 24.3.1.1)", d);
+        assert!(p.text.contains("«ch-4:9000»") && p.hint.as_deref().is_some_and(|h| h.contains("skip_unavailable_shards")), "{p:?}");
+        // No such cluster.
+        let p = explain("Code: 701. DB::Exception: Requested cluster 'prod' not found. (CLUSTER_DOESNT_EXIST) (version 24.3.1.1)", d);
+        assert!(p.text == "No cluster «prod»" && p.hint.as_deref().is_some_and(|h| h.contains("system.clusters")), "{p:?}");
+        // A distributed IN without GLOBAL: that IN underlined.
+        let sql = "select * from events where a global in (select 1) and user_id in (select id from users_dist)";
+        let (p, r) = understand("Code: 288. DB::Exception: Double-distributed IN/JOIN subqueries is denied (distributed_product_mode = 'deny'). You may rewrite query to use local tables in subqueries, or use GLOBAL keyword, or set distributed_product_mode to suitable value. (DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED)", None, sql, &[], d);
+        assert!(p.hint.as_deref().is_some_and(|h| h.contains("GLOBAL IN")), "{p:?}");
+        assert_eq!(r, Some(sql.rfind(" in ").unwrap() + 1..sql.rfind(" in ").unwrap() + 3));
+        let sql = "select * from events e left any join users_dist u on u.id = e.uid";
+        let (_, r) = understand("Code: 288. DB::Exception: Double-distributed IN/JOIN subqueries is denied. (DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED)", None, sql, &[], d);
+        assert_eq!(at(sql, r).as_deref(), Some("left any join"));
+        // Replicas, Keeper, macros.
+        assert!(explain("Code: 242. DB::Exception: Table is in readonly mode (replica path: /clickhouse/tables/01/t/replicas/r1). (TABLE_IS_READ_ONLY)", d).hint.is_some_and(|h| h.contains("RESTART REPLICA")));
+        let p = explain("Code: 62. DB::Exception: No macro 'shard' in config while processing substitutions in '/clickhouse/tables/{shard}/t'. (SYNTAX_ERROR)", d);
+        assert!(p.text.contains("«shard»") && p.hint.as_deref().is_some_and(|h| h.contains("system.macros")), "{p:?}");
+    }
+
+    #[test]
+    fn the_right_place_of_a_name() {
+        crate::i18n::set_ru(false);
+        let d = Dialect::ClickHouse;
+        // A column: not the table of that name, not its qualifier.
+        let sql = "select g.id from price join goods g on g.price_id = price.id where price > 1";
+        let (_, r) = understand("Code: 47. DB::Exception: Unknown expression identifier `price` in scope … (UNKNOWN_IDENTIFIER)", None, sql, &[], d);
+        assert_eq!(r.map(|r| r.start), Some(sql.rfind("price").unwrap()));
+        // A table: where tables go.
+        let sql = "select users.id, users from users";
+        let (_, r) = understand("Code: 60. DB::Exception: Unknown table expression identifier 'users' in scope … (UNKNOWN_TABLE)", None, sql, &[], d);
+        assert_eq!(r.map(|r| r.start), Some(sql.rfind("users").unwrap()));
     }
 
     #[test]

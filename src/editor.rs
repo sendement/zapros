@@ -643,12 +643,8 @@ fn layout_veiled(text: &str, cx: &Ctx, pair: Option<(usize, usize)>, font: f32, 
                 match kind {
                     1 => f.background = error_bg(cx.dark),
                     2 => f.underline = Stroke::new(1.6, warn_color(cx.dark)),
-                    3 => {
-                        f.underline = Stroke::new(2.0, Color32::from_rgb(235, 60, 60));
-                        if f.background == Color32::TRANSPARENT {
-                            f.background = error_bg(cx.dark).gamma_multiply(0.6);
-                        }
-                    }
+                    // (The server's error: drawn under the text, as a pick.)
+                    3 => {}
                     _ => {
                         if f.background == Color32::TRANSPARENT {
                             f.background = pair_bg;
@@ -1829,6 +1825,21 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         if !st.bands.is_empty() {
             let radius = (font * 0.3).clamp(2.0, 5.0);
             shapes.push(egui::Shape::mesh(band_mesh(text, &st.bands, &st.blank_bands, &output.galley, output.galley_pos, clip, ctx.pixels_per_point(), char_w, radius)));
+        }
+        // The server's error: its lines a faint red to the edge, the wrong
+        // thing itself red the way a pick is (rounded, under the text).
+        if let Some((r, _)) = cx.server_err.filter(|(r, _)| r.start < r.end && r.end <= text.len()) {
+            let a = CCursor::new(char_of(text, r.start));
+            let b = CCursor::new(char_of(text, r.end));
+            let at = output.galley_pos - egui::vec2(output.galley.rect.left(), 0.0);
+            let rows = selection_rows(&output.galley, at, &egui::text_selection::CCursorRange::two(a, b));
+            let line = if cx.dark { Color32::from_rgba_unmultiplied(235, 70, 70, 24) } else { Color32::from_rgba_unmultiplied(220, 40, 40, 20) };
+            for row in &rows {
+                let band = egui::Rect::from_min_max(egui::pos2(output.galley_pos.x - 2.0, row.top()), egui::pos2(clip.right(), row.bottom()));
+                shapes.push(egui::Shape::rect_filled(band, 0.0, line));
+            }
+            let fill = if cx.dark { Color32::from_rgba_unmultiplied(225, 60, 60, 120) } else { Color32::from_rgba_unmultiplied(230, 60, 60, 95) };
+            shapes.push(egui::Shape::mesh(rounded_rows(&rows, (font * 0.32).clamp(2.0, 6.0), fill)));
         }
         // The selection: over the bands (they show through, another shade),
         // its corners rounded, outside and in.
