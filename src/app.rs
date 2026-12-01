@@ -340,6 +340,17 @@ pub struct App {
     pub outline_filter: String,
     /// The structure panel's search takes the keys next frame.
     pub outline_focus: bool,
+    /// The structure panel's row picked by the keys.
+    pub outline_sel: Option<usize>,
+    /// Which part of the window has the keys.
+    pub area: crate::nav::Area,
+    pub tree_nav: crate::nav::TreeNav,
+    pub palette: Option<crate::nav::Palette>,
+    pub goto_line: Option<String>,
+    /// A key press to make once the editor has the focus (the palette's).
+    pub pending_key: Option<(crate::keys::Chord, u8)>,
+    /// What the palette asked for, done with the editor's own.
+    pub queued: Vec<Action>,
     pub(crate) force_close: bool,
     pub settings_open: bool,
     pub ws_edit: Option<usize>,
@@ -479,6 +490,13 @@ impl App {
             quit_ask: None,
             outline_filter: String::new(),
             outline_focus: false,
+            outline_sel: None,
+            area: Default::default(),
+            tree_nav: Default::default(),
+            palette: None,
+            goto_line: None,
+            pending_key: None,
+            queued: Vec::new(),
             force_close: false,
             settings_open: false,
             ws_edit: None,
@@ -2284,57 +2302,7 @@ impl App {
     }
 
     fn global_keys(&mut self, ctx: &egui::Context) {
-        use crate::keys::{Cmd, take};
-        // (Setting a key: it goes to the settings, not to what it does.)
-        if self.key_capture {
-            return;
-        }
-        let k = self.settings.keys.clone();
-        let (structure, spec, body) = ctx.input_mut(|i| (take(i, &k, Cmd::Outline), take(i, &k, Cmd::ShowSpec), take(i, &k, Cmd::ShowBody)));
-        if structure {
-            // Shown: to its search; shown and searched: hidden (a notebook's
-            // cells' panel, or the structure's).
-            let nb = self.tab().is_notebook();
-            let on = if nb { &mut self.session.nb_outline } else { &mut self.session.outline };
-            if *on && ctx.memory(|m| m.has_focus(egui::Id::new("outline-filter"))) {
-                *on = false;
-            } else {
-                *on = true;
-                self.outline_focus = true;
-            }
-            self.touch();
-        }
-        if spec || body {
-            self.show_part(body);
-        }
-        if ctx.input_mut(|i| take(i, &k, Cmd::SidePanel)) {
-            self.session.side_hidden = !self.session.side_hidden;
-            self.touch();
-        }
-        // (Exactly its keys: Ctrl+F isn't Ctrl+Shift+F, Format.)
-        let find = ctx.input_mut(|i| take(i, &k, Cmd::Find));
-        if find {
-            crate::search::open(self);
-        }
-        let (new, close, next, prev) = ctx.input_mut(|i| {
-            (take(i, &k, Cmd::NewTab), take(i, &k, Cmd::CloseTab), take(i, &k, Cmd::NextTab), take(i, &k, Cmd::PrevTab))
-        });
-        if new {
-            self.new_tab(None, String::new(), None);
-        }
-        if close {
-            let (wi, ti) = (self.session.active, self.ws().active);
-            self.close_tab(wi, ti);
-        }
-        let n = self.ws().tabs.len();
-        if next {
-            let ws = self.ws_mut();
-            ws.active = (ws.active + 1) % n;
-        }
-        if prev {
-            let ws = self.ws_mut();
-            ws.active = (ws.active + n - 1) % n;
-        }
+        crate::nav::keys(self, ctx);
     }
 }
 
@@ -2442,7 +2410,8 @@ impl eframe::App for App {
         crate::search::tree_tick(self, &ctx);
         crate::side::panel(self, ui);
         crate::ui::status(self, ui);
-        let actions = crate::ui::center(self, ui);
+        let mut actions = crate::ui::center(self, ui);
+        actions.append(&mut self.queued);
         for a in actions {
             match a {
                 Action::RunStatement => self.run(&ctx, false, false),
@@ -2465,6 +2434,8 @@ impl eframe::App for App {
             }
         }
         crate::dialogs::all(self, &ctx);
+        crate::nav::palette(self, &ctx);
+        crate::nav::goto_line(self, &ctx);
         crate::results::export_window(self, &ctx);
         crate::import_ui::show(self, &ctx);
         if let Some((m, at)) = &self.toast {

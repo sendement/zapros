@@ -33,10 +33,24 @@ pub enum Cmd {
     CloseTab,
     NextTab,
     PrevTab,
+    Commands,
+    NextArea,
+    PrevArea,
+    FocusTree,
+    FocusResults,
+    GotoLine,
+    Settings,
+    NextWorkspace,
+    PrevWorkspace,
+    NextCell,
+    PrevCell,
+    NewCell,
+    ResultsMax,
+    Menu,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 22] = [
+    pub const ALL: [Cmd; 36] = [
         Cmd::RunStatement,
         Cmd::RunScript,
         Cmd::Explain,
@@ -59,6 +73,20 @@ impl Cmd {
         Cmd::CloseTab,
         Cmd::NextTab,
         Cmd::PrevTab,
+        Cmd::Commands,
+        Cmd::NextArea,
+        Cmd::PrevArea,
+        Cmd::FocusTree,
+        Cmd::FocusResults,
+        Cmd::GotoLine,
+        Cmd::Settings,
+        Cmd::NextWorkspace,
+        Cmd::PrevWorkspace,
+        Cmd::NextCell,
+        Cmd::PrevCell,
+        Cmd::NewCell,
+        Cmd::ResultsMax,
+        Cmd::Menu,
     ];
 
     pub fn name(self) -> &'static str {
@@ -85,6 +113,20 @@ impl Cmd {
             Cmd::CloseTab => t("Закрыть вкладку", "Close the tab"),
             Cmd::NextTab => t("Следующая вкладка", "Next tab"),
             Cmd::PrevTab => t("Предыдущая вкладка", "Previous tab"),
+            Cmd::Commands => t("Палитра команд", "Command palette"),
+            Cmd::NextArea => t("Следующая область (редактор, дерево, результаты, структура)", "Next area (editor, tree, results, structure)"),
+            Cmd::PrevArea => t("Предыдущая область", "Previous area"),
+            Cmd::FocusTree => t("К дереву объектов", "To the object tree"),
+            Cmd::FocusResults => t("К результатам", "To the results"),
+            Cmd::GotoLine => t("Перейти к строке", "Go to line"),
+            Cmd::Settings => t("Настройки", "Settings"),
+            Cmd::NextWorkspace => t("Следующее пространство", "Next workspace"),
+            Cmd::PrevWorkspace => t("Предыдущее пространство", "Previous workspace"),
+            Cmd::NextCell => t("Блокнот: следующий блок", "Notebook: next cell"),
+            Cmd::PrevCell => t("Блокнот: предыдущий блок", "Notebook: previous cell"),
+            Cmd::NewCell => t("Блокнот: новый SQL-блок ниже", "Notebook: new SQL cell below"),
+            Cmd::ResultsMax => t("Результаты во всю высоту / обратно", "Results full height / back"),
+            Cmd::Menu => t("Меню строки дерева или ячейки результата", "The tree row's or result cell's menu"),
         }
     }
 
@@ -92,7 +134,9 @@ impl Cmd {
     pub fn group(self) -> &'static str {
         match self {
             Cmd::RunStatement | Cmd::RunScript | Cmd::Explain | Cmd::Cancel | Cmd::Commit | Cmd::Rollback => t("Выполнение", "Running"),
-            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Find => t("Редактор", "Editor"),
+            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
+            Cmd::NextCell | Cmd::PrevCell | Cmd::NewCell => t("Блокнот", "Notebook"),
+            Cmd::Commands | Cmd::NextArea | Cmd::PrevArea | Cmd::FocusTree | Cmd::FocusResults | Cmd::Menu => t("Навигация", "Navigation"),
             _ => t("Окно и вкладки", "Window and tabs"),
         }
     }
@@ -126,6 +170,20 @@ impl Cmd {
             Cmd::CloseTab => vec![c(Key::W)],
             Cmd::NextTab => vec![c(Key::Tab), c(Key::PageDown)],
             Cmd::PrevTab => vec![cs(Key::Tab), c(Key::PageUp)],
+            Cmd::Commands => vec![cs(Key::P), n(Key::F1)],
+            Cmd::NextArea => vec![n(Key::F6)],
+            Cmd::PrevArea => vec![Chord::new(Modifiers::SHIFT, Key::F6)],
+            Cmd::FocusTree => vec![cs(Key::E)],
+            Cmd::FocusResults => vec![cs(Key::R)],
+            Cmd::GotoLine => vec![c(Key::G)],
+            Cmd::Settings => vec![c(Key::Comma)],
+            Cmd::NextWorkspace => vec![cs(Key::PageDown)],
+            Cmd::PrevWorkspace => vec![cs(Key::PageUp)],
+            Cmd::NextCell => vec![Chord::new(Modifiers::ALT, Key::ArrowDown)],
+            Cmd::PrevCell => vec![Chord::new(Modifiers::ALT, Key::ArrowUp)],
+            Cmd::NewCell => vec![Chord::new(Modifiers::ALT, Key::Enter)],
+            Cmd::ResultsMax => vec![cs(Key::M)],
+            Cmd::Menu => vec![Chord::new(Modifiers::SHIFT, Key::F10)],
         }
     }
 }
@@ -147,6 +205,12 @@ impl Chord {
 
     pub fn key(&self) -> Option<Key> {
         Key::from_name(&self.key)
+    }
+
+    /// The key's press, as if made.
+    pub fn press(&self) -> Option<egui::Event> {
+        let modifiers = Modifiers { ctrl: self.ctrl, command: self.ctrl, shift: self.shift, alt: self.alt, ..Modifiers::NONE };
+        Some(egui::Event::Key { key: self.key()?, physical_key: None, pressed: true, repeat: false, modifiers })
     }
 
     fn fits(&self, k: Key, m: Modifiers) -> bool {

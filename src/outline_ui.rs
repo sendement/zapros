@@ -109,6 +109,9 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     if std::mem::take(&mut app.outline_focus) {
         r.request_focus();
     }
+    if r.gained_focus() {
+        app.area = crate::nav::Area::Outline;
+    }
     let filter = app.outline_filter.to_lowercase();
     ui.add_space(2.0);
     // The lists shown: (entities, part, the other part's, cursor's entity).
@@ -142,12 +145,25 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     }
     const ROW: f32 = 22.0;
     let mut show_part = None;
+    // The keys (in its search): ↑ ↓ PgUp PgDn pick a row, Enter goes there.
+    let picks: Vec<usize> = (0..rows.len()).filter(|&k| matches!(rows[k], Row::Ent(..))).collect();
+    let (moved, enter) = keys_here(app, &ui.ctx().clone(), &r, &picks);
+    let mut scroll = egui::ScrollArea::vertical().id_salt("outline").auto_shrink([false, false]);
+    if moved {
+        if let Some(k) = app.outline_sel {
+            scroll = scroll.vertical_scroll_offset((k as f32 * (ROW + 1.0) - 3.0 * ROW).max(0.0));
+        }
+    }
+    let picked = app.outline_sel;
     // Only the rows in sight are laid out (a script may have thousands).
-    egui::ScrollArea::vertical().id_salt("outline").auto_shrink([false, false]).show_rows(ui, ROW + 1.0, rows.len(), |ui, range| {
+    scroll.show_rows(ui, ROW + 1.0, rows.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        for row in &rows[range] {
+        for (k, row) in rows.iter().enumerate().skip(range.start).take(range.len()) {
             let w = ui.available_width();
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW), Sense::click());
+            if picked == Some(k) {
+                ui.painter().rect_stroke(rect, crate::ui::RADIUS, Stroke::new(1.0, v.selection.stroke.color), egui::StrokeKind::Inside);
+            }
             let (li, i) = match row {
                 Row::Head(body) => {
                     let head = if *body { t("Тело", "Body") } else { t("Спецификация", "Specification") };
@@ -191,7 +207,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             }
             let tip = format!("{} {}\n{}", e.kind.name(), e.name, e.detail);
             let resp = resp.on_hover_text(tip.trim());
-            if resp.clicked() {
+            if resp.clicked() || (enter && picked == Some(k)) {
                 go = Some((*part, e.at));
             }
             // Double click on a declaration: to its body.
@@ -212,7 +228,41 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         let id = app.tab().id.clone();
         let rt = app.rt.entry(id).or_default();
         rt.ed.goto = Some(at);
+        app.area = crate::nav::Area::Editor;
     }
+}
+
+/// A panel's keys in its search: ↑ ↓ PgUp PgDn move the picked row among
+/// `picks` (a new search: its first), Enter takes it. (Moved, Enter.)
+fn keys_here(app: &mut App, ctx: &egui::Context, r: &egui::Response, picks: &[usize]) -> (bool, bool) {
+    if r.changed() || app.outline_sel.is_none_or(|k| !picks.contains(&k)) {
+        app.outline_sel = picks.first().copied();
+    }
+    // (Enter takes the focus from the search as it's pressed.)
+    if !(r.has_focus() || r.lost_focus()) || picks.is_empty() {
+        return (false, false);
+    }
+    let at = app.outline_sel.and_then(|k| picks.iter().position(|x| *x == k));
+    let (mut to, mut enter) = (None, false);
+    ctx.input(|i| {
+        use egui::Key;
+        let last = picks.len() - 1;
+        if i.key_pressed(Key::ArrowDown) {
+            to = Some(at.map_or(0, |a| (a + 1).min(last)));
+        } else if i.key_pressed(Key::ArrowUp) {
+            to = Some(at.map_or(0, |a| a.saturating_sub(1)));
+        } else if i.key_pressed(Key::PageDown) {
+            to = Some(at.map_or(0, |a| (a + 12).min(last)));
+        } else if i.key_pressed(Key::PageUp) {
+            to = Some(at.map_or(0, |a| a.saturating_sub(12)));
+        } else if i.key_pressed(Key::Enter) {
+            enter = at.is_some();
+        }
+    });
+    if let Some(a) = to {
+        app.outline_sel = Some(picks[a]);
+    }
+    (to.is_some(), enter)
 }
 
 fn kind_color(k: Ent, v: &egui::Visuals) -> Color32 {
@@ -301,9 +351,15 @@ pub fn notebook_panel(app: &mut App, ui: &mut egui::Ui) {
     if std::mem::take(&mut app.outline_focus) {
         r.request_focus();
     }
+    if r.gained_focus() {
+        app.area = crate::nav::Area::Outline;
+    }
     let filter = app.outline_filter.to_lowercase();
     ui.add_space(2.0);
     let rows: Vec<CellRow> = nb.cells.iter().enumerate().flat_map(|(i, c)| cell_rows(i, c)).filter(|r| filter.is_empty() || r.title.to_lowercase().contains(&filter) || nb.cells[r.cell].text.to_lowercase().contains(&filter) && r.depth == 0).collect();
+    let picks: Vec<usize> = (0..rows.len()).collect();
+    let (moved, enter) = keys_here(app, &ui.ctx().clone(), &r, &picks);
+    let picked = app.outline_sel;
     let rt = app.rt.get(&tab.id);
     let seen = rt.and_then(|r| r.nb_seen.clone());
     let focus = rt.and_then(|r| r.cell_focus.clone());
@@ -313,12 +369,21 @@ pub fn notebook_panel(app: &mut App, ui: &mut egui::Ui) {
     if rows.is_empty() {
         ui.label(RichText::new(if nb.cells.is_empty() { t("пусто", "empty") } else { t("ничего не найдено", "nothing found") }).weak().small());
     }
-    egui::ScrollArea::vertical().id_salt("nb-outline").auto_shrink([false, false]).show_rows(ui, ROW + 1.0, rows.len(), |ui, range| {
+    let mut scroll = egui::ScrollArea::vertical().id_salt("nb-outline").auto_shrink([false, false]);
+    if moved {
+        if let Some(k) = picked {
+            scroll = scroll.vertical_scroll_offset((k as f32 * (ROW + 1.0) - 3.0 * ROW).max(0.0));
+        }
+    }
+    scroll.show_rows(ui, ROW + 1.0, rows.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        for row in &rows[range] {
+        for (k, row) in rows.iter().enumerate().skip(range.start).take(range.len()) {
             let cell = &nb.cells[row.cell];
             let w = ui.available_width();
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW), Sense::click());
+            if picked == Some(k) {
+                ui.painter().rect_stroke(rect, crate::ui::RADIUS, egui::Stroke::new(1.0, v.selection.stroke.color), egui::StrokeKind::Inside);
+            }
             if row.depth == 0 && seen.as_deref() == Some(row.id.as_str()) {
                 ui.painter().rect_filled(rect, crate::ui::RADIUS, v.selection.bg_fill.gamma_multiply(if v.dark_mode { 0.45 } else { 0.30 }));
             } else if resp.hovered() {
@@ -354,7 +419,7 @@ pub fn notebook_panel(app: &mut App, ui: &mut egui::Ui) {
             ui.painter().galley(egui::pos2(x + 4.0, rect.center().y - g.size().y / 2.0), g, color);
             let tip = cell.text.lines().take(8).collect::<Vec<_>>().join("\n");
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("→ {}", row.title)));
-            if resp.on_hover_text(tip).clicked() {
+            if resp.on_hover_text(tip).clicked() || (enter && picked == Some(k)) {
                 go = Some(row.id.clone());
             }
         }
@@ -370,6 +435,10 @@ pub fn notebook_panel(app: &mut App, ui: &mut egui::Ui) {
             rt.nb_date = 0;
         }
         rt.nb_goto = Some(id.clone());
-        rt.cell_focus = Some(id);
+        rt.cell_focus = Some(id.clone());
+        // Enter: on to its code.
+        if enter {
+            crate::nav::focus_editor(app);
+        }
     }
 }

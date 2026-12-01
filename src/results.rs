@@ -225,7 +225,24 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
 /// The results of a tab, or of a notebook's cell (`key`).
 pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
     let tab_id = key.to_string();
+    // The keys are the results' (and these are where they go).
+    let ctx = ui.ctx().clone();
+    let kbd = app.area == crate::nav::Area::Results && !crate::nav::window_open(app) && crate::nav::results_key(app) == tab_id && ctx.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(&ctx);
+    let menu_now = kbd && ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("results-menu"))).is_some();
     let mut rt = app.rt.remove(&tab_id).unwrap_or_default();
+    // Alt+← / Alt+→: the result sets, the messages, the output in turn.
+    if kbd {
+        let panes: Vec<Pane> = (0..rt.results.len()).map(Pane::Result).chain([Pane::Messages, Pane::Output]).collect();
+        let at = panes.iter().position(|p| *p == rt.shown).unwrap_or(0);
+        let n = panes.len();
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight) {
+                rt.shown = panes[(at + 1) % n];
+            } else if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft) {
+                rt.shown = panes[(at + n - 1) % n];
+            }
+        });
+    }
     if let Pane::Result(i) = rt.shown {
         if i >= rt.results.len() {
             rt.shown = Pane::Messages;
@@ -346,7 +363,15 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
     match rt.shown {
         Pane::Result(i) if rt.results[i].chart.on => crate::chart::show(ui, &format!("{tab_id}/{i}"), &mut rt.results[i]),
         Pane::Result(i) => {
-            if table(ui, &tab_id, i, &mut rt.results[i]) {
+            let k = Keys { on: kbd, menu: menu_now, ..Default::default() };
+            let k = table(ui, &tab_id, i, &mut rt.results[i], k);
+            if k.clicked {
+                app.area = crate::nav::Area::Results;
+            }
+            if k.more && rt.results[i].cursor.is_some() && rt.results[i].loading.is_none() {
+                more = Some((i, false));
+            }
+            if k.moved {
                 let v = &rt.results[i];
                 rt.col_orders.insert(v.shape(), v.cols.clone());
             }
@@ -371,19 +396,25 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
     if let Some(g) = goto {
         rt.ed.goto = Some(g);
     }
-    if let Some(i) = export {
-        let v = &rt.results[i];
-        let format = crate::export::Format::Csv;
-        let name = format!("result-{}.{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), format.ext());
-        app.export = Some((tab_id.clone(), i, crate::export::Export { format, path: save_dir(app).join(name), header: true, sep: ',', split: 0, num: Default::default(), table: crate::export::table_of(&v.sql), load_all: v.cursor.is_some() }));
-    }
     app.rt.insert(tab_id.clone(), rt);
+    if let Some(i) = export {
+        export_of(app, &tab_id, i);
+    }
     if let Some((i, all)) = more {
         app.fetch_more(&tab_id, i, all);
     }
     if let Some(i) = stop {
         app.fetch_stop(&tab_id, i);
     }
+}
+
+/// The save window for a result (CSV by default, beside the last saved).
+pub fn export_of(app: &mut App, key: &str, i: usize) {
+    let Some(v) = app.rt.get(key).and_then(|r| r.results.get(i)) else { return };
+    let (sql, open) = (v.sql.clone(), v.cursor.is_some());
+    let format = crate::export::Format::Csv;
+    let name = format!("result-{}.{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), format.ext());
+    app.export = Some((key.to_string(), i, crate::export::Export { format, path: save_dir(app).join(name), header: true, sep: ',', split: 0, num: Default::default(), table: crate::export::table_of(&sql), load_all: open }));
 }
 
 /// The save-a-result window (once a frame, from the app: a notebook's
@@ -514,24 +545,36 @@ pub fn export_window(app: &mut App, ctx: &egui::Context) {
 
 /// The table of a result. True when its columns were moved (the order is
 /// kept for the next runs with the same columns).
-fn table(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView) -> bool {
+/// The keys in a result's table: whether it has them (`on`), its cell's
+/// menu asked for; back: a cell clicked, more rows wanted (↓ past the
+/// last), its columns moved.
+#[derive(Default, Clone, Copy)]
+struct Keys {
+    on: bool,
+    menu: bool,
+    clicked: bool,
+    more: bool,
+    moved: bool,
+}
+
+fn table(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, k: Keys) -> Keys {
     // The cells in the tables' font (the headers in the interface's).
     ui.scope(|ui| {
         if let Some(tf) = ui.style().text_styles.get(&egui::TextStyle::Name("table".into())).cloned() {
             ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, tf);
         }
-        table_in(ui, tab, i, v)
+        table_in(ui, tab, i, v, k)
     })
     .inner
 }
 
-fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView) -> bool {
+fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys: Keys) -> Keys {
     let ctx = ui.ctx().clone();
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
     if v.table.cols.is_empty() {
         ui.label(t("Нет колонок", "No columns"));
-        return false;
+        return keys;
     }
     if v.cols.len() != v.table.cols.len() {
         v.cols = (0..v.table.cols.len()).collect();
@@ -543,6 +586,55 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView) -> bool 
         for (c, a) in asked {
             let val = total(v, c, a);
             v.totals.insert(c, (a, val));
+        }
+    }
+    // The keys: ↑ ↓ ← → Home End (Ctrl: the table's ends), PgUp PgDn move
+    // the chosen cell; ↓ past the last row asks for more.
+    let mut kb_row: Option<usize> = None;
+    if keys.on && !v.order.is_empty() && !v.cols.is_empty() {
+        let (nr, nc) = (v.order.len(), v.cols.len());
+        let at = v.sel.and_then(|(r, c)| Some((v.order.iter().position(|x| *x == r)?, v.cols.iter().position(|x| *x == c)?)));
+        let (mut r, mut c) = at.unwrap_or((0, 0));
+        let page = ((ui.available_height() / 22.0) as usize).saturating_sub(3).max(1);
+        let mut moved = at.is_none() && v.sel.is_some();
+        ctx.input_mut(|i| {
+            use egui::{Key, Modifiers as M};
+            let mut k = |m: M, key: Key| {
+                let hit = i.consume_key(m, key);
+                moved |= hit;
+                hit
+            };
+            if k(M::NONE, Key::ArrowDown) {
+                if r + 1 < nr {
+                    r += 1;
+                } else {
+                    keys.more = true;
+                }
+            } else if k(M::NONE, Key::ArrowUp) {
+                r = r.saturating_sub(1);
+            } else if k(M::NONE, Key::ArrowRight) || k(M::NONE, Key::Tab) {
+                c = (c + 1).min(nc - 1);
+            } else if k(M::NONE, Key::ArrowLeft) || k(M::SHIFT, Key::Tab) {
+                c = c.saturating_sub(1);
+            } else if k(M::COMMAND, Key::Home) {
+                (r, c) = (0, 0);
+            } else if k(M::COMMAND, Key::End) {
+                r = nr - 1;
+            } else if k(M::NONE, Key::Home) {
+                c = 0;
+            } else if k(M::NONE, Key::End) {
+                c = nc - 1;
+            } else if k(M::NONE, Key::PageDown) {
+                r = (r + page).min(nr - 1);
+            } else if k(M::NONE, Key::PageUp) {
+                r = r.saturating_sub(page);
+            }
+        });
+        if moved || v.sel.is_none() {
+            v.sel = Some((v.order[r], v.cols[c]));
+            v.rows_picked.clear();
+            v.picked.clear();
+            kb_row = Some(r);
         }
     }
     // The chosen cell, whole.
@@ -655,6 +747,9 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView) -> bool 
             let state_id = ui.id().with(egui::IdSalt::new(("res", tab, i, view.clone())));
             body_scroll_id = ui.make_persistent_id(egui::IdSalt::new(state_id.with("__scroll_area")));
             let mut tb = TableBuilder::new(ui).id_salt(("res", tab, i, view.clone())).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).striped(true).resizable(true).auto_shrink([false, false]).min_scrolled_height(0.0).cell_layout(Layout::left_to_right(Align::Center)).column(Column::exact(num_w));
+            if let Some(r) = kb_row {
+                tb = tb.scroll_to_row(r, None);
+            }
             for w in &widths {
                 tb = tb.column(Column::initial(*w).at_least(30.0).clip(true));
             }
@@ -893,7 +988,11 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView) -> bool 
                                 p.rect_filled(cell, 0.0, cross_bg);
                             }
                             if sel == Some((ri, c)) {
-                                p.rect(cell, 0.0, sel_fill, egui::Stroke::new(1.0, sel_bg), egui::StrokeKind::Inside);
+                                let edge = if keys.on { ui.visuals().selection.stroke.color } else { sel_bg };
+                                p.rect(cell, 0.0, sel_fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+                                if kb_row.is_some() {
+                                    ui.scroll_to_rect(cell, None);
+                                }
                             }
                             let layout = if col.numeric { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
                             ui.with_layout(layout, |ui| match val {
@@ -913,11 +1012,14 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView) -> bool 
                         if resp.hovered() {
                             crate::ui::keep_arrow(&resp.ctx);
                         }
+                        if resp.clicked() || resp.secondary_clicked() {
+                            keys.clicked = true;
+                        }
                         if resp.clicked() {
                             sel = Some((ri, c));
                             clear_picks = true;
                         }
-                        resp.context_menu(|ui| {
+                        crate::nav::menu(&resp, keys.menu && sel == Some((ri, c)), |ui| {
                             let val = rows[ri].get(c).cloned().flatten();
                             if ui.button(t("Копировать значение", "Copy value")).clicked() {
                                 copy = Some(val.clone().unwrap_or_default());
@@ -1277,7 +1379,8 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView) -> bool 
             ctx.copy_text(v.table.rows[r][c].clone().unwrap_or_default());
         }
     }
-    moved
+    keys.moved = moved;
+    keys
 }
 
 /// A second press within this long of a click on the same header arms its move.

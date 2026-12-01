@@ -572,6 +572,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.run(ctx, true, false);
         close = true;
     }
+    if crate::nav::esc(ctx) {
+        open = false;
+    }
     if open && !close {
         app.import = Some(d);
     }

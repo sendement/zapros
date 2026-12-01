@@ -20,6 +20,7 @@ mod export;
 mod fonts;
 mod i18n;
 mod md;
+mod nav;
 mod icons;
 mod icons_data;
 mod notebook_ui;

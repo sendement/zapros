@@ -2859,6 +2859,188 @@ fn code_styles_picked_and_saved() {
     h.run();
 }
 
+/// The tree's row the cursor's on.
+fn tree_at(h: &Harness<'static, App>) -> Vec<String> {
+    h.state().tree_nav.cursor.clone().map(|(c, p)| std::iter::once(c).chain(p).collect()).unwrap_or_default()
+}
+
+#[test]
+fn tree_by_keys() {
+    let (mut h, _g) = harness("tree-keys", SCRIPT, false);
+    let none = egui::Modifiers::NONE;
+    // (The connection shut, to start from.)
+    h.state_mut().open_nodes.clear();
+    h.step();
+    // To the tree: its first row, the connection.
+    key(&mut h, egui::Key::E, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    assert_eq!(h.state().area, crate::nav::Area::Tree);
+    assert_eq!(tree_at(&h), ["lite"]);
+    // → connects and opens it; ↓ to its first folder, → opens it.
+    key(&mut h, egui::Key::ArrowRight, none);
+    settle(&mut h);
+    assert!(h.state().open_nodes.contains(&("lite".to_string(), vec![])));
+    key(&mut h, egui::Key::ArrowDown, none);
+    assert_eq!(tree_at(&h), ["lite", "tables"]);
+    key(&mut h, egui::Key::ArrowRight, none);
+    settle(&mut h);
+    key(&mut h, egui::Key::ArrowRight, none);
+    assert_eq!(tree_at(&h), ["lite", "tables", "customers"]);
+    // ← to its folder, ← closes it, ↓ the next folder.
+    key(&mut h, egui::Key::ArrowLeft, none);
+    assert_eq!(tree_at(&h), ["lite", "tables"]);
+    key(&mut h, egui::Key::ArrowLeft, none);
+    assert!(!h.state().open_nodes.contains(&("lite".to_string(), vec!["tables".to_string()])));
+    key(&mut h, egui::Key::ArrowRight, none);
+    settle(&mut h);
+    key(&mut h, egui::Key::ArrowDown, none);
+    key(&mut h, egui::Key::ArrowDown, none);
+    assert_eq!(tree_at(&h), ["lite", "tables", "orders"]);
+    // Its menu by a key: the first item ready, Enter takes it (first rows).
+    let tabs = h.state().ws().tabs.len();
+    key(&mut h, egui::Key::F10, egui::Modifiers::SHIFT);
+    h.step();
+    shot(&mut h, "tree-keys-menu");
+    assert!(h.query_by_label("Первые 200 строк").is_some(), "the menu's open");
+    key(&mut h, egui::Key::Enter, none);
+    settle(&mut h);
+    assert_eq!(h.state().ws().tabs.len(), tabs + 1, "a tab with its first rows");
+    assert_eq!(h.state().rt[&h.state().tab().id].results.first().map(|r| r.table.rows.len()), Some(200));
+    // Letters: the tree's search.
+    key(&mut h, egui::Key::E, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    type_text(&mut h, "big");
+    assert_eq!(h.state().tree_filter, "big");
+    // Esc (out of the search, then) back to the code.
+    key(&mut h, egui::Key::Escape, none);
+    key(&mut h, egui::Key::Escape, none);
+    h.step();
+    assert_eq!(h.state().area, crate::nav::Area::Editor);
+}
+
+#[test]
+fn results_by_keys() {
+    let (mut h, _g) = harness("results-keys", SCRIPT, false);
+    focus_editor(&mut h, 30);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let none = egui::Modifiers::NONE;
+    let tab = h.state().tab().id.clone();
+    // F6: the tree, F6 again: the results, their first cell.
+    key(&mut h, egui::Key::F6, none);
+    assert_eq!(h.state().area, crate::nav::Area::Tree);
+    key(&mut h, egui::Key::F6, none);
+    assert_eq!(h.state().area, crate::nav::Area::Results);
+    h.step();
+    let sel = |h: &Harness<'static, App>| h.state().rt[&tab].results[0].sel;
+    let v = &h.state().rt[&tab].results[0];
+    let (r0, c0) = (v.order[0], v.cols[0]);
+    assert_eq!(sel(&h), Some((r0, c0)));
+    key(&mut h, egui::Key::ArrowDown, none);
+    key(&mut h, egui::Key::ArrowRight, none);
+    let v = &h.state().rt[&tab].results[0];
+    assert_eq!(sel(&h), Some((v.order[1], v.cols[1])));
+    key(&mut h, egui::Key::End, egui::Modifiers::COMMAND);
+    key(&mut h, egui::Key::End, none);
+    let v = &h.state().rt[&tab].results[0];
+    assert_eq!(sel(&h), Some((*v.order.last().unwrap(), *v.cols.last().unwrap())));
+    shot(&mut h, "results-keys");
+    // Alt+→: the messages.
+    key(&mut h, egui::Key::ArrowRight, egui::Modifiers::ALT);
+    assert_eq!(h.state().rt[&tab].shown, crate::app::Pane::Messages);
+    // Esc: back to the code.
+    key(&mut h, egui::Key::Escape, none);
+    h.step();
+    assert_eq!(h.state().area, crate::nav::Area::Editor);
+}
+
+#[test]
+fn palette_and_goto_line() {
+    let (mut h, _g) = harness("palette", SCRIPT, false);
+    focus_editor(&mut h, 0);
+    // A workspace by its name.
+    key(&mut h, egui::Key::P, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    assert!(h.state().palette.is_some());
+    type_text(&mut h, "пространство мигр");
+    shot(&mut h, "palette");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.state().palette.is_none());
+    assert_eq!(h.state().session.active, 1);
+    // A command by its name: the side panel put away.
+    let hidden = h.state().session.side_hidden;
+    key(&mut h, egui::Key::F1, egui::Modifiers::NONE);
+    type_text(&mut h, "боковую панель");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_ne!(h.state().session.side_hidden, hidden);
+    // Esc closes it.
+    key(&mut h, egui::Key::F1, egui::Modifiers::NONE);
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.state().palette.is_none());
+    // Go to line 4, column 3.
+    h.state_mut().session.active = 0;
+    h.step();
+    focus_editor(&mut h, 0);
+    key(&mut h, egui::Key::G, egui::Modifiers::COMMAND);
+    type_text(&mut h, "4:3");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.step();
+    h.step();
+    let text = h.state().tab().text.clone();
+    let at = h.state().rt[&h.state().tab().id].ed.cursor.unwrap().0;
+    let line4: usize = text.split('\n').take(3).map(|l| l.len() + 1).sum();
+    assert_eq!(at, line4 + 2);
+}
+
+#[test]
+fn notebook_cells_by_keys() {
+    let text = "-- %%\nselect 1;\n-- %%\nselect 2;\n-- %%\nselect 3;\n";
+    let (mut h, _g) = harness("nb-keys", text, false);
+    h.state_mut().toggle_notebook();
+    settle(&mut h);
+    let tab = h.state().tab().id.clone();
+    let ids: Vec<String> = h.state().tab().notebook.as_ref().unwrap().cells.iter().map(|c| c.id.clone()).collect();
+    let focus = |h: &Harness<'static, App>| h.state().rt[&tab].cell_focus.clone();
+    crate::nav::focus_editor(h.state_mut());
+    h.step();
+    h.step();
+    assert_eq!(focus(&h).as_deref(), Some(ids[0].as_str()));
+    key(&mut h, egui::Key::ArrowDown, egui::Modifiers::ALT);
+    key(&mut h, egui::Key::ArrowDown, egui::Modifiers::ALT);
+    h.step();
+    assert_eq!(focus(&h).as_deref(), Some(ids[2].as_str()));
+    let ed = egui::Id::new(("cell", &tab, &ids[2]));
+    assert!(h.ctx.memory(|m| m.has_focus(ed)), "the third cell's code has the keys");
+    key(&mut h, egui::Key::ArrowUp, egui::Modifiers::ALT);
+    assert_eq!(focus(&h).as_deref(), Some(ids[1].as_str()));
+    // Alt+Enter: a new cell below the second, being typed in.
+    key(&mut h, egui::Key::Enter, egui::Modifiers::ALT);
+    h.step();
+    h.step();
+    let cells = &h.state().tab().notebook.as_ref().unwrap().cells;
+    assert_eq!(cells.len(), 4);
+    assert_eq!(focus(&h).as_deref(), Some(cells[2].id.as_str()));
+    type_text(&mut h, "select 42");
+    assert_eq!(h.state().tab().notebook.as_ref().unwrap().cells[2].text.to_lowercase(), "select 42");
+}
+
+#[test]
+fn outline_by_keys() {
+    let (mut h, _g) = harness("outline-keys", SCRIPT, false);
+    focus_editor(&mut h, 0);
+    key(&mut h, egui::Key::O, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    h.step();
+    assert_eq!(h.state().area, crate::nav::Area::Outline);
+    key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    shot(&mut h, "outline-keys");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.step();
+    h.step();
+    assert_eq!(h.state().area, crate::nav::Area::Editor);
+    // The third statement (the update) starts where the cursor is.
+    let text = h.state().tab().text.clone();
+    let at = h.state().rt[&h.state().tab().id].ed.cursor.unwrap().0;
+    assert!(text[at..].starts_with("update"), "{:?}", &text[at..(at + 20).min(text.len())]);
+}
+
 #[test]
 fn tree_refreshes_in_place_and_is_kept() {
     let (mut h, _g) = harness("tree-keep", SCRIPT, false);

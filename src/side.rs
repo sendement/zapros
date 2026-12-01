@@ -140,10 +140,12 @@ fn databases(app: &mut App, ui: &mut egui::Ui) {
             app.conn_edit = Some(crate::dialogs::ConnEdit::new(None));
         }
         schemas_button(app, ui);
-        ui.add(egui::TextEdit::singleline(&mut app.tree_filter).hint_text(t("🔎 поиск объектов в базах", "🔎 find objects in the databases")).desired_width(ui.available_width()))
+        ui.add(egui::TextEdit::singleline(&mut app.tree_filter).id(egui::Id::new("tree-filter")).hint_text(t("🔎 поиск объектов в базах", "🔎 find objects in the databases")).desired_width(ui.available_width()))
             .on_hover_text(t("От двух букв — поиск по всей базе (во всех схемах, кроме скрытых), а не только по раскрытому", "Two letters or more: the whole database is searched (every schema shown), not just what's open"));
     });
+    app.tree_nav.begin();
     egui::ScrollArea::both().id_salt("db-tree").auto_shrink([false, false]).show(ui, |ui| tree_rows(app, ui));
+    app.tree_nav.end();
 }
 
 /// The connections and what's open under them (a board's library shows
@@ -166,6 +168,7 @@ pub fn tree_rows(app: &mut App, ui: &mut egui::Ui) {
             let key = (spec.id.clone(), Vec::<String>::new());
             let open = app.open_nodes.contains(&key);
             let (dot, tip) = crate::ui::conn_dot(app, &spec.id);
+            let bg = ui.painter().add(egui::Shape::Noop);
             let r = ui
                 .horizontal(|ui| {
                     let arrow = crate::ui::chevron(ui, open);
@@ -176,11 +179,20 @@ pub fn tree_rows(app: &mut App, ui: &mut egui::Ui) {
                     let name = ui.add(egui::Label::new(RichText::new(spec.title()).strong()).sense(egui::Sense::click()).selectable(false));
                     ui.label(RichText::new(spec.kind.name()).small().weak());
                     (arrow, name)
-                })
-                .inner;
-            let (arrow, name) = r;
+                });
+            let lit = app.area == crate::nav::Area::Tree;
+            let act = app.tree_nav.row(ui, bg, key.clone(), 0, false, open, r.response.rect, lit);
+            let (arrow, name) = r.inner;
             let name = name.on_hover_text(tip);
-            if arrow.clicked() || name.double_clicked() {
+            if arrow.clicked() || name.clicked() {
+                app.tree_nav.cursor = Some(key.clone());
+                app.area = crate::nav::Area::Tree;
+            }
+            use crate::nav::TreeAct;
+            if act == Some(TreeAct::Beside) {
+                app.new_tab(None, String::new(), Some(spec.id.clone()));
+            }
+            if arrow.clicked() || name.double_clicked() || matches!(act, Some(TreeAct::Enter)) || (act == Some(TreeAct::Open) && !open) || (act == Some(TreeAct::Close) && open) {
                 if open {
                     app.open_nodes.remove(&key);
                 } else {
@@ -190,7 +202,7 @@ pub fn tree_rows(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             }
-            name.context_menu(|ui| {
+            crate::nav::menu(&name, act == Some(TreeAct::Menu), |ui| {
                 let on = app.live.contains_key(&spec.id);
                 if !on && ui.button(t("Подключиться", "Connect")).clicked() {
                     app.open_nodes.insert(key.clone());
@@ -419,21 +431,27 @@ fn found(app: &mut App, ui: &mut egui::Ui, conn: &str) {
             ui.label(RichText::new(&f.schema).small().weak());
             last_schema = Some(f.schema.clone());
         }
-        let r = ui
-            .horizontal(|ui| {
-                ui.add_space(8.0);
-                kind_icon(app, ui, f.kind);
-                ui.add(egui::Label::new(&f.name).sense(egui::Sense::click()).selectable(false))
-            })
-            .inner;
+        let bg = ui.painter().add(egui::Shape::Noop);
+        let row = ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            kind_icon(app, ui, f.kind);
+            ui.add(egui::Label::new(&f.name).sense(egui::Sense::click()).selectable(false))
+        });
+        let key = (conn.to_string(), f.path.clone());
+        let act = app.tree_nav.row(ui, bg, key.clone(), 1, true, false, row.response.rect, app.area == crate::nav::Area::Tree);
+        let r = row.inner;
+        if r.clicked() {
+            app.tree_nav.cursor = Some(key);
+            app.area = crate::nav::Area::Tree;
+        }
         let title = f.name.split('(').next().unwrap_or(&f.name).to_string();
-        let ctrl = r.clicked() && ui.input(|i| i.modifiers.command);
+        let ctrl = (r.clicked() && ui.input(|i| i.modifiers.command)) || act == Some(crate::nav::TreeAct::Beside);
         if ctrl {
             match f.kind {
                 ObjKind::Table | ObjKind::Job => app.open_object(conn, f.path.clone(), f.kind, title.clone()),
                 k => app.open_source_next(conn, f.path.clone(), k, title.clone()),
             }
-        } else if r.double_clicked() && f.kind.has_source() {
+        } else if (r.double_clicked() || act == Some(crate::nav::TreeAct::Enter)) && f.kind.has_source() {
             app.open_source_next(conn, f.path.clone(), f.kind, title.clone());
         }
         r.on_hover_text(t("Двойной щелчок — код, Ctrl+щелчок — во вкладке рядом", "Double-click: code; Ctrl+click: in a tab beside"));
@@ -559,6 +577,7 @@ fn children(app: &mut App, ui: &mut egui::Ui, conn: &str, kind: Kind, path: Vec<
         let nkey = (conn.to_string(), p.clone());
         let open = app.open_nodes.contains(&nkey);
         let label = if o.kind == ObjKind::Folder { folder_label(&o.name).to_string() } else { o.name.clone() };
+        let bg = ui.painter().add(egui::Shape::Noop);
         let r = ui
             .horizontal(|ui| {
                 let arrow = if o.leaf {
@@ -581,12 +600,20 @@ fn children(app: &mut App, ui: &mut egui::Ui, conn: &str, kind: Kind, path: Vec<
                     ui.add(egui::Label::new(RichText::new(&o.note).small().weak()).truncate());
                 }
                 (arrow, n)
-            })
-            .inner;
-        let (arrow, name) = r;
+            });
+        use crate::nav::TreeAct;
+        let lit = app.area == crate::nav::Area::Tree;
+        let act = app.tree_nav.row(ui, bg, nkey.clone(), p.len(), o.leaf, open, r.response.rect, lit);
+        let (arrow, name) = r.inner;
+        if name.clicked() || arrow.as_ref().is_some_and(|a| a.clicked()) {
+            app.tree_nav.cursor = Some(nkey.clone());
+            app.area = crate::nav::Area::Tree;
+        }
+        // Enter: as a double click; Ctrl+Enter: as a Ctrl+click.
+        let double = name.double_clicked() || act == Some(TreeAct::Enter);
         // Ctrl+click: the object in a tab beside (a table or a job: its
         // designer; the rest: its code).
-        let ctrl = name.clicked() && ui.input(|i| i.modifiers.command);
+        let ctrl = (name.clicked() && ui.input(|i| i.modifiers.command)) || act == Some(TreeAct::Beside);
         if ctrl {
             let title = o.name.split('(').next().unwrap_or(&o.name).to_string();
             match o.kind {
@@ -595,7 +622,7 @@ fn children(app: &mut App, ui: &mut egui::Ui, conn: &str, kind: Kind, path: Vec<
                 _ => {}
             }
         }
-        let toggle = arrow.is_some_and(|a| a.clicked()) || (!o.leaf && name.clicked() && !ctrl && !o.kind.has_source()) || (!o.leaf && name.double_clicked() && !o.kind.has_source());
+        let toggle = arrow.is_some_and(|a| a.clicked()) || (!o.leaf && name.clicked() && !ctrl && !o.kind.has_source()) || (!o.leaf && double && !o.kind.has_source()) || (!o.leaf && act == Some(TreeAct::Open) && !open) || (!o.leaf && act == Some(TreeAct::Close) && open);
         if toggle {
             if open {
                 app.open_nodes.remove(&nkey);
@@ -604,9 +631,9 @@ fn children(app: &mut App, ui: &mut egui::Ui, conn: &str, kind: Kind, path: Vec<
             }
         }
         let jobs = kind == crate::db::Kind::Oracle || kind == crate::db::Kind::Postgres;
-        if name.double_clicked() && o.kind == ObjKind::Job && jobs {
+        if double && o.kind == ObjKind::Job && jobs {
             app.open_object(conn, p.clone(), ObjKind::Job, o.name.clone());
-        } else if name.double_clicked() && o.kind.has_source() {
+        } else if double && o.kind.has_source() {
             if let Some(l) = app.live.get(conn) {
                 l.meta.send(Req::Source { path: p.clone(), kind: o.kind, open_as: o.name.split('(').next().unwrap_or(&o.name).to_string(), into: None });
             }
@@ -617,7 +644,7 @@ fn children(app: &mut App, ui: &mut egui::Ui, conn: &str, kind: Kind, path: Vec<
             k if k.has_source() => name.on_hover_text(t("Двойной щелчок — исходный код (DDL), Ctrl+щелчок — во вкладке рядом", "Double-click: source (DDL); Ctrl+click: in a tab beside")),
             _ => name,
         };
-        name.context_menu(|ui| {
+        crate::nav::menu(&name, act == Some(TreeAct::Menu), |ui| {
             if boardable(o.kind) {
                 if let Some(b) = app.boards.last.clone().filter(|id| app.boards.list.iter().any(|(i, _)| i == id)) {
                     if ui.button(format!("{} «{}»", t("На доску", "On the board"), app.boards.name(&b))).clicked() {
@@ -740,13 +767,15 @@ fn files(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     });
+    app.tree_nav.begin();
     egui::ScrollArea::both().id_salt("files").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        dir(app, ui, &root);
+        dir(app, ui, &root, 0);
     });
+    app.tree_nav.end();
 }
 
-fn dir(app: &mut App, ui: &mut egui::Ui, d: &Path) {
+fn dir(app: &mut App, ui: &mut egui::Ui, d: &Path, depth: usize) {
     if !app.files.contains_key(d) {
         app.files.insert(d.to_path_buf(), list_dir(d));
     }
@@ -756,17 +785,24 @@ fn dir(app: &mut App, ui: &mut egui::Ui, d: &Path) {
         let p: PathBuf = d.join(&name);
         if is_dir {
             let open = app.open_dirs.contains(&p);
-            let r = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let chev = crate::ui::chevron(ui, open);
-                    let c = ui.visuals().text_color();
-                    file_icon(ui, crate::icons::Ic::Folder, "📁", c);
-                    let n = ui.add(egui::Label::new(&name).sense(egui::Sense::click()).selectable(false));
-                    (chev, n)
-                })
-                .inner;
+            let bg = ui.painter().add(egui::Shape::Noop);
+            let row = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let chev = crate::ui::chevron(ui, open);
+                let c = ui.visuals().text_color();
+                file_icon(ui, crate::icons::Ic::Folder, "📁", c);
+                let n = ui.add(egui::Label::new(&name).sense(egui::Sense::click()).selectable(false));
+                (chev, n)
+            });
+            use crate::nav::TreeAct;
+            let key = (crate::nav::FILES.to_string(), vec![p.to_string_lossy().into_owned()]);
+            let act = app.tree_nav.row(ui, bg, key.clone(), depth, false, open, row.response.rect, app.area == crate::nav::Area::Tree);
+            let r = row.inner;
             if r.0.clicked() || r.1.clicked() {
+                app.tree_nav.cursor = Some(key);
+                app.area = crate::nav::Area::Tree;
+            }
+            if r.0.clicked() || r.1.clicked() || act == Some(TreeAct::Enter) || (act == Some(TreeAct::Open) && !open) || (act == Some(TreeAct::Close) && open) {
                 if open {
                     app.open_dirs.remove(&p);
                 } else {
@@ -774,7 +810,7 @@ fn dir(app: &mut App, ui: &mut egui::Ui, d: &Path) {
                 }
             }
             if open {
-                ui.indent(("d", &p), |ui| dir(app, ui, &p));
+                ui.indent(("d", &p), |ui| dir(app, ui, &p, depth + 1));
             }
         } else {
             let sql = name.to_lowercase().ends_with(".sql");
@@ -785,19 +821,26 @@ fn dir(app: &mut App, ui: &mut egui::Ui, d: &Path) {
             if open_tab.as_deref() == Some(p.as_path()) {
                 text = text.strong();
             }
-            let r = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.add_space(16.0);
-                    let c = if sql { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
-                    file_icon(ui, crate::icons::Ic::File, if sql { "📜" } else { "📄" }, c);
-                    ui.add(egui::Label::new(text).sense(egui::Sense::click()).selectable(false))
-                })
-                .inner;
+            let bg = ui.painter().add(egui::Shape::Noop);
+            let row = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.add_space(16.0);
+                let c = if sql { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+                file_icon(ui, crate::icons::Ic::File, if sql { "📜" } else { "📄" }, c);
+                ui.add(egui::Label::new(text).sense(egui::Sense::click()).selectable(false))
+            });
+            use crate::nav::TreeAct;
+            let key = (crate::nav::FILES.to_string(), vec![p.to_string_lossy().into_owned()]);
+            let act = app.tree_nav.row(ui, bg, key.clone(), depth, true, false, row.response.rect, app.area == crate::nav::Area::Tree);
+            let r = row.inner;
             if r.clicked() {
+                app.tree_nav.cursor = Some(key);
+                app.area = crate::nav::Area::Tree;
+            }
+            if r.clicked() || matches!(act, Some(TreeAct::Enter | TreeAct::Beside)) {
                 app.open_file(&p);
             }
-            r.context_menu(|ui| {
+            crate::nav::menu(&r, act == Some(TreeAct::Menu), |ui| {
                 if ui.button(t("Открыть", "Open")).clicked() {
                     app.open_file(&p);
                     ui.close();

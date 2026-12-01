@@ -1011,6 +1011,42 @@ fn ops_text(app: &mut App, tab: &str, cell: &str, text: String) {
     app.hold_tab(tab);
 }
 
+/// What the palette does to the cell being edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellAct {
+    Fold,
+    Delete,
+    Up,
+    Down,
+    /// SQL ↔ Markdown.
+    Kind,
+    MarkdownBelow,
+    Format,
+}
+
+/// The palette's acts on the cell being edited.
+pub fn cell_act(app: &mut App, ctx: &egui::Context, a: CellAct) {
+    let tab = app.tab().clone();
+    let Some(nb) = tab.notebook.as_ref() else { return };
+    let Some(f) = app.rt.get(&tab.id).and_then(|r| r.cell_focus.clone()) else { return };
+    let Some(i) = nb.cells.iter().position(|c| c.id == f) else { return };
+    let op = match a {
+        CellAct::Fold => Op::Fold(i),
+        CellAct::Delete => Op::Delete(i),
+        CellAct::Up => Op::Up(i),
+        CellAct::Down => Op::Down(i),
+        CellAct::Kind => Op::Kind(i, if nb.cells[i].kind == CellKind::Sql { CellKind::Markdown } else { CellKind::Sql }),
+        CellAct::MarkdownBelow => Op::Add(i + 1, CellKind::Markdown),
+        CellAct::Format => Op::Format(i),
+    };
+    apply(app, ctx, op);
+}
+
+/// A new cell at `at` (being edited).
+pub fn add_cell(app: &mut App, ctx: &egui::Context, at: usize, kind: CellKind) {
+    apply(app, ctx, Op::Add(at, kind));
+}
+
 fn apply(app: &mut App, ctx: &egui::Context, op: Op) {
     let tab_id = app.tab().id.clone();
     if let Op::Run(c) | Op::Explain(c) = &op {

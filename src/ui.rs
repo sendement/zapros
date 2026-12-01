@@ -1155,6 +1155,13 @@ pub fn status(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             }
+            // The keys of the part that has them.
+            let keys = match app.area {
+                crate::nav::Area::Editor => None,
+                crate::nav::Area::Tree => Some(t("⌨ дерево: ↑ ↓ ← → · Enter — открыть · Ctrl+Enter — рядом · Shift+F10 — меню · буквы — поиск · Esc — к коду", "⌨ tree: ↑ ↓ ← → · Enter: open · Ctrl+Enter: beside · Shift+F10: menu · letters: search · Esc: to the code")),
+                crate::nav::Area::Results => Some(t("⌨ результаты: стрелки, Home/End, PgUp/PgDn · Alt+← → — наборы · Ctrl+C · Shift+F10 — меню · Esc — к коду", "⌨ results: arrows, Home/End, PgUp/PgDn · Alt+← →: sets · Ctrl+C · Shift+F10: menu · Esc: to the code")),
+                crate::nav::Area::Outline => Some(t("⌨ структура: ↑ ↓ · Enter — перейти · Esc — к коду", "⌨ structure: ↑ ↓ · Enter: go · Esc: to the code")),
+            };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let d = app.dialect_of(conn.as_deref());
                 ui.label(RichText::new(d.name()).small());
@@ -1177,6 +1184,11 @@ pub fn status(app: &mut App, ui: &mut egui::Ui) {
                     } else if app.settings.check {
                         ui.label(RichText::new(format!("✔ {}", t("без ошибок", "no problems"))).small().weak());
                     }
+                }
+                // (In the room left between, cut short when it's narrow.)
+                if let Some(k) = keys {
+                    ui.add_space(12.0);
+                    ui.add(egui::Label::new(RichText::new(k).small().color(ui.visuals().selection.stroke.color)).truncate());
                 }
             });
         });

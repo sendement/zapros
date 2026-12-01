@@ -1242,6 +1242,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     if std::mem::take(&mut st.focus) {
         ctx.memory_mut(|m| m.request_focus(id));
     }
+    // (The window knows the keys are an editor's.)
+    if focused {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("editor-focused"), true));
+    }
     // Focus gone (Esc, a click elsewhere): no block.
     if !focused && !st.block_drag {
         st.block = None;

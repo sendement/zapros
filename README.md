@@ -329,6 +329,19 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   file) shows its specification and body as two sub-tabs (Alt+1 / Alt+2),
   each run (compiled) on its own and saved together; the script's "/"
   after each is left out on screen and put back when they're joined.
+- **No mouse needed**: F6 / Shift+F6 go round the editor, the object tree,
+  the results and the structure panel (Ctrl+Shift+E — the tree,
+  Ctrl+Shift+R — the results, Esc — back to the code). The tree: ↑ ↓ ← →,
+  Enter as a double click, Ctrl+Enter as a Ctrl+click, letters search;
+  the results: arrows, Home / End, PgUp / PgDn, ↓ past the last row loads
+  more, Alt+← → between the sets, Ctrl+C. Shift+F10 opens a tree row's or a
+  cell's menu with its first item ready. The structure panel: ↑ ↓ and
+  Enter in its search. A notebook: Alt+↑ / Alt+↓ the cells, Alt+Enter a
+  new one below. Ctrl+Shift+P (F1) — the command palette: every command,
+  the tab's connection, workspaces, tabs, a cell's and a result's actions
+  by name. Ctrl+G — go to line (`12` or `12:5`), Ctrl+, — settings,
+  Ctrl+Shift+PgUp / PgDn — workspaces, Ctrl+Shift+M — results full
+  height; Esc closes the windows. Every key can be set in the settings.
 - **Structure panel** (Ctrl+Shift+O) beside the editor: the script's
   statements and the objects they create; in a package its functions,
   procedures, types, subtypes, cursors, exceptions, constants, variables

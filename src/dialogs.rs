@@ -204,6 +204,9 @@ fn star(app: &mut App, ctx: &egui::Context) {
                 });
             });
         });
+    if crate::nav::esc(ctx) {
+        open = false;
+    }
     if open && !done {
         app.star = Some(w);
     }
@@ -548,6 +551,9 @@ fn conn_edit(app: &mut App, ctx: &egui::Context) {
         std::thread::spawn(move || crate::secrets::remove(&id));
         app.save_conns();
         return;
+    }
+    if crate::nav::esc(ctx) {
+        open = false;
     }
     if open {
         app.conn_edit = Some(ed);
@@ -1603,6 +1609,10 @@ fn settings(app: &mut App, ctx: &egui::Context) {
         });
     });
         });
+    // (Esc while a key's being set only stops that.)
+    if crate::nav::esc(ctx) && !app.key_capture {
+        open = false;
+    }
     if !open {
         capture = None;
     }
@@ -1673,6 +1683,9 @@ fn workspace(app: &mut App, ctx: &egui::Context) {
     });
     if changed {
         app.touch();
+    }
+    if crate::nav::esc(ctx) {
+        open = false;
     }
     if !open {
         app.ws_edit = None;
@@ -1814,6 +1827,9 @@ fn small(app: &mut App, ctx: &egui::Context) {
             ui.separator();
             ui.label(RichText::new(format!("{}: {}", t("Иконки", "Icons"), crate::icons::credits())).small().weak());
         });
+        if crate::nav::esc(ctx) {
+            open = false;
+        }
         if !open {
             app.about = false;
         }
