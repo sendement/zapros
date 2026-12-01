@@ -108,7 +108,7 @@ pub fn slips(src: &str, d: Dialect) -> Vec<Slip> {
             "WHERE" | "GROUP BY" | "HAVING" | "ORDER BY" | "LIMIT" if in_select => {
                 // Right after a JOIN's table: its ON is missing.
                 if c == "WHERE" && nearest == Some("JOIN") {
-                    let cross = back.iter().find(|(b, _)| b == "JOIN").is_some_and(|(_, j)| *j > 0 && matches!(up[j - 1].as_str(), "CROSS" | "NATURAL"));
+                    let cross = back.iter().find(|(b, _)| b == "JOIN").is_some_and(|(_, j)| *j > 0 && matches!(up[j - 1].as_str(), "CROSS" | "NATURAL" | "ARRAY" | "PASTE"));
                     if !cross && !back.iter().take_while(|(b, _)| b != "JOIN").any(|(b, _)| b == "ON" || b == "USING") {
                         out.push(say(k, "После JOIN нужно ON с условием соединения, а WHERE — уже после него", "A JOIN needs ON with the join's condition; WHERE comes after it"));
                         continue;

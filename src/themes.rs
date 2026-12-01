@@ -89,6 +89,77 @@ pub const SCHEMES: &[Scheme] = &[
         words [[187, 154, 247], [122, 162, 247], [42, 195, 222], [158, 206, 106], [255, 158, 100], [86, 95, 137], [115, 218, 202], [247, 118, 142], [137, 221, 255], [192, 202, 245]]),
 ];
 
+/// Code styles of their own (not a window scheme's): (name, dark, the
+/// editor's ground, words as in `Scheme::words`).
+const STYLES: &[(&str, bool, Rgb, [Rgb; 10])] = &[
+    ("Night Owl", true, [1, 22, 39], [[199, 146, 234], [130, 170, 255], [255, 203, 139], [236, 196, 141], [247, 140, 108], [99, 119, 119], [127, 219, 202], [255, 88, 116], [127, 219, 202], [214, 222, 235]]),
+    ("Ayu Dark", true, [11, 14, 20], [[255, 143, 64], [255, 180, 84], [89, 194, 255], [170, 217, 76], [210, 166, 255], [92, 103, 115], [57, 186, 230], [240, 113, 120], [242, 150, 104], [191, 189, 182]]),
+    ("Rosé Pine", true, [25, 23, 36], [[49, 116, 143], [235, 188, 186], [156, 207, 216], [246, 193, 119], [235, 111, 146], [110, 106, 134], [196, 167, 231], [235, 111, 146], [144, 140, 170], [224, 222, 244]]),
+    ("Kanagawa", true, [31, 31, 40], [[149, 127, 184], [126, 156, 216], [122, 168, 159], [152, 187, 108], [210, 126, 153], [114, 113, 105], [230, 195, 132], [255, 160, 102], [192, 163, 110], [220, 215, 186]]),
+    ("Material Palenight", true, [41, 45, 62], [[199, 146, 234], [130, 170, 255], [255, 203, 107], [195, 232, 141], [247, 140, 108], [103, 110, 149], [137, 221, 255], [240, 113, 120], [137, 221, 255], [166, 172, 205]]),
+    ("Everforest", true, [45, 53, 59], [[230, 126, 128], [167, 192, 128], [219, 188, 127], [131, 192, 146], [214, 153, 182], [133, 146, 137], [127, 187, 179], [230, 152, 117], [230, 152, 117], [211, 198, 170]]),
+    ("Atom One Light", false, [250, 250, 250], [[166, 38, 164], [64, 120, 242], [193, 132, 1], [80, 161, 79], [152, 104, 1], [160, 161, 167], [1, 132, 188], [228, 86, 73], [56, 58, 66], [56, 58, 66]]),
+    ("Xcode Light", false, [255, 255, 255], [[155, 35, 147], [50, 109, 116], [11, 79, 121], [196, 26, 22], [28, 0, 207], [93, 108, 121], [57, 0, 160], [100, 56, 32], [0, 0, 0], [0, 0, 0]]),
+    ("Ayu Light", false, [252, 252, 252], [[250, 141, 62], [242, 174, 73], [57, 158, 230], [134, 179, 0], [163, 122, 204], [171, 176, 182], [76, 191, 153], [240, 113, 113], [237, 147, 102], [92, 97, 102]]),
+    ("Rosé Pine Dawn", false, [250, 244, 237], [[40, 105, 131], [215, 130, 126], [86, 148, 159], [234, 157, 52], [180, 99, 122], [152, 147, 165], [144, 122, 169], [180, 99, 122], [121, 117, 147], [87, 82, 121]]),
+];
+
+/// A ready code style: its name, dark or light, its ground, its colours.
+pub struct CodePreset {
+    pub name: String,
+    pub dark: bool,
+    pub bg: Rgb,
+    pub palette: Palette,
+}
+
+/// The ready code styles: the standard two, every scheme's, and some more.
+pub fn code_presets() -> Vec<CodePreset> {
+    let mut v = vec![
+        CodePreset { name: "Zapros".into(), dark: true, bg: [30, 32, 36], palette: Palette::dark() },
+        CodePreset { name: "Zapros".into(), dark: false, bg: [252, 252, 252], palette: Palette::light() },
+    ];
+    v.extend(SCHEMES.iter().map(|s| CodePreset { name: s.name.into(), dark: s.dark, bg: s.field, palette: s.palette() }));
+    v.extend(STYLES.iter().map(|(name, dark, bg, words)| {
+        let s = Scheme { id: "", name: "", dark: *dark, bg: *bg, back: *bg, field: *bg, surface: *bg, border: *bg, text: words[9], weak: words[5], accent: words[0], select: *bg, words: *words };
+        CodePreset { name: name.to_string(), dark: *dark, bg: *bg, palette: s.palette() }
+    }));
+    v
+}
+
+/// `b` over `a`'s look: the colours of `b`, the bold / italic / rainbow…
+/// of `a`.
+pub fn colours_of(a: &Palette, b: &Palette) -> Palette {
+    Palette { bold_keywords: a.bold_keywords, italic_comments: a.italic_comments, rainbow: a.rainbow, bands: a.bands, frames: a.frames, ..b.clone() }
+}
+
+/// The same colours (whatever the bold, italic…).
+pub fn same_colours(a: &Palette, b: &Palette) -> bool {
+    colours_of(a, b) == *a
+}
+
+/// A code style's tile: its name, a few lines of "code" in its colours on
+/// `bg`.
+pub fn code_swatch(ui: &mut egui::Ui, name: &str, bg: Color32, p: &Palette, chosen: bool) -> egui::Response {
+    let size = egui::vec2(132.0, 56.0);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, chosen, name));
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7.0, bg);
+    painter.text(rect.left_top() + egui::vec2(8.0, 4.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(11.0), c(p.text));
+    let rows: [&[(Rgb, f32)]; 3] = [&[(p.keyword, 16.0), (p.text, 10.0), (p.function, 20.0), (p.string, 24.0)], &[(p.keyword, 12.0), (p.type_, 18.0), (p.number, 10.0), (p.operator, 6.0), (p.param, 14.0)], &[(p.comment, 44.0), (p.quoted, 18.0)]];
+    for (i, row) in rows.iter().enumerate() {
+        let mut x = rect.left() + 8.0 + if i == 1 { 8.0 } else { 0.0 };
+        let y = rect.top() + 23.0 + 9.0 * i as f32;
+        for (col, w) in row.iter() {
+            painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(*w, 4.0)), 2.0, c(*col));
+            x += w + 4.0;
+        }
+    }
+    let edge = if chosen { Stroke::new(2.0, ui.visuals().selection.stroke.color) } else if r.hovered() { Stroke::new(1.0, ui.visuals().widgets.hovered.bg_stroke.color) } else { Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color) };
+    painter.rect_stroke(rect, 7.0, edge, egui::StrokeKind::Inside);
+    r
+}
+
 pub fn find(id: &str) -> Option<&'static Scheme> {
     SCHEMES.iter().find(|s| s.id == id)
 }

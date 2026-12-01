@@ -210,7 +210,7 @@ fn blocks(src: &str, st: &[Tok], end: usize, plsql: bool, out: &mut Vec<Issue>) 
     }
 }
 
-const CLAUSES: &[&str] = &["FROM", "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "MINUS", "WINDOW", "FETCH", "RETURNING", "PREWHERE", "SETTINGS", "FORMAT", "QUALIFY", "INTO", "VALUES", "SET", "ON", "USING", "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "THEN", "ELSE", "END", "WHEN"];
+const CLAUSES: &[&str] = &["FROM", "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "MINUS", "WINDOW", "FETCH", "RETURNING", "PREWHERE", "SETTINGS", "FORMAT", "QUALIFY", "INTO", "VALUES", "SET", "ON", "USING", "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "OUTER", "APPLY", "NATURAL", "GLOBAL", "ASOF", "SEMI", "ANTI", "PASTE", "THEN", "ELSE", "END", "WHEN"];
 
 fn is_clause(w: &str) -> bool {
     CLAUSES.contains(&w)
@@ -321,7 +321,7 @@ fn unknown_names(src: &str, s: &[&Tok], words: &[String], depth: &[i32], d: Dial
     let mut aliases: HashMap<String, (Option<String>, String)> = HashMap::new();
     for k in 0..s.len() {
         let w = words[k].as_str();
-        let starts = matches!(w, "FROM" | "JOIN" | "UPDATE" | "INTO" | "TRUNCATE") && s[k].kind == Tk::Keyword;
+        let starts = matches!(w, "FROM" | "JOIN" | "APPLY" | "UPDATE" | "INTO" | "TRUNCATE") && s[k].kind == Tk::Keyword;
         // FROM a, b
         let comma_from = s[k].kind == Tk::Comma && (0..k).rev().take_while(|&j| depth[j] >= depth[k]).filter(|&j| depth[j] == depth[k]).find_map(|j| matches!(words[j].as_str(), "FROM" | "WHERE" | "SELECT" | "JOIN" | "SET" | "GROUP" | "ORDER" | "VALUES" | "BY").then(|| words[j].clone())).as_deref() == Some("FROM");
         if !starts && !comma_from {

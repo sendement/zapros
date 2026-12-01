@@ -149,6 +149,15 @@ impl Default for Palette {
     }
 }
 
+/// A code style saved by hand: a palette for a dark or a light window.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CodeStyle {
+    pub name: String,
+    pub dark: bool,
+    pub palette: Palette,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemePref {
     #[default]
@@ -199,6 +208,11 @@ pub struct Settings {
     pub keys: crate::keys::Keymap,
     pub dark: Palette,
     pub light: Palette,
+    /// Code styles saved by hand.
+    pub code_styles: Vec<CodeStyle>,
+    /// Picking a colour scheme sets the editor's palette too (else it's
+    /// left as it is).
+    pub scheme_code: bool,
     /// Confirm UPDATE / DELETE without WHERE before running.
     pub confirm_unsafe: bool,
     pub autosave_secs: u64,
@@ -272,6 +286,8 @@ impl Default for Settings {
             format: FmtOptions::default(),
             dark: Palette::dark(),
             light: Palette::light(),
+            code_styles: Vec::new(),
+            scheme_code: true,
             confirm_unsafe: true,
             autosave_secs: 3,
             embedded_sql: true,
@@ -639,6 +655,8 @@ pub struct Session {
     /// The structure panel beside the editor.
     pub outline: bool,
     pub outline_width: f32,
+    /// The cells' panel beside a notebook.
+    pub nb_outline: bool,
     /// Per connection: the schemas its tree shows.
     pub schema_filters: std::collections::BTreeMap<String, SchemaFilter>,
     pub db_sessions: Vec<DbSession>,
@@ -648,7 +666,7 @@ pub struct Session {
 
 impl Default for Session {
     fn default() -> Self {
-        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, schema_filters: Default::default(), db_sessions: Vec::new(), side_sessions: false }
+        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, nb_outline: false, schema_filters: Default::default(), db_sessions: Vec::new(), side_sessions: false }
     }
 }
 

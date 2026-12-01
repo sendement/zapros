@@ -82,6 +82,11 @@ fn color_of(labels: &[LabelDef], k: usize) -> Option<Color32> {
     labels.get(k).map(|l| crate::editor::rgb(l.color))
 }
 
+/// Whether a cell is shown (fits the notebook's filter, if any).
+pub fn shown(rt: &crate::app::TabRt, c: &crate::config::Cell) -> bool {
+    !filtering(rt) || fits(rt, c)
+}
+
 /// Whether a cell fits the notebook's filter.
 fn fits(rt: &crate::app::TabRt, c: &crate::config::Cell) -> bool {
     let q = rt.nb_query.trim().to_lowercase();
@@ -334,6 +339,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
     let accent = crate::editor::rgb(app.ws().color);
     let dark = ui.visuals().dark_mode;
     let focus = app.rt.get(&tab.id).and_then(|r| r.cell_focus.clone());
+    // Picked in the cells' panel: scrolled to.
+    let goto = app.rt.get_mut(&tab.id).and_then(|r| r.nb_goto.take());
+    let mut seen: Option<String> = None;
     // Being typed in another window: shown as it goes, not changed here.
     if app.sync.held_elsewhere(&tab.id) && crate::ui::held_bar(ui) {
         app.sync.take_over(&tab.id);
@@ -840,6 +848,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             };
             let framed = ui.scope_builder(egui::UiBuilder::new().layer_id(on), |ui| draw(ui)).inner;
             rects.push(framed.response.rect);
+            if goto.as_deref() == Some(cell.id.as_str()) {
+                ui.scroll_to_rect(framed.response.rect.expand(4.0), Some(egui::Align::TOP));
+            }
+            // The first cell reaching into the view (its upper part in sight).
+            if seen.is_none() && framed.response.rect.bottom() > ui.clip_rect().top() + 24.0 {
+                seen = Some(cell.id.clone());
+            }
             // Its edge (drawn twice: the rounded corners as strong as the
             // sides), on its layer before that's moved.
             let mut edge = framed.response.rect.shrink(0.5);
@@ -924,6 +939,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         let rt = app.rt.entry(tab.id.clone()).or_default();
         if new_focus.is_some() {
             rt.cell_focus = new_focus;
+        }
+        if rt.nb_seen != seen {
+            rt.nb_seen = seen;
+            ctx.request_repaint();
         }
         rt.md_edit = md_now;
     }

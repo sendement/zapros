@@ -64,7 +64,7 @@ const PG: &[&str] = &[
 const ORA: &[&str] = &[
     "DECLARE", "LOOP", "WHILE", "EXIT", "EXCEPTION", "RAISE", "RETURN", "ELSIF", "PACKAGE", "BODY", "TYPE", "IS", "OUT", "NOCOPY", "PRAGMA", "AUTONOMOUS_TRANSACTION", "CONNECT", "START", "PRIOR", "LEVEL",
     "ROWNUM", "ROWID", "SYSDATE", "SYSTIMESTAMP", "DUAL", "MINUS", "MERGE", "PIVOT", "UNPIVOT", "BULK", "COLLECT", "FORALL", "SAVE", "EXCEPTIONS", "CURSOR", "OPEN", "CLOSE", "RECORD", "ROWTYPE", "NOCYCLE",
-    "SIBLINGS", "MODEL", "PURGE", "FLASHBACK", "SYNONYM", "PUBLIC", "EXECUTE", "IMMEDIATE", "USING", "RETURNING", "GOTO", "WHENEVER", "SQLERROR", "EDITIONABLE", "NONEDITIONABLE", "DETERMINISTIC",
+    "SIBLINGS", "MODEL", "PURGE", "FLASHBACK", "SYNONYM", "PUBLIC", "EXECUTE", "IMMEDIATE", "USING", "RETURNING", "GOTO", "WHENEVER", "SQLERROR", "EDITIONABLE", "NONEDITIONABLE", "DETERMINISTIC", "APPLY",
     "PIPELINED", "PARALLEL_ENABLE", "RESULT_CACHE", "AUTHID", "DEFINER", "CURRENT_USER", "OTHERS", "NO_DATA_FOUND", "TOO_MANY_ROWS", "NOWAIT", "LOCK", "MODE", "NOLOGGING", "COMPRESS", "FORCE", "VIRTUAL",
 ];
 
@@ -75,6 +75,12 @@ const CH: &[&str] = &[
 ];
 
 const LITE: &[&str] = &["AUTOINCREMENT", "PRAGMA", "VACUUM", "ATTACH", "DETACH", "GLOB", "REGEXP", "ABORT", "FAIL", "IGNORE", "CONFLICT", "INSTEAD", "RAISE", "WITHOUT", "ROWID", "STRICT", "RETURNING", "DO", "NOTHING", "INDEXED"];
+
+/// A word that may come before JOIN in a join's name (LEFT, OUTER, GLOBAL,
+/// ANY, ASOF, ARRAY…), or before APPLY (CROSS, OUTER).
+pub fn join_word(w: &str) -> bool {
+    matches!(w, "LEFT" | "RIGHT" | "FULL" | "INNER" | "OUTER" | "CROSS" | "NATURAL" | "GLOBAL" | "ANY" | "ALL" | "ASOF" | "SEMI" | "ANTI" | "PASTE" | "ARRAY")
+}
 
 pub fn keywords(d: Dialect) -> Vec<&'static str> {
     let extra: &[&str] = match d {

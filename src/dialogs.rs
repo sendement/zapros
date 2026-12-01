@@ -911,16 +911,15 @@ fn look(ui: &mut egui::Ui, s: &mut crate::config::Settings) {
         for sc in SCHEMES {
             if crate::themes::swatch(ui, sc, s.scheme == sc.id).on_hover_text(sc.name).clicked() {
                 s.scheme = sc.id.to_string();
-                let keep = |old: &Palette| Palette { bold_keywords: old.bold_keywords, italic_comments: old.italic_comments, rainbow: old.rainbow, bands: old.bands, frames: old.frames, ..sc.palette() };
-                if sc.dark {
-                    s.dark = keep(&s.dark);
-                } else {
-                    s.light = keep(&s.light);
+                if s.scheme_code {
+                    let p = if sc.dark { &mut s.dark } else { &mut s.light };
+                    *p = crate::themes::colours_of(p, &sc.palette());
                 }
             }
         }
     });
     ui.add_space(6.0);
+    ui.checkbox(&mut s.scheme_code, t("Схема меняет и стиль кода", "A scheme sets the code's style too")).on_hover_text(t("Выключено: стиль кода остаётся, какой выбран на вкладке «Подсветка»", "Off: the code keeps the style picked under Colours"));
     if ui.button(t("Вернуть стандартные палитры редактора", "Standard editor palettes back")).clicked() {
         s.dark = Palette::dark();
         s.light = Palette::light();
@@ -1023,6 +1022,72 @@ fn look(ui: &mut egui::Ui, s: &mut crate::config::Settings) {
         let w = ui.available_width().min(420.0);
         gradient_strip(ui, b, egui::vec2(w, 22.0));
     });
+}
+
+/// Code styles: the ready ones and those saved, for the window's dark or
+/// light palette; the palette as it is saved as one.
+fn code_styles(ui: &mut egui::Ui, s: &mut crate::config::Settings, dark: bool) {
+    use crate::themes::{code_swatch, colours_of, same_colours};
+    let cur = if dark { s.dark.clone() } else { s.light.clone() };
+    let ground = crate::themes::mix(ui.visuals().panel_fill, ui.visuals().text_color(), if dark { 0.045 } else { 0.035 });
+    let mut pick: Option<Palette> = None;
+    ui.label(RichText::new(t("Стиль кода", "Code style")).strong());
+    ui.label(RichText::new(t("Готовые стили и сохранённые свои; выбранный остаётся и при смене схемы окна, если снять галку «Схема меняет и стиль кода» во «Внешнем виде».", "Ready styles and your saved ones; the one picked stays when the window's scheme changes once \"A scheme sets the code's style too\" is off under Look.")).weak().small());
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for p in crate::themes::code_presets().into_iter().filter(|p| p.dark == dark) {
+            let bg = Color32::from_rgb(p.bg[0], p.bg[1], p.bg[2]);
+            if code_swatch(ui, &p.name, bg, &p.palette, same_colours(&cur, &p.palette)).on_hover_text(t("Готовый стиль — щелчок применит", "A ready style: click to use")).clicked() {
+                pick = Some(colours_of(&cur, &p.palette));
+            }
+        }
+    });
+    let mine: Vec<usize> = (0..s.code_styles.len()).filter(|&i| s.code_styles[i].dark == dark).collect();
+    let mut drop = None;
+    if !mine.is_empty() {
+        ui.add_space(4.0);
+        ui.label(t("Свои", "Your own"));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for &i in &mine {
+                let st = &s.code_styles[i];
+                let r = code_swatch(ui, &st.name, ground, &st.palette, cur == st.palette).on_hover_text(t("Щелчок — применить, правый — удалить", "Click: use it; right click: delete"));
+                if r.clicked() {
+                    pick = Some(st.palette.clone());
+                }
+                r.context_menu(|ui| {
+                    if ui.button(t("Удалить стиль", "Delete the style")).clicked() {
+                        drop = Some(i);
+                        ui.close();
+                    }
+                });
+            }
+        });
+    }
+    if let Some(i) = drop {
+        s.code_styles.remove(i);
+    }
+    ui.add_space(4.0);
+    let id = egui::Id::new(("code-style-name", dark));
+    let mut name: String = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut name).hint_text(t("название своего стиля", "your style's name")).desired_width(200.0));
+        let exists = s.code_styles.iter().any(|c| c.dark == dark && c.name == name.trim());
+        let label = if exists { t("Перезаписать", "Overwrite") } else { t("Сохранить как свой стиль", "Save as your own style") };
+        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new(label)).on_hover_text(t("Сохранить цвета ниже (и жирность, курсив, радугу) под этим именем", "Save the colours below (and bold, italic, rainbow) under this name")).clicked() {
+            let st = crate::config::CodeStyle { name: name.trim().to_string(), dark, palette: cur.clone() };
+            match s.code_styles.iter_mut().find(|c| c.dark == dark && c.name == st.name) {
+                Some(c) => *c = st,
+                None => s.code_styles.push(st),
+            }
+            name.clear();
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(id, name));
+    if let Some(p) = pick {
+        *(if dark { &mut s.dark } else { &mut s.light }) = p;
+    }
 }
 
 fn palette_ui(ui: &mut egui::Ui, p: &mut Palette) {
@@ -1516,6 +1581,8 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                 ui.label(RichText::new(if dark { t("Палитра тёмной темы", "Dark theme palette") } else { t("Палитра светлой темы", "Light theme palette") }).strong());
                 ui.checkbox(&mut s.embedded_sql, t("SQL внутри строк подсвечивать как SQL (динамический SQL, тела $$)", "Colour SQL inside strings as SQL (dynamic SQL, $$ bodies)"));
                 ui.checkbox(&mut s.hide_directive_dashes, t("Прятать «-- » перед директивами (-- @for → @for; видно на строке с кареткой)", "Hide the \"-- \" before directives (-- @for → @for; shown on the caret's line)"));
+                code_styles(ui, s, dark);
+                ui.separator();
                 let p = if dark { &mut s.dark } else { &mut s.light };
                 palette_ui(ui, p);
                 if ui.button(t("Вернуть по умолчанию", "Reset to defaults")).clicked() {

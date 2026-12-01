@@ -228,3 +228,148 @@ fn kind_color(k: Ent, v: &egui::Visuals) -> Color32 {
         _ => v.weak_text_color(),
     }
 }
+
+/// A notebook's row in its panel: a cell, or a heading inside a Markdown
+/// one.
+struct CellRow {
+    cell: usize,
+    id: String,
+    title: String,
+    /// 0: the cell's own row; more: a heading under it (by its level).
+    depth: usize,
+    md: bool,
+}
+
+/// What a cell is called in the panel: a Markdown cell's headings (the
+/// first is its title), else its first line (a comment's text when it
+/// starts with one).
+fn cell_rows(i: usize, c: &crate::config::Cell) -> Vec<CellRow> {
+    let md = c.kind == crate::config::CellKind::Markdown;
+    let cut = |s: &str| {
+        let s = s.trim();
+        if s.chars().count() > 90 { format!("{}…", s.chars().take(90).collect::<String>()) } else { s.to_string() }
+    };
+    let row = |title: String, depth: usize| CellRow { cell: i, id: c.id.clone(), title, depth, md };
+    let mut out = Vec::new();
+    if md {
+        let mut fence = false;
+        for l in c.text.lines() {
+            let t = l.trim_start();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                fence = !fence;
+                continue;
+            }
+            let level = t.chars().take_while(|&ch| ch == '#').count();
+            if fence || level == 0 || level > 6 || !t[level..].starts_with(' ') {
+                continue;
+            }
+            let title = cut(t[level..].trim_end_matches('#'));
+            if out.is_empty() {
+                out.push(row(title, 0));
+            } else {
+                out.push(row(title, level.min(4)));
+            }
+        }
+    }
+    if out.is_empty() {
+        let first = c.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let first = first.strip_prefix("--").map(|x| x.trim_start_matches('-')).or_else(|| first.strip_prefix('#').map(|x| x.trim_start_matches('#'))).unwrap_or(first);
+        let first = cut(first);
+        out.push(row(if first.is_empty() { t("(пусто)", "(empty)").to_string() } else { first }, 0));
+    }
+    out
+}
+
+/// The panel beside a notebook: its cells (and Markdown headings); a click
+/// scrolls to the cell, the one in view is lit.
+pub fn notebook_panel(app: &mut App, ui: &mut egui::Ui) {
+    let tab = app.tab().clone();
+    let Some(nb) = tab.notebook.as_ref() else { return };
+    let v = ui.visuals().clone();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t("Блоки", "Cells")).strong());
+        ui.label(RichText::new(nb.cells.len().to_string()).weak().small());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new("🗙").frame(false)).on_hover_text(t("Скрыть   Ctrl+Shift+O", "Hide   Ctrl+Shift+O")).clicked() {
+                app.session.nb_outline = false;
+                app.touch();
+            }
+        });
+    });
+    let filter_id = egui::Id::new("outline-filter");
+    let r = ui.add(egui::TextEdit::singleline(&mut app.outline_filter).id(filter_id).hint_text(t("🔎 найти", "🔎 find")).desired_width(f32::INFINITY));
+    if std::mem::take(&mut app.outline_focus) {
+        r.request_focus();
+    }
+    let filter = app.outline_filter.to_lowercase();
+    ui.add_space(2.0);
+    let rows: Vec<CellRow> = nb.cells.iter().enumerate().flat_map(|(i, c)| cell_rows(i, c)).filter(|r| filter.is_empty() || r.title.to_lowercase().contains(&filter) || nb.cells[r.cell].text.to_lowercase().contains(&filter) && r.depth == 0).collect();
+    let rt = app.rt.get(&tab.id);
+    let seen = rt.and_then(|r| r.nb_seen.clone());
+    let focus = rt.and_then(|r| r.cell_focus.clone());
+    let labels = app.settings.labels.clone();
+    let mut go: Option<String> = None;
+    const ROW: f32 = 22.0;
+    if rows.is_empty() {
+        ui.label(RichText::new(if nb.cells.is_empty() { t("пусто", "empty") } else { t("ничего не найдено", "nothing found") }).weak().small());
+    }
+    egui::ScrollArea::vertical().id_salt("nb-outline").auto_shrink([false, false]).show_rows(ui, ROW + 1.0, rows.len(), |ui, range| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        for row in &rows[range] {
+            let cell = &nb.cells[row.cell];
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW), Sense::click());
+            if row.depth == 0 && seen.as_deref() == Some(row.id.as_str()) {
+                ui.painter().rect_filled(rect, crate::ui::RADIUS, v.selection.bg_fill.gamma_multiply(if v.dark_mode { 0.45 } else { 0.30 }));
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, crate::ui::RADIUS, v.widgets.hovered.weak_bg_fill);
+            }
+            let mut x = rect.left() + 4.0;
+            if row.depth == 0 {
+                // Its number, its kind, its labels.
+                let num = ui.painter().layout_no_wrap(format!("{}", row.cell + 1), FontId::monospace(11.0), v.weak_text_color());
+                let nw = num.size().x;
+                ui.painter().galley(egui::pos2(x + 18.0 - nw, rect.center().y - num.size().y / 2.0), num, v.weak_text_color());
+                x += 24.0;
+                let (icon, color) = if row.md { ("¶", crate::ui::VIOLET) } else { ("▤", crate::ui::BLUE) };
+                ui.painter().text(egui::pos2(x + 6.0, rect.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(13.0), color);
+                x += 16.0;
+                for &k in &cell.labels {
+                    if let Some(l) = labels.get(k as usize) {
+                        ui.painter().circle_filled(egui::pos2(x + 4.0, rect.center().y), 3.5, rgb(l.color));
+                        x += 9.0;
+                    }
+                }
+                if focus.as_deref() == Some(row.id.as_str()) {
+                    ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 4.0), Vec2::new(2.0, ROW - 8.0)), 1.0, rgb(app.ws().color));
+                }
+            } else {
+                x += 40.0 + 10.0 * (row.depth.saturating_sub(1)) as f32;
+            }
+            let color = if cell.collapsed && row.depth == 0 { v.weak_text_color() } else if row.depth == 0 { v.strong_text_color() } else { v.text_color() };
+            let font = if row.depth == 0 && !row.md { FontId::monospace(12.0) } else { FontId::proportional(13.0) };
+            let mut job = egui::text::LayoutJob::single_section(row.title.clone(), egui::TextFormat::simple(font, color));
+            job.wrap = egui::text::TextWrapping { max_width: (rect.right() - x - 6.0).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(egui::pos2(x + 4.0, rect.center().y - g.size().y / 2.0), g, color);
+            let tip = cell.text.lines().take(8).collect::<Vec<_>>().join("\n");
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("→ {}", row.title)));
+            if resp.on_hover_text(tip).clicked() {
+                go = Some(row.id.clone());
+            }
+        }
+    });
+    if let Some(id) = go {
+        let rt = app.rt.entry(tab.id.clone()).or_default();
+        // Hidden by the notebook's filter: the filter goes.
+        let cell = nb.cells.iter().find(|c| c.id == id);
+        if cell.is_some_and(|c| !crate::notebook_ui::shown(rt, c)) {
+            rt.nb_query.clear();
+            rt.nb_labels.clear();
+            rt.nb_exclude.clear();
+            rt.nb_date = 0;
+        }
+        rt.nb_goto = Some(id.clone());
+        rt.cell_focus = Some(id);
+    }
+}

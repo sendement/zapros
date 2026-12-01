@@ -67,7 +67,7 @@ fn tables(src: &str, toks: &[Tok]) -> Vec<Named> {
         if matches!(w.as_str(), "WHERE" | "GROUP" | "ORDER" | "SET" | "ON" | "USING" | "HAVING" | "LIMIT" | "SELECT" | "VALUES" | "PREWHERE") && depth == from_depth {
             in_from = false;
         }
-        let starts = matches!(w.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO") || (toks[k].kind == Tk::Comma && in_from && depth == from_depth);
+        let starts = matches!(w.as_str(), "FROM" | "JOIN" | "APPLY" | "UPDATE" | "INTO") || (toks[k].kind == Tk::Comma && in_from && depth == from_depth);
         if !starts {
             continue;
         }

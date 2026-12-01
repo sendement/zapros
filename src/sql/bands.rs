@@ -370,11 +370,10 @@ fn gather(g: &mut Gather, text: &str, d: Dialect, map: &dyn Fn(usize) -> Option<
                     // PL/SQL's SELECT … INTO v FROM: a clause of its own.
                     "INTO" if last_clause.as_ref().is_some_and(|(w, b)| w == "SELECT" && *b == brackets) => Some((at, Ev::Clause(g.col(at), true))),
                     "BY" if k > 0 && same_line(k - 1) && matches!(up(k - 1).as_str(), "GROUP" | "ORDER" | "CONNECT") => map(nt[k - 1].start).map(|from| (from, Ev::Clause(g.col(from), true))),
-                    "JOIN" => {
-                        // From LEFT / INNER / FULL OUTER… before it.
-                        let mods = ["LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "NATURAL"];
+                    "JOIN" | "APPLY" if word == "JOIN" || k > 0 && matches!(up(k - 1).as_str(), "CROSS" | "OUTER") => {
+                        // From LEFT / INNER / FULL OUTER / GLOBAL ANY… before it.
                         let mut j = k;
-                        while j > 0 && same_line(j - 1) && mods.contains(&up(j - 1).as_str()) {
+                        while j > 0 && same_line(j - 1) && super::join_word(&up(j - 1)) {
                             j -= 1;
                         }
                         map(nt[j].start).map(|from| (from, Ev::Clause(g.col(from), true)))

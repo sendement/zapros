@@ -2777,6 +2777,89 @@ fn notebook_last_cell_scrolls_to_the_top() {
 }
 
 #[test]
+fn notebook_panel_goes_to_cells() {
+    let mut text = String::from("-- %% [markdown]\n-- # Обзор\n-- Что тут.\n-- ## Детали\n");
+    for i in 1..=8 {
+        text += &format!("-- %%\n-- выборка {i}\nselect {i} as n,\n  {i} * 2 as m,\n  'строка' as s,\n  {i} + 1 as k,\n  {i} - 1 as j;\n");
+    }
+    let (mut h, _g) = harness("nb-panel", &text, false);
+    h.state_mut().toggle_notebook();
+    settle(&mut h);
+    assert!(h.query_by_label("→ Обзор").is_none(), "no panel by itself");
+    // Ctrl+Shift+O: the cells' panel.
+    key(&mut h, egui::Key::O, egui::Modifiers::CTRL | egui::Modifiers::SHIFT);
+    settle(&mut h);
+    assert!(h.state().session.nb_outline && h.state().session.outline);
+    let tab = h.state().tab().id.clone();
+    for want in ["→ Обзор", "→ Детали", "→ выборка 1", "→ выборка 8"] {
+        assert!(h.query_by_label(want).is_some(), "{want} in the panel");
+    }
+    let top_of = |h: &Harness<'static, App>, label: &str| h.get_all_by_label(label).map(|n| n.rect().min.y as f32).fold(f32::MAX, f32::min);
+    let first = top_of(&h, "[1]");
+    h.get_by_label("→ выборка 7").click();
+    for _ in 0..40 {
+        h.step();
+    }
+    shot(&mut h, "nb-panel");
+    let seventh = top_of(&h, "[8]");
+    assert!((seventh - first).abs() < 40.0, "the 7th SQL cell at {seventh}, the top at {first}");
+    let rt = &h.state().rt[&tab];
+    let id = h.state().tab().notebook.as_ref().unwrap().cells[7].id.clone();
+    assert_eq!(rt.nb_seen.as_deref(), Some(id.as_str()));
+    assert_eq!(rt.cell_focus.as_deref(), Some(id.as_str()));
+}
+
+#[test]
+fn code_styles_picked_and_saved() {
+    let (mut h, _g) = harness("code-styles", SCRIPT, false);
+    let s = &mut h.state_mut().settings;
+    // A scheme that leaves the code alone.
+    s.scheme_code = false;
+    let before = s.dark.clone();
+    let mono = crate::themes::find("monokai").unwrap();
+    s.scheme = mono.id.into();
+    let presets = crate::themes::code_presets();
+    let owl = presets.iter().find(|p| p.name == "Night Owl").unwrap();
+    assert!(owl.dark && !crate::themes::same_colours(&before, &owl.palette));
+    // Picked in the settings: the colours, the bold / italic kept.
+    h.state_mut().settings.dark.bold_keywords = false;
+    h.state_mut().settings_open = true;
+    h.run();
+    h.get_by_label("Подсветка").click();
+    h.run();
+    h.get_by_label("Night Owl").click();
+    h.run();
+    let s = &h.state().settings;
+    assert!(crate::themes::same_colours(&s.dark, &owl.palette) && !s.dark.bold_keywords, "Night Owl's colours, bold kept off");
+    assert_eq!(s.scheme, "monokai");
+    // Changed a bit and saved as one's own.
+    h.state_mut().settings.dark.keyword = [1, 2, 3];
+    h.run();
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("code-style-name", true)), "Мой".to_string()));
+    h.run();
+    h.get_by_label("Сохранить как свой стиль").click();
+    h.run();
+    let own = h.state().settings.code_styles.clone();
+    assert_eq!(own.len(), 1);
+    assert!(own[0].dark && own[0].name == "Мой" && own[0].palette.keyword == [1, 2, 3]);
+    // Another style, then one's own back.
+    h.get_by_label("Kanagawa").click();
+    h.run();
+    assert_ne!(h.state().settings.dark.keyword, [1, 2, 3]);
+    h.get_by_label("Мой").click();
+    h.run();
+    shot(&mut h, "code-styles");
+    assert_eq!(h.state().settings.dark, own[0].palette);
+    // Saved in the settings' file.
+    let saved: crate::config::Settings = serde_json::from_str(&std::fs::read_to_string(crate::config::config_dir().join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.code_styles.len(), 1);
+    // A scheme picked with the box on: its palette.
+    h.state_mut().settings.scheme_code = true;
+    h.state_mut().settings_open = false;
+    h.run();
+}
+
+#[test]
 fn tree_refreshes_in_place_and_is_kept() {
     let (mut h, _g) = harness("tree-keep", SCRIPT, false);
     let ctx = h.ctx.clone();

@@ -1112,12 +1112,14 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             if ui.add(selectable(nb, "📓", (!compact).then(|| t("Блокнот", "Notebook")), ui.visuals().text_color())).on_hover_text(t("Вкладка как блокнот: независимые блоки SQL и Markdown, у каждого свой вывод. Выключить — снова одно полотно", "The tab as a notebook: separate SQL and Markdown cells, each with its own output. Off: one text again")).clicked() {
                 app.toggle_notebook();
             }
-            if nb {
-                return;
-            }
-            let on = app.session.outline;
-            if ui.add(selectable(on, "☰", (!compact).then(|| t("Структура", "Structure")), ui.visuals().text_color())).on_hover_text(t("Панель структуры: функции, процедуры, типы, запросы   Ctrl+Shift+O", "Structure panel: functions, procedures, types, statements   Ctrl+Shift+O")).clicked() {
-                app.session.outline = !on;
+            let on = if nb { app.session.nb_outline } else { app.session.outline };
+            let tip = if nb { t("Панель блоков: заголовки, переход к блоку по щелчку   Ctrl+Shift+O", "Cells panel: their titles, a click goes to one   Ctrl+Shift+O") } else { t("Панель структуры: функции, процедуры, типы, запросы   Ctrl+Shift+O", "Structure panel: functions, procedures, types, statements   Ctrl+Shift+O") };
+            if ui.add(selectable(on, "☰", (!compact).then(|| t("Структура", "Structure")), ui.visuals().text_color())).on_hover_text(tip).clicked() {
+                if nb {
+                    app.session.nb_outline = !on;
+                } else {
+                    app.session.outline = !on;
+                }
                 app.touch();
             }
         });
@@ -1263,8 +1265,12 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         toolbar(app, ui);
         crate::search::bar(app, ui);
         ui.add_space(2.0);
-        // A notebook: its cells instead of the text and the results.
+        // A notebook: its cells instead of the text and the results (and
+        // their list beside, to go to one).
         if app.tab().is_notebook() {
+            if app.session.nb_outline {
+                side_panel(app, ui, crate::outline_ui::notebook_panel);
+            }
             actions = crate::notebook_ui::show(app, ui);
             return;
         }
@@ -1294,33 +1300,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             app.touch();
         }
         if app.session.outline {
-            // On the code's own ground, rounded as it is; no line at its
-            // edge, none under the pointer (hidden as for the results).
-            let v = ui.visuals();
-            let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.045 } else { 0.035 });
-            let own = ui.style().clone();
-            {
-                let w = &mut ui.style_mut().visuals.widgets;
-                w.hovered.fg_stroke = Stroke::NONE;
-                w.active.fg_stroke = Stroke::NONE;
-            }
-            let inner = own.clone();
-            let r = egui::Panel::right("outline")
-                .frame(egui::Frame::NONE.fill(ground).corner_radius(6).inner_margin(egui::Margin { left: 8, right: 6, top: 4, bottom: 4 }).outer_margin(egui::Margin { left: 6, right: 0, top: 0, bottom: 6 }))
-                .show_separator_line(false)
-                .resizable(true)
-                .default_size(app.session.outline_width)
-                .size_range(170.0..=520.0)
-                .show(ui, |ui| {
-                    ui.set_style(inner);
-                    crate::outline_ui::panel(app, ui)
-                });
-            ui.set_style(own);
-            let rect = r.response.rect;
-            if (rect.width() - app.session.outline_width).abs() > 1.0 {
-                app.session.outline_width = rect.width();
-                app.touch();
-            }
+            side_panel(app, ui, crate::outline_ui::panel);
         }
         let ws = app.ws().clone();
         let tab_id = app.tab().id.clone();
@@ -1488,4 +1468,35 @@ pub fn held_bar(ui: &mut egui::Ui) -> bool {
     });
     ui.add_space(4.0);
     take
+}
+
+/// The structure panel at the right (the script's entities, a notebook's
+/// cells): on the code's own ground, rounded as it is; no line at its
+/// edge, none under the pointer (hidden as for the results).
+fn side_panel(app: &mut App, ui: &mut egui::Ui, body: fn(&mut App, &mut egui::Ui)) {
+    let v = ui.visuals();
+    let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.045 } else { 0.035 });
+    let own = ui.style().clone();
+    {
+        let w = &mut ui.style_mut().visuals.widgets;
+        w.hovered.fg_stroke = Stroke::NONE;
+        w.active.fg_stroke = Stroke::NONE;
+    }
+    let inner = own.clone();
+    let r = egui::Panel::right("outline")
+        .frame(egui::Frame::NONE.fill(ground).corner_radius(6).inner_margin(egui::Margin { left: 8, right: 6, top: 4, bottom: 4 }).outer_margin(egui::Margin { left: 6, right: 0, top: 0, bottom: 6 }))
+        .show_separator_line(false)
+        .resizable(true)
+        .default_size(app.session.outline_width)
+        .size_range(170.0..=520.0)
+        .show(ui, |ui| {
+            ui.set_style(inner);
+            body(app, ui)
+        });
+    ui.set_style(own);
+    let rect = r.response.rect;
+    if (rect.width() - app.session.outline_width).abs() > 1.0 {
+        app.session.outline_width = rect.width();
+        app.touch();
+    }
 }

@@ -171,7 +171,7 @@ fn scoped(src: &str, toks: &[Tok], of: &[usize]) -> Vec<(Ref, usize)> {
         if matches!(w.as_str(), "WHERE" | "GROUP" | "ORDER" | "SET" | "ON" | "USING" | "HAVING" | "LIMIT" | "SELECT" | "VALUES" | "PREWHERE") && depth == from_depth {
             in_from = false;
         }
-        let starts = matches!(w.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO") || (toks[k].kind == Tk::Comma && in_from && depth == from_depth);
+        let starts = matches!(w.as_str(), "FROM" | "JOIN" | "APPLY" | "UPDATE" | "INTO") || (toks[k].kind == Tk::Comma && in_from && depth == from_depth);
         if !starts {
             continue;
         }
@@ -520,6 +520,8 @@ fn clause_here(src: &str, before: &[Tok]) -> (String, Option<usize>) {
                         }
                     } else if matches!(u.as_str(), "SELECT" | "FROM" | "WHERE" | "HAVING" | "ON" | "SET" | "VALUES" | "LIMIT" | "JOIN" | "USING" | "QUALIFY" | "PREWHERE" | "WINDOW") {
                         clause = u.clone();
+                    } else if u == "APPLY" {
+                        clause = "JOIN".into();
                     }
                 }
                 if u == "SELECT" {
@@ -531,6 +533,47 @@ fn clause_here(src: &str, before: &[Tok]) -> (String, Option<usize>) {
         }
     }
     (clause, select)
+}
+
+/// The joins a database knows, by their words.
+pub fn join_kinds(d: Dialect) -> Vec<&'static str> {
+    let mut v = vec!["JOIN", "LEFT JOIN", "INNER JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN", "LEFT OUTER JOIN", "RIGHT OUTER JOIN", "FULL OUTER JOIN", "NATURAL JOIN"];
+    match d {
+        Dialect::Oracle => v.extend(["CROSS APPLY", "OUTER APPLY"]),
+        Dialect::Postgres => v.extend(["LEFT JOIN LATERAL", "CROSS JOIN LATERAL", "JOIN LATERAL"]),
+        Dialect::ClickHouse => v.extend([
+            "GLOBAL JOIN", "GLOBAL LEFT JOIN", "GLOBAL INNER JOIN", "GLOBAL ANY LEFT JOIN", "GLOBAL ANY INNER JOIN", "ANY JOIN", "ANY LEFT JOIN", "ANY INNER JOIN", "ALL LEFT JOIN", "ALL INNER JOIN", "ASOF JOIN", "ASOF LEFT JOIN",
+            "LEFT SEMI JOIN", "RIGHT SEMI JOIN", "LEFT ANTI JOIN", "RIGHT ANTI JOIN", "ARRAY JOIN", "LEFT ARRAY JOIN", "PASTE JOIN",
+        ]),
+        _ => {}
+    }
+    v
+}
+
+/// A join's name begun ("from a cross |", "global any l|"): the rest of
+/// the names it may be.
+fn join_rest(src: &str, before: &[Tok], clause: &str, d: Dialect, case: Case) -> Vec<Item> {
+    if !matches!(clause, "FROM" | "JOIN" | "ON" | "USING") {
+        return Vec::new();
+    }
+    let up = |t: &Tok| t.text(src).to_ascii_uppercase();
+    let n = before.iter().rev().take_while(|t| t.kind == Tk::Keyword && super::join_word(&up(t))).count().min(3);
+    // (After a table, its alias or a bracket — not UNION ALL.)
+    if n == 0 || before.len() == n || !matches!(before[before.len() - n - 1].kind, Tk::Word | Tk::Quoted | Tk::Close) {
+        return Vec::new();
+    }
+    let typed: Vec<String> = before[before.len() - n..].iter().map(up).collect();
+    let join = crate::i18n::t("соединение", "join");
+    join_kinds(d)
+        .into_iter()
+        .filter_map(|j| {
+            let words: Vec<&str> = j.split(' ').collect();
+            (words.len() > n && words[..n].iter().zip(&typed).all(|(a, b)| a == b)).then(|| {
+                let rest = words[n..].join(" ");
+                Item { label: rest.clone(), insert: format!("{} ", case.apply(&rest)), kind: Kind::Clause, detail: format!("{join}: {j}") }
+            })
+        })
+        .collect()
 }
 
 /// The clauses that can come next where a query's clause has what it
@@ -585,6 +628,11 @@ fn next_clauses(src: &str, before: &[Tok], clause: &str, d: Dialect, case: Case)
     }
     let after = crate::i18n::t("следующее предложение", "next clause");
     let mut out = Vec::new();
+    // After a table: the joins too.
+    if here == 0 {
+        let join = crate::i18n::t("соединение", "join");
+        out.extend(join_kinds(d).into_iter().map(|j| Item { label: j.to_string(), insert: format!("{} ", case.apply(j)), kind: Kind::Clause, detail: join.into() }));
+    }
     for (k, c) in ORDER.iter().enumerate().skip(here + 1) {
         if had.contains(c) || (*c == "HAVING" && !had.contains(&"GROUP BY") && clause != "GROUP BY") {
             continue;
@@ -1377,7 +1425,7 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
             }
         }
         items.extend(rels.iter().filter(|r| r.schema.eq_ignore_ascii_case(q)).map(|r| Item { label: r.name.clone(), insert: quote(&r.name, d), kind: Kind::Table, detail: r.schema.clone() }));
-    } else if matches!(prev.as_str(), "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "TRUNCATE" | "DESCRIBE" | "DESC") || (prev == "," && before.iter().rev().find(|t| t.kind == Tk::Keyword).is_some_and(|t| t.text(&src[stmt.start..start]).eq_ignore_ascii_case("FROM"))) {
+    } else if matches!(prev.as_str(), "FROM" | "JOIN" | "APPLY" | "LATERAL" | "INTO" | "UPDATE" | "TABLE" | "TRUNCATE" | "DESCRIBE" | "DESC") || (prev == "," && before.iter().rev().find(|t| t.kind == Tk::Keyword).is_some_and(|t| t.text(&src[stmt.start..start]).eq_ignore_ascii_case("FROM"))) {
         let mut schemas: Vec<&str> = rels.iter().map(|r| r.schema.as_str()).collect();
         schemas.dedup();
         items.extend(ctes());
@@ -1389,6 +1437,7 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
         }
         if !prefix.is_empty() || forced {
             items.extend(next_clauses(&src[stmt.start..start], &before, &clause, d, case));
+            items.extend(join_rest(&src[stmt.start..start], &before, &clause, d, case));
         }
         for r in &refs {
             if let Some(rel) = look(r) {
@@ -1856,5 +1905,28 @@ mod clause_tests {
         assert_eq!(clauses("select a from users where x = 1 h"), 0);
         // In a subquery: its own clauses.
         assert_eq!(first("select * from (select a from users where id > 1 g", pg)[0], "GROUP BY");
+    }
+
+    #[test]
+    fn special_joins_hinted() {
+        let all = |src: &str, d| hints(src, src.len(), d, &[], &[], &[], Case::Upper, false, false).map(|h| h.items.iter().filter(|i| i.kind == Kind::Clause).map(|i| i.label.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        let ora = all("select * from a x c", Dialect::Oracle);
+        assert!(ora.contains(&"CROSS APPLY".to_string()) && ora.contains(&"CROSS JOIN".to_string()), "{ora:?}");
+        assert_eq!(all("select * from a x cross a", Dialect::Oracle), ["APPLY"]);
+        assert_eq!(all("select * from a x outer a", Dialect::Oracle), ["APPLY"]);
+        let ch = all("select * from a x global a", Dialect::ClickHouse);
+        assert!(ch.contains(&"ANY LEFT JOIN".to_string()), "{ch:?}");
+        let ch = all("select * from a x left a", Dialect::ClickHouse);
+        assert!(ch.contains(&"ARRAY JOIN".to_string()) && ch.contains(&"ANTI JOIN".to_string()), "{ch:?}");
+        assert!(all("select * from a x g", Dialect::ClickHouse).contains(&"GLOBAL JOIN".to_string()));
+        assert!(all("select * from a x a", Dialect::ClickHouse).contains(&"ASOF JOIN".to_string()));
+        // Not after UNION ALL, nor in PostgreSQL's.
+        assert!(all("select a from t union all l", Dialect::ClickHouse).iter().all(|l| !l.contains("JOIN")));
+        assert!(!all("select * from a x c", Dialect::Postgres).contains(&"CROSS APPLY".to_string()));
+        // CROSS APPLY's table: the tables offered.
+        let src = "select * from a x cross apply ";
+        let r = vec![Relation { schema: "s".into(), name: "orders".into(), cols: vec![], qualify: false, written: false }];
+        let h = hints(src, src.len(), Dialect::Oracle, &r, &[], &[], Case::Upper, true, false).unwrap();
+        assert!(h.items.iter().any(|i| i.kind == Kind::Table && i.label == "orders"));
     }
 }

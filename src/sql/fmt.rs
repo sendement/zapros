@@ -126,7 +126,9 @@ fn tokens(src: &str, d: Dialect) -> Vec<Tok> {
         if d == Dialect::ClickHouse && up == "DEFAULT" && ch_default_is_name(&out, j) {
             continue;
         }
-        let called = out.get(j + 1).is_some_and(|t| t.k == K::Open);
+        // (CROSS APPLY (…) is no call.)
+        let apply = up == "APPLY" && j > 0 && matches!(out[j - 1].s.to_uppercase().as_str(), "CROSS" | "OUTER");
+        let called = out.get(j + 1).is_some_and(|t| t.k == K::Open) && !apply;
         if called && (FUNCTIONS.contains(&up.as_str()) || super::functions(d).iter().any(|f| f.eq_ignore_ascii_case(&up))) {
             // ClickHouse's functions are case-sensitive: kept as written.
             let s = if d == Dialect::ClickHouse { out[j].s.clone() } else { up };
@@ -305,11 +307,20 @@ fn clause_at(nodes: &[Node], i: usize) -> Option<Vec<String>> {
         }
         "INSERT" if w(1) == Some("INTO") => vec![s, "INTO"],
         "DELETE" if w(1) == Some("FROM") => vec![s, "FROM"],
-        "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "NATURAL" => match (w(1), w(2)) {
-            (Some("JOIN"), _) => vec![s, "JOIN"],
-            (Some("OUTER"), Some("JOIN")) => vec![s, "OUTER", "JOIN"],
-            _ => return None,
-        },
+        // LEFT OUTER JOIN, GLOBAL ANY LEFT JOIN, LEFT ARRAY JOIN, ASOF JOIN,
+        // CROSS / OUTER APPLY…: the words before JOIN go along.
+        _ if super::join_word(s) => {
+            let mut k = 0;
+            while w(k).is_some_and(super::join_word) {
+                k += 1;
+            }
+            match w(k) {
+                Some("JOIN") => {}
+                Some("APPLY") if k == 1 && matches!(s, "CROSS" | "OUTER") => {}
+                _ => return None,
+            }
+            (0..=k).filter_map(w).collect()
+        }
         _ => return None,
     };
     Some(words.into_iter().map(String::from).collect())
@@ -619,7 +630,7 @@ fn statement(nodes: &[Node], base: usize, anchor: usize, out: &mut Out) {
                 let prev = if i > 0 { Some(&nodes[i - 1]) } else { None };
                 // CREATE … AS (query): two in from CREATE.
                 let create_as = clause.is_empty() && is_kw(nodes.first(), "CREATE") && is_kw(prev, "AS");
-                let opened_by_clause = fresh && (clause == "FROM" || clause.ends_with("JOIN") || clause == "WITH");
+                let opened_by_clause = fresh && (clause == "FROM" || clause.ends_with("JOIN") || clause.ends_with("APPLY") || clause == "WITH");
                 let as_in_with = clause == "WITH" && is_kw(prev, "AS");
                 let by_operator = matches!(prev, Some(Node::T(t)) if t.k == K::Op || (t.k == K::Keyword && matches!(t.s.as_str(), "IN" | "EXISTS" | "ANY" | "ALL" | "SOME" | "AS" | "NOT")));
                 if create_as {
@@ -1290,6 +1301,21 @@ mod tests {
         assert!(e.contains("USE default"), "{e}");
         let g = f("insert into t values (default)");
         assert!(g.contains("(DEFAULT)"), "{g}");
+    }
+
+    #[test]
+    fn special_joins() {
+        let f = |s: &str, d| format(s, d, Options::default());
+        let o = f("select * from a cross apply (select b.x from b where b.id = a.id) t outer apply f(a.id) g where a.y = 1", Dialect::Oracle);
+        println!("{o}");
+        assert!(o.lines().any(|l| l.trim_start().starts_with("CROSS APPLY (")) && o.lines().any(|l| l.trim_start() == "OUTER APPLY f(a.id) g"), "{o}");
+        let c = f("select * from a global left join b on a.id = b.id global any left join c using id left array join a.arr as x asof join d on a.t >= d.t left semi join e on e.id = a.id paste join p", Dialect::ClickHouse);
+        println!("{c}");
+        for want in ["GLOBAL LEFT JOIN b ON", "GLOBAL ANY LEFT JOIN c USING", "LEFT ARRAY JOIN a.arr AS x", "ASOF JOIN d ON", "LEFT SEMI JOIN e ON", "PASTE JOIN p"] {
+            assert!(c.lines().any(|l| l.trim_start().starts_with(want)), "{want}:\n{c}");
+        }
+        let p = f("select * from a left join lateral (select 1) l on true natural full outer join b", Dialect::Postgres);
+        assert!(p.contains("LEFT JOIN LATERAL (") && p.lines().any(|l| l.trim_start().starts_with("NATURAL FULL OUTER JOIN b")), "{p}");
     }
 
     fn fmt_pg(s: &str) -> String {

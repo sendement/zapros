@@ -16,7 +16,7 @@ pub enum Name {
 }
 
 /// Words naming a table (or a view, a CTE…) right after them.
-const BEFORE_TABLE: &[&str] = &["FROM", "JOIN", "UPDATE", "INTO", "TABLE", "VIEW", "ONLY", "LATERAL", "TRUNCATE", "DESCRIBE", "EXISTS"];
+const BEFORE_TABLE: &[&str] = &["FROM", "JOIN", "APPLY", "UPDATE", "INTO", "TABLE", "VIEW", "ONLY", "LATERAL", "TRUNCATE", "DESCRIBE", "EXISTS"];
 
 /// The names among `toks` (all of a text's tokens): their indexes and
 /// what they are. Quoted names, keywords and calls aren't among them.
@@ -49,7 +49,7 @@ pub fn classify(src: &str, toks: &[Tok]) -> Vec<(usize, Name)> {
             Tk::Keyword => {
                 let w = up(c);
                 let to = match w.as_str() {
-                    "FROM" | "JOIN" => "FROM",
+                    "FROM" | "JOIN" | "APPLY" => "FROM",
                     "WITH" => "WITH",
                     "SELECT" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "ON" | "USING" | "SET" | "VALUES" | "LIMIT" | "RETURNING" | "QUALIFY" | "PREWHERE" | "WINDOW" => "",
                     _ => clause.last().copied().unwrap_or(""),

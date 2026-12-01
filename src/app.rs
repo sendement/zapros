@@ -267,6 +267,10 @@ pub struct TabRt {
     pub col_orders: HashMap<String, Vec<usize>>,
     /// A notebook: the cell last edited, the Markdown cells being edited.
     pub cell_focus: Option<String>,
+    /// A notebook: the cell to scroll to (picked in its panel), the one at
+    /// the view's top.
+    pub nb_goto: Option<String>,
+    pub nb_seen: Option<String>,
     pub md_edit: std::collections::BTreeSet<String>,
     pub run: Option<Running>,
     /// How the last run went (a notebook cell's header shows it).
@@ -2288,11 +2292,14 @@ impl App {
         let k = self.settings.keys.clone();
         let (structure, spec, body) = ctx.input_mut(|i| (take(i, &k, Cmd::Outline), take(i, &k, Cmd::ShowSpec), take(i, &k, Cmd::ShowBody)));
         if structure {
-            // Shown: to its search; shown and searched: hidden.
-            if self.session.outline && ctx.memory(|m| m.has_focus(egui::Id::new("outline-filter"))) {
-                self.session.outline = false;
+            // Shown: to its search; shown and searched: hidden (a notebook's
+            // cells' panel, or the structure's).
+            let nb = self.tab().is_notebook();
+            let on = if nb { &mut self.session.nb_outline } else { &mut self.session.outline };
+            if *on && ctx.memory(|m| m.has_focus(egui::Id::new("outline-filter"))) {
+                *on = false;
             } else {
-                self.session.outline = true;
+                *on = true;
                 self.outline_focus = true;
             }
             self.touch();

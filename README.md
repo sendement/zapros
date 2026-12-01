@@ -185,7 +185,13 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   Light, One Dark, JetBrains Darcula, Monokai, Nord, Solarized Dark / Light,
   GitHub Dark / Light, Gruvbox, Catppuccin Mocha / Latte, Tokyo Night —
   window colours and the editor's palette together (Settings → Look); the
-  standard look follows the system or is set dark / light.
+  standard look follows the system or is set dark / light. A scheme can be
+  told to leave the code's colours alone.
+- **Code styles** (Settings → Colours): ready ones — every scheme's plus
+  Night Owl, Ayu Dark / Light, Rosé Pine / Dawn, Kanagawa, Material
+  Palenight, Everforest, Atom One Light, Xcode Light — and your own, saved
+  from the palette as it is (bold, italic, rainbow along), for the dark and
+  the light window apart.
 - **Aliases in their own colours** (Settings → Colours): a table's alias
   ("orders o", "(select …) t") and where it's used ("o.id"), a column's
   alias ("sum(x) AS total", "count(*) n") and where it's used (ORDER BY,
@@ -328,7 +334,13 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **ClickHouse**,
   procedures, types, subtypes, cursors, exceptions, constants, variables
   and initialization (both parts when split). A click goes there, a double
   click on a declaration goes to its body; the entity under the cursor is
-  lit; a search narrows it.
+  lit; a search narrows it. Beside a notebook it lists the cells (a
+  Markdown cell by its headings, a SQL one by its first line or comment):
+  a click scrolls to the cell, the one in view is lit.
+- **Joins of every kind** in hints, formatting and checks: `CROSS APPLY` /
+  `OUTER APPLY` (Oracle), `GLOBAL`, `ANY`, `ALL`, `ASOF`, `SEMI`, `ANTI`,
+  `ARRAY` and `PASTE JOIN` (ClickHouse), `JOIN LATERAL` (PostgreSQL) — laid
+  out and named like `LEFT JOIN`; "from t x cross a" offers the rest.
 - **Project files** in the same panel: a folder of `.sql` scripts.
 - **Static analysis while typing**: unclosed strings, comments and
   brackets, `CASE` without `END` — and in PL/SQL and PL/pgSQL bodies

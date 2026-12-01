@@ -19,10 +19,10 @@ const ALWAYS: &[&str] = &[
 /// Per database.
 fn own(d: Dialect) -> &'static [&'static str] {
     match d {
-        Dialect::ClickHouse => &["PREWHERE", "FINAL", "SAMPLE", "SETTINGS", "ENGINE", "GLOBAL", "ARRAY", "TTL", "OPTIMIZE", "SYSTEM", "SHOW", "DESCRIBE"],
+        Dialect::ClickHouse => &["PREWHERE", "FINAL", "SAMPLE", "SETTINGS", "ENGINE", "GLOBAL", "ARRAY", "ASOF", "SEMI", "ANTI", "PASTE", "TTL", "OPTIMIZE", "SYSTEM", "SHOW", "DESCRIBE"],
         Dialect::Oracle => &[
             "DECLARE", "BEGIN", "EXCEPTION", "LOOP", "EXIT", "ELSIF", "RETURN", "IS", "CURSOR", "OPEN", "FETCH", "CLOSE", "RAISE", "FOR", "WHILE", "IF", "MINUS", "CONNECT", "PRIOR", "BULK",
-            "COLLECT", "FORALL", "IMMEDIATE", "EXECUTE", "PRAGMA", "MERGE", "MATCHED",
+            "COLLECT", "FORALL", "IMMEDIATE", "EXECUTE", "PRAGMA", "MERGE", "MATCHED", "APPLY", "LATERAL",
         ],
         Dialect::Postgres => &["DECLARE", "BEGIN", "RETURNS", "RETURN", "LOOP", "EXIT", "ELSIF", "IF", "RAISE", "PERFORM", "EXECUTE", "FOR", "WHILE", "LATERAL", "CONFLICT", "DO", "NOTHING", "VACUUM", "ANALYZE"],
         _ => &["PRAGMA", "VACUUM", "CONFLICT", "DO", "NOTHING", "REPLACE"],
@@ -47,7 +47,7 @@ fn after(w: &str, prev: &str) -> bool {
 }
 
 /// What a `(` right after the word may follow (else it's a call).
-const BEFORE_BRACKET: &[&str] = &["IN", "EXISTS", "VALUES", "AS", "USING", "ON", "OVER", "NOT", "FROM", "JOIN", "WHERE", "AND", "OR", "SELECT", "THEN", "ELSE", "WHEN", "INTO", "ALL", "UNION"];
+const BEFORE_BRACKET: &[&str] = &["IN", "EXISTS", "VALUES", "AS", "USING", "ON", "OVER", "NOT", "FROM", "JOIN", "WHERE", "AND", "OR", "SELECT", "THEN", "ELSE", "WHEN", "INTO", "ALL", "UNION", "APPLY", "LATERAL"];
 
 /// The text was `text` with a delimiter just typed at `at` (the byte it's
 /// at): the word before it, to be put in `case` — (its range, its text).

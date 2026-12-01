@@ -25,7 +25,7 @@ fn clause_of(w: &str) -> Option<&'static str> {
     Some(match w {
         "SELECT" => "SELECT",
         "FROM" => "FROM",
-        "JOIN" => "JOIN",
+        "JOIN" | "APPLY" => "JOIN",
         "WHERE" | "PREWHERE" => "WHERE",
         "ON" | "USING" => "ON",
         "GROUP" => "GROUP",
