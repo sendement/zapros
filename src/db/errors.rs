@@ -40,6 +40,9 @@ pub struct Plain {
     pub at_end: bool,
     /// A cluster's server it came from (a shard, a replica): "ch-2:9000".
     pub host: Option<String>,
+    /// A table each shard was to JOIN by itself (no GLOBAL) and lacks: its
+    /// name, for that JOIN to be lit.
+    pub join_of: Option<String>,
 }
 
 impl Plain {
@@ -417,6 +420,7 @@ fn ch_remote(num: &str, body: &str) -> Option<Plain> {
         return None;
     };
     let mut p = ch(&inner)?;
+    let local_join = if ddl { None } else { local_join(&inner, &p) };
     // (The server's long advice after the first line left out.)
     if let Some(first) = p.text.lines().next().filter(|_| p.text.contains('\n')) {
         p.text = first.trim().to_string();
@@ -459,7 +463,54 @@ fn ch_remote(num: &str, body: &str) -> Option<Plain> {
         Some(h) => format!("{h}\n{hint}"),
         None => hint.to_string(),
     });
+    // A JOIN without GLOBAL in a distributed query: each shard joins the
+    // table itself, and this one hasn't got it (the others in the query
+    // went GLOBAL: sent from here).
+    if let Some((table, globals)) = local_join {
+        let short = last_part(&table);
+        p.text = format!("{} «{short}» {} {} — {}", t("Таблицы", "No table"), t("нет", ""), p.host.as_deref().map(|h| format!("{} {h}", t("на сервере", "on server"))).unwrap_or_default(), t("а JOIN к ней без GLOBAL выполняет каждый шард сам", "and its JOIN without GLOBAL is done by each shard itself")).replace("  ", " ");
+        let mut h = t_owned(
+            "Напишите GLOBAL JOIN: таблицу (результат правой части) сервер отправит на шарды сам. Или создайте её на всех шардах: CREATE TABLE … ON CLUSTER <кластер> (Replicated…, если данные должны совпадать)",
+            "Write GLOBAL JOIN: the server sends the table (the right side's result) to the shards itself. Or make it on every shard: CREATE TABLE … ON CLUSTER <cluster> (Replicated… if the data must be the same)",
+        );
+        if globals > 0 {
+            h += &format!("\n{} {globals} {}", t("Остальные JOIN в запросе уже GLOBAL:", "The query's other JOINs are GLOBAL already:"), t("шт.", "of them"));
+        }
+        p.hint = Some(h);
+        p.join_of = Some(short);
+        p.name = p.name.take().map(|(n, th)| (last_part(&n), th));
+    }
     Some(p)
+}
+
+/// The shard's statement in a remote error ("… in scope SELECT … FROM …
+/// ALL INNER JOIN default.t AS __table8 …"): the unknown table joined there
+/// without GLOBAL — (its name, how many GLOBAL JOINs the statement has).
+fn local_join(inner: &str, p: &Plain) -> Option<(String, usize)> {
+    if !p.code.as_deref().is_some_and(|c| c.ends_with("UNKNOWN_TABLE")) {
+        return None;
+    }
+    let (name, _) = p.name.as_ref()?;
+    let short = last_part(name);
+    let low = inner.to_lowercase();
+    let scope = &low[low.find(" in scope ").or_else(|| low.find("in scope"))?..];
+    let words: Vec<&str> = scope.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).collect();
+    let is_name = |w: &str| {
+        let w = w.trim_matches('`');
+        let w = w.rsplit('.').next().unwrap_or(w).trim_matches('`');
+        w.eq_ignore_ascii_case(&short)
+    };
+    let k = (1..words.len()).find(|&k| words[k - 1] == "join" && is_name(words[k]))?;
+    // The words of that join: GLOBAL among them, it's not this case.
+    let mut j = k - 1;
+    while j > 0 && (crate::sql::join_word(&words[j - 1].to_ascii_uppercase())) {
+        j -= 1;
+    }
+    if words[j..k].contains(&"global") {
+        return None;
+    }
+    let globals = (1..words.len()).filter(|&i| words[i] == "join" && words[..i].iter().rev().take(4).any(|w| *w == "global")).count();
+    Some((short, globals))
 }
 
 fn ch(raw: &str) -> Option<Plain> {
@@ -983,6 +1034,24 @@ pub fn place(sql: &str, at: Option<usize>, p: &Plain, d: Dialect) -> Option<Rang
         }
         None => Vec::new(),
     };
+    // A table each shard was to join itself: its JOIN, words and name.
+    if let Some(n) = &p.join_of {
+        let named = |k: usize| ident(sql, &toks[k]).is_some_and(|w| w.eq_ignore_ascii_case(n));
+        for k in (0..toks.len()).filter(|&k| up(k) == "JOIN") {
+            let mut e = k + 1;
+            // (schema.name)
+            if toks.get(e + 1).is_some_and(|t| t.kind == Tk::Dot) && toks.get(e + 2).is_some() {
+                e += 2;
+            }
+            if e < toks.len() && named(e) {
+                let mut a = k;
+                while a > 0 && crate::sql::join_word(&up(a - 1)) {
+                    a -= 1;
+                }
+                return Some(toks[a].start..toks[e].end);
+            }
+        }
+    }
     // IN / JOIN on a distributed table inside a distributed query: the
     // first one without GLOBAL (an IN with a subquery).
     if p.code.as_deref().is_some_and(|c| c.ends_with("DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED")) {
@@ -1575,6 +1644,27 @@ mod tests {
         let sql = "select id from orders union select id from customers";
         let (_, r) = understand("ERROR 1054 (42S22): Unknown column 'id' in 'field list'", Some(7), sql, &rels, Dialect::MySql);
         assert_eq!(r, Some(7..9));
+    }
+
+    /// A shard lacks a table the query JOINs without GLOBAL (the shard's
+    /// own statement shows the others went GLOBAL): said so, that JOIN lit.
+    #[test]
+    fn clickhouse_join_without_global() {
+        crate::i18n::set_ru(true);
+        let d = Dialect::ClickHouse;
+        let raw = "Code: 60. DB::Exception: Received from clickhouse-2-bigdata:9000. DB::Exception: Unknown table expression identifier 'default.call_credits' in scope SELECT 1 AS n, __table1.CALL_ID AS id, __table8.dcpl_dcpl_id AS discount_id FROM default.CALLS_ALL_local AS __table1 GLOBAL ALL INNER JOIN _data_1178_4332 AS __table2 ON __table2.subs_id = __table1.SUBS_SUBS_ID GLOBAL ALL LEFT JOIN _data_5660_9622 AS __table6 ON (__table6.clnt_clnt_id = __table2.clnt_clnt_id) ALL INNER JOIN default.call_credits AS __table8 ON __table8.clcr_id = __table1.CLCR_CLCR_ID WHERE (__table1.IN_BALANCE__USD > 0). (UNKNOWN_TABLE)";
+        let sql = "select 1 as n, c.CALL_ID as id, cc.dcpl_dcpl_id as discount_id\nfrom CALLS_ALL c\nglobal join subs s on s.subs_id = c.SUBS_SUBS_ID\nglobal left join clients k on k.clnt_clnt_id = s.clnt_clnt_id\njoin call_credits cc on cc.clcr_id = c.CLCR_CLCR_ID\nwhere c.IN_BALANCE__USD > 0\nunion all\nselect 2, 3, 4";
+        let (p, r) = understand(raw, None, sql, &[], d);
+        assert_eq!(p.text, "Таблицы «call_credits» нет на сервере clickhouse-2-bigdata:9000 — а JOIN к ней без GLOBAL выполняет каждый шард сам");
+        assert!(p.hint.as_deref().unwrap().starts_with("Напишите GLOBAL JOIN") && p.hint.as_deref().unwrap().contains("уже GLOBAL: 2"), "{:?}", p.hint);
+        assert_eq!(r.map(|r| &sql[r]), Some("join call_credits"));
+        // With its words and schema.
+        let sql2 = "select * from CALLS_ALL c global join s on 1 = 1 all inner join default.call_credits cc on cc.clcr_id = c.CLCR_CLCR_ID";
+        let (_, r) = understand(raw, None, sql2, &[], d);
+        assert_eq!(r.map(|r| &sql2[r]), Some("all inner join default.call_credits"));
+        // Joined GLOBAL already: the shard's missing table as before.
+        let g = raw.replace("ALL INNER JOIN default.call_credits", "GLOBAL ALL INNER JOIN default.call_credits");
+        assert!(explain(&g, d).join_of.is_none());
     }
 
     fn rels() -> Vec<super::super::Relation> {

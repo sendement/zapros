@@ -94,7 +94,9 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   CLUSTER`, `ALTER … ON CLUSTER … ADD COLUMN`), the Distributed table of
   the statement underlined for its shard's local one; shards out of reach
   (`skip_unavailable_shards`), an unknown cluster, `ON CLUSTER` failed on a
-  server or not done in time, IN / JOIN without GLOBAL (that IN lit),
+  server or not done in time, IN / JOIN without GLOBAL (that IN lit), a
+  table a shard lacks because its JOIN has no GLOBAL while the rest do
+  (the shard's own statement read; that JOIN lit, GLOBAL JOIN advised),
   inserts into Distributed with no sharding key, read-only replicas,
   Keeper, replica paths, macros. An unknown name is read in its context, whatever the server's
   words: a wrong alias before a dot ("no table or alias «x» in the
