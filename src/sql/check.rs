@@ -64,6 +64,18 @@ pub fn check(src: &str, d: Dialect, known: Option<&Known>) -> Vec<Issue> {
             out.push(Issue { range: t.start..t.end, sev: Sev::Error, msg: msg.into() });
         }
     }
+    // "*/" in the code: a comment put inside another ended it early (block
+    // comments don't nest here).
+    for w in toks.windows(2) {
+        if w[0].kind == Tk::Op && w[1].kind == Tk::Op && w[0].end == w[1].start && &src[w[0].start..w[1].end] == "*/" {
+            let msg = if d == Dialect::Postgres {
+                tr("*/ без /*", "*/ without /*").to_string()
+            } else {
+                tr("*/ без /* — вложенный комментарий закрыл внешний: закомментируйте через Alt+Shift+A, внутренние /* */ экранируются", "*/ without /*: an inner comment ended the outer one; comment with Alt+Shift+A, inner /* */ get escaped").to_string()
+            };
+            out.push(Issue { range: w[0].start..w[1].end, sev: Sev::Error, msg });
+        }
+    }
     for r in split(src, d, false) {
         let k = toks.partition_point(|t| t.start < r.start);
         let st: Vec<Tok> = toks[k..].iter().take_while(|t| t.end <= r.end).copied().collect();
@@ -407,6 +419,10 @@ mod tests {
         let p = "create procedure p(n int)\nbegin\n  declare i int default 0;\n  drop table if exists t;\n  if n > 0 then set i = if(n > 5, 5, n); end if;\n  while i > 0 do set i = i - 1; end while;\n  repeat set i = i + 1; until i > 3 end repeat;\n  l: loop leave l; end loop;\n  select case when i = 0 then 'a' else 'b' end, repeat('x', 2);\nend";
         assert!(errs(p, Dialect::MySql).is_empty(), "{:?}", errs(p, Dialect::MySql));
         assert!(!errs("create procedure p() begin while 1 do select 1; end", Dialect::MySql).is_empty());
+        // An inner comment ends the outer one: its "*/" left in the code.
+        let e = errs("/* select 1 /* note */ from t */\nselect 2", Dialect::Oracle);
+        assert!(e.iter().any(|(t, s)| t == "*/" && *s == Sev::Error), "{e:?}");
+        assert!(errs("/* a /* b */ c */ select 1", Dialect::Postgres).is_empty());
         let e = errs("select case when a then 1 from t", Dialect::Postgres);
         assert_eq!(e, vec![("case when a then 1 from t".into(), Sev::Error)]);
         assert!(errs("select case when a then 1 end, case b when 1 then 2 else 3 end from t", Dialect::Postgres).is_empty());

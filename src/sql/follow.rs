@@ -110,8 +110,14 @@ fn tables(src: &str, toks: &[Tok]) -> Vec<Named> {
 /// a UNION / INTERSECT / EXCEPT / MINUS in it, a part of its own. Per
 /// token its part, and per part the one around it.
 pub(super) fn scopes(src: &str, toks: &[Tok]) -> (Vec<usize>, Vec<usize>) {
-    let mut parent = vec![0usize];
-    let mut stack = vec![0usize];
+    scopes_from(src, toks, 0)
+}
+
+/// As `scopes`; `top` 1: the statement's top part is 1, inside an empty 0
+/// (so a top-level UNION's sides are siblings, neither around the other).
+fn scopes_from(src: &str, toks: &[Tok], top: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut parent = vec![0usize; top + 1];
+    let mut stack = vec![top];
     let mut of = Vec::with_capacity(toks.len());
     for t in toks {
         match t.kind {
@@ -156,6 +162,42 @@ pub fn sources(src: &str, d: Dialect) -> Vec<(String, String)> {
             a += 1;
         }
         if let Some(name) = toks.get(a).filter(|t| matches!(t.kind, Tk::Word | Tk::Quoted)).and_then(|t| ident(src, t)) {
+            out.push((name, String::new()));
+        }
+    }
+    out
+}
+
+/// The statement's tables seen from the place `at`: those of its own
+/// part (a UNION's side, a subquery) and of the parts around it — not a
+/// neighbouring UNION side's, not an inner subquery's. CTEs are seen
+/// everywhere.
+pub fn sources_at(src: &str, d: Dialect, at: usize) -> Vec<(String, String)> {
+    let toks: Vec<Tok> = lex::lex(src, d).into_iter().filter(|t| !t.trivia()).collect();
+    let (of, parent) = scopes_from(src, &toks, 1);
+    let Some(k) = toks.iter().position(|t| t.end > at) else { return sources(src, d) };
+    let mut chain = vec![of[k]];
+    while let Some(&c) = chain.last() {
+        if c == 0 {
+            break;
+        }
+        chain.push(parent[c]);
+    }
+    let seen = |i: usize| chain.contains(&of[i]);
+    let scope_at = |r: &Range<usize>| toks.iter().position(|t| t.start == r.start).map_or(0, |i| of[i]);
+    let mut out: Vec<(String, String)> = tables(src, &toks).into_iter().filter(|n| chain.contains(&scope_at(&n.at))).map(|n| (n.alias, n.table)).collect();
+    for (name, _) in ctes(src, &toks) {
+        out.push((name.clone(), name));
+    }
+    for k in 0..toks.len() {
+        if toks[k].kind != Tk::Close {
+            continue;
+        }
+        let mut a = k + 1;
+        if toks.get(a).is_some_and(|t| t.text(src).eq_ignore_ascii_case("as")) {
+            a += 1;
+        }
+        if let Some(name) = toks.get(a).filter(|t| matches!(t.kind, Tk::Word | Tk::Quoted)).filter(|_| seen(a)).and_then(|t| ident(src, t)) {
             out.push((name, String::new()));
         }
     }

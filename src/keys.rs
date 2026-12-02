@@ -21,6 +21,7 @@ pub enum Cmd {
     Save,
     Hints,
     Comment,
+    BlockComment,
     Duplicate,
     MoveUp,
     MoveDown,
@@ -50,7 +51,7 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 36] = [
+    pub const ALL: [Cmd; 37] = [
         Cmd::RunStatement,
         Cmd::RunScript,
         Cmd::Explain,
@@ -61,6 +62,7 @@ impl Cmd {
         Cmd::Save,
         Cmd::Hints,
         Cmd::Comment,
+        Cmd::BlockComment,
         Cmd::Duplicate,
         Cmd::MoveUp,
         Cmd::MoveDown,
@@ -101,6 +103,7 @@ impl Cmd {
             Cmd::Save => t("Сохранить файл", "Save the file"),
             Cmd::Hints => t("Подсказки", "Hints"),
             Cmd::Comment => t("Закомментировать строки", "Comment the lines"),
+            Cmd::BlockComment => t("Блочный комментарий /* */ (вложенные экранируются)", "Block comment /* */ (inner ones escaped)"),
             Cmd::Duplicate => t("Повторить строку", "Duplicate the line"),
             Cmd::MoveUp => t("Переместить строки вверх", "Move the lines up"),
             Cmd::MoveDown => t("Переместить строки вниз", "Move the lines down"),
@@ -134,7 +137,7 @@ impl Cmd {
     pub fn group(self) -> &'static str {
         match self {
             Cmd::RunStatement | Cmd::RunScript | Cmd::Explain | Cmd::Cancel | Cmd::Commit | Cmd::Rollback => t("Выполнение", "Running"),
-            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
+            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
             Cmd::NextCell | Cmd::PrevCell | Cmd::NewCell => t("Блокнот", "Notebook"),
             Cmd::Commands | Cmd::NextArea | Cmd::PrevArea | Cmd::FocusTree | Cmd::FocusResults | Cmd::Menu => t("Навигация", "Navigation"),
             _ => t("Окно и вкладки", "Window and tabs"),
@@ -158,6 +161,7 @@ impl Cmd {
             Cmd::Save => vec![c(Key::S)],
             Cmd::Hints => vec![c(Key::Space)],
             Cmd::Comment => vec![c(Key::Slash)],
+            Cmd::BlockComment => vec![Chord::new(Modifiers::ALT | Modifiers::SHIFT, Key::A), cs(Key::Slash)],
             Cmd::Duplicate => vec![c(Key::D)],
             Cmd::MoveUp => vec![Chord::new(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp)],
             Cmd::MoveDown => vec![Chord::new(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown)],
@@ -244,7 +248,15 @@ pub fn chords(map: &Keymap, c: Cmd) -> Vec<Chord> {
 pub fn take(i: &mut egui::InputState, map: &Keymap, c: Cmd) -> bool {
     let ch = chords(map, c);
     let at = i.events.iter().position(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if ch.iter().any(|x| x.fits(*key, *modifiers))));
-    at.map(|k| i.events.remove(k)).is_some()
+    let Some(k) = at else { return false };
+    let e = i.events.remove(k);
+    // With Alt (no Ctrl) the system types the letter too: it goes with it.
+    if let egui::Event::Key { modifiers, .. } = e {
+        if modifiers.alt && !modifiers.ctrl && !modifiers.command && matches!(i.events.get(k), Some(egui::Event::Text(_))) {
+            i.events.remove(k);
+        }
+    }
+    true
 }
 
 /// Its keys as shown ("Ctrl+Enter / F5"; "" — none).

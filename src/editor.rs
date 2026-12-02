@@ -1157,6 +1157,82 @@ fn toggle_comment(text: &mut String, a: usize, b: usize) -> (usize, usize) {
     (s, s + joined.len())
 }
 
+/// Text going into /* … */: each "/*" and "*/" in it gets one more "\"
+/// between its two characters ("*/" → "*\/", "*\/" → "*\\/"), so none
+/// ends the outer comment (nor opens one inside it, where comments nest);
+/// `unescape_ends` takes one off. Commented twice, undone twice: as it was.
+pub fn escape_ends(s: &str) -> String {
+    shift_ends(s, true)
+}
+
+pub fn unescape_ends(s: &str) -> String {
+    shift_ends(s, false)
+}
+
+fn shift_ends(s: &str, more: bool) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0;
+    let mut from = 0;
+    while i < b.len() {
+        let pair = match b[i] {
+            b'/' => b'*',
+            b'*' => b'/',
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let mut j = i + 1;
+        while j < b.len() && b[j] == b'\\' {
+            j += 1;
+        }
+        let k = j - i - 1;
+        if j < b.len() && b[j] == pair && (more || k > 0) {
+            out.push_str(&s[from..=i]);
+            let k = if more { k + 1 } else { k - 1 };
+            out.extend(std::iter::repeat_n('\\', k));
+            // (The second character may start a pair of its own: "*/*".)
+            from = j;
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&s[from..]);
+    out
+}
+
+/// /* … */ round the picked text (or the line's, nothing picked), the
+/// comments in it escaped; inside a block comment already: it's taken off,
+/// its inner ones as they were. Returns the text's new range.
+fn toggle_block(text: &mut String, a: usize, b: usize, d: Dialect) -> (usize, usize) {
+    let toks = crate::sql::lex::lex(text, d);
+    let inside = toks.iter().find(|t| t.kind == crate::sql::lex::Tk::BlockComment && t.start <= a && b <= t.end);
+    if let Some(t) = inside {
+        let end = if t.open { t.end } else { t.end - 2 };
+        let body = &text[t.start + 2..end];
+        // (The space put before "*/" after a "/", see below.)
+        let body = if !t.open && body.ends_with("/ ") { &body[..body.len() - 1] } else { body };
+        let inner = unescape_ends(body);
+        text.replace_range(t.start..t.end, &inner);
+        return (t.start, t.start + inner.len());
+    }
+    let (s, e) = if a == b {
+        let (s, e) = lines_of(text, a, b);
+        (s + indent_of(&text[s..e]).len(), e)
+    } else {
+        (a, b)
+    };
+    // A "/" right before the closing "*/" would make "/*" of them (which
+    // opens a comment inside where comments nest): a space between.
+    let body = escape_ends(&text[s..e]);
+    let gap = if body.ends_with('/') { " " } else { "" };
+    let wrapped = format!("/*{body}{gap}*/");
+    text.replace_range(s..e, &wrapped);
+    (s, s + wrapped.len())
+}
+
 fn shift_lines(text: &mut String, a: usize, b: usize, tab: usize, out: bool) -> (usize, usize) {
     let (s, e) = lines_of(text, a, b);
     let pad = " ".repeat(tab);
@@ -1387,6 +1463,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                         st.ghost = None;
                     }
                 }
+            }
+            if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::BlockComment) {
+                let (s, e) = toggle_block(text, a, b, cx.dialect);
+                new_sel = Some((e, s));
+                out.changed = true;
             }
             if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Comment) {
                 let (s, e) = toggle_comment(text, a, b);
@@ -2158,6 +2239,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             set_cursor(&ctx, id, text, e, s);
             out.changed = true;
         }
+        if item(ui, tr("Блочный комментарий /* */", "Block comment /* */"), &crate::keys::label(&cx.settings.keys, crate::keys::Cmd::BlockComment), true) {
+            let (s, e) = toggle_block(text, a, b, cx.dialect);
+            set_cursor(&ctx, id, text, e, s);
+            out.changed = true;
+        }
         if item(ui, tr("Дублировать строку", "Duplicate line"), "Ctrl+D", true) {
             let (s, e) = lines_of(text, a, b);
             let block = text[s..e].to_string();
@@ -2314,6 +2400,38 @@ pub fn selection(st: &EditorState) -> Option<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn block_comment_round_trip() {
+        use crate::sql::lex::{Tk, lex};
+        for x in ["a */ b", "/* c */", "*/*", "x *\\/ y", "/\\\\* z", "plain", "a / b * c"] {
+            assert_eq!(unescape_ends(&escape_ends(x)), x, "{x}");
+            assert_eq!(unescape_ends(&unescape_ends(&escape_ends(&escape_ends(x)))), x, "{x}");
+        }
+        assert_eq!(escape_ends("/* c */"), "/\\* c *\\/");
+        // Wrapped: one comment however many inside, in each dialect; and back.
+        let src = "select 1 /* one */,\n  2 -- two\nfrom t /* three */";
+        for d in [Dialect::Oracle, Dialect::Postgres, Dialect::MySql, Dialect::ClickHouse, Dialect::Sqlite] {
+            let mut t = src.to_string();
+            let (s, e) = toggle_block(&mut t, 0, src.len(), d);
+            assert_eq!((s, e), (0, t.len()));
+            let toks: Vec<_> = lex(&t, d).into_iter().filter(|x| x.kind != Tk::Space).collect();
+            assert_eq!(toks.len(), 1, "{d:?}: {t}");
+            assert_eq!(toks[0].kind, Tk::BlockComment);
+            // Twice over, then undone twice from a caret inside.
+            let n = t.len();
+            let (s2, e2) = toggle_block(&mut t, 0, n, d);
+            assert_eq!((s2, e2), (0, t.len()));
+            toggle_block(&mut t, 5, 5, d);
+            toggle_block(&mut t, 5, 5, d);
+            assert_eq!(t, src, "{d:?}");
+        }
+        // Nothing picked: the line, past its indent.
+        let mut t = "select 1;\n    where x = 1\n".to_string();
+        toggle_block(&mut t, 14, 14, Dialect::Oracle);
+        assert_eq!(t, "select 1;\n    /*where x = 1*/\n");
+    }
+
     use super::*;
 
     #[test]

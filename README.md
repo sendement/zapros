@@ -84,6 +84,10 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   about lit red in the code the way a pick is, its line faintly red to the
   edge (the server's position, or where the name is — a table where tables
   go, a column where columns do, never in a comment or a string).
+  A name used in several parts of a statement (a UNION's sides,
+  subqueries) is read with the tables of its own part: the lower side's
+  table and alias are named, not the upper's, and when the server gives no
+  place (or the first name it finds) the part whose tables lack it is lit.
   ClickHouse clusters: which shard or replica it came from ("no table
   «orders_local» on server ch-2:9000", a column one shard lacks, types
   that differ, a user a shard doesn't let in) with what to do (`ON
@@ -609,6 +613,7 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 | Ctrl+Shift+F | format |
 | Ctrl+Space | hints |
 | Ctrl+/ · Ctrl+D | comment lines · duplicate line |
+| Alt+Shift+A · Ctrl+Shift+/ | block comment `/* */` round the pick (or the line); the `/* */` inside escaped (`/\*`, `*\/`, one more `\` each time), so they don't end it; inside a block comment: taken off, the inner ones as they were. A stray `*/` an inner comment left is marked |
 | Alt+Shift+↑ · Alt+Shift+↓ | move lines up · down |
 | Ctrl+B | side panel |
 | Ctrl+T · Ctrl+W · Ctrl+Tab | new · close · next tab |

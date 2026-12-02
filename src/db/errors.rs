@@ -1094,6 +1094,13 @@ fn distance(a: &str, b: &str) -> usize {
 pub fn understand(raw: &str, at: Option<usize>, sql: &str, rels: &[super::Relation], d: Dialect) -> (Plain, Option<Range<usize>>) {
     let mut p = explain(raw, d);
     let mut r = place(sql, at, &p, d);
+    // The same name more than once (a UNION's sides, subqueries): where the
+    // tables it's seen with lack it, not where they have it.
+    if p.unknown && !rels.is_empty() {
+        if let Some(nr) = r.clone().and_then(|rr| where_missing(sql, rr, rels, d)) {
+            r = Some(nr);
+        }
+    }
     if p.unknown {
         if let Some(rr) = r.clone() {
             if let Some(nr) = in_context(&mut p, rr, sql, rels, d) {
@@ -1115,6 +1122,46 @@ pub fn understand(raw: &str, at: Option<usize>, sql: &str, rels: &[super::Relati
         }
     }
     (p, r)
+}
+
+/// Of a column name's places in `sql` (the one at `r` first), one where
+/// it's surely missing, when at `r` it surely isn't.
+fn where_missing(sql: &str, r: Range<usize>, rels: &[super::Relation], d: Dialect) -> Option<Range<usize>> {
+    let toks: Vec<Tok> = lex::lex(sql, d).into_iter().filter(|t| !t.trivia()).collect();
+    let k0 = toks.iter().position(|t| t.start <= r.start && r.start < t.end)?;
+    let dotted_r = sql[r.clone()].contains('.');
+    // The member's token (r may start at its qualifier).
+    let m0 = if dotted_r && toks.get(k0 + 1).is_some_and(|t| t.kind == Tk::Dot) { k0 + 2 } else { k0 };
+    let name = ident(sql, toks.get(m0)?)?;
+    let qual = |k: usize| (k >= 2 && toks[k - 1].kind == Tk::Dot).then(|| ident(sql, &toks[k - 2])).flatten();
+    let up = |k: usize| toks.get(k).map(|t| t.text(sql).to_ascii_uppercase()).unwrap_or_default();
+    // Some(true): its tables there have it; Some(false): none has it.
+    let has = |k: usize| -> Option<bool> {
+        let srcs = crate::sql::follow::sources_at(sql, d, toks[k].start);
+        match qual(k) {
+            Some(q) => {
+                let (_, tb) = srcs.iter().find(|(a, _)| eq(a, &q))?;
+                cols_of(rels, tb).filter(|_| !tb.is_empty()).map(|c| c.iter().any(|c| eq(c, &name)))
+            }
+            None => {
+                let known: Vec<Vec<&str>> = srcs.iter().map(|(_, tb)| cols_of(rels, tb).filter(|_| !tb.is_empty())).collect::<Option<_>>()?;
+                (!known.is_empty()).then(|| known.iter().any(|c| c.iter().any(|c| eq(c, &name))))
+            }
+        }
+    };
+    if has(m0) != Some(true) {
+        return None;
+    }
+    let want_q = qual(m0);
+    let k = (0..toks.len()).find(|&k| {
+        k != m0
+            && ident(sql, &toks[k]).is_some_and(|w| eq(&w, &name))
+            && !toks.get(k + 1).is_some_and(|t| matches!(t.kind, Tk::Open | Tk::Dot))
+            && !matches!(up(k.wrapping_sub(1)).as_str(), "FROM" | "JOIN" | "INTO" | "UPDATE" | "AS")
+            && qual(k).is_some() == want_q.is_some()
+            && has(k) == Some(false)
+    })?;
+    Some(if dotted_r && qual(k).is_some() { toks[k - 2].start..toks[k].end } else { toks[k].start..toks[k].end })
 }
 
 fn eq(a: &str, b: &str) -> bool {
@@ -1162,7 +1209,8 @@ fn in_context(p: &mut Plain, r: Range<usize>, sql: &str, rels: &[super::Relation
     let span = |i: usize| toks[i].start..toks[i].end;
     let call = is(m + 1, Tk::Open);
     let before = first.checked_sub(1).map(|i| toks[i].text(sql).to_ascii_uppercase()).unwrap_or_default();
-    let srcs = crate::sql::follow::sources(sql, d);
+    // (The tables its own part sees: a UNION's other side has its own.)
+    let srcs = crate::sql::follow::sources_at(sql, d, toks[first].start);
     let plsql = toks.iter().any(|t| matches!(t.text(sql).to_ascii_uppercase().as_str(), "BEGIN" | "DECLARE"));
     let set = |p: &mut Plain, text: String, meant: Vec<String>, hint: Option<String>| {
         p.text = text;
@@ -1283,7 +1331,14 @@ fn in_context(p: &mut Plain, r: Range<usize>, sql: &str, rels: &[super::Relation
     } else if meant.is_empty() {
         // The column is in a table the statement doesn't name.
         if let Some(x) = rels.iter().find(|x| x.cols.iter().any(|c| eq(&c.0, &name)) && !srcs.iter().any(|(_, tb)| eq(tb, &x.name))) {
-            hint = Some(format!("{} «{}» — {}", t("Такое поле есть в таблице", "Table"), x.name, t("её нет в запросе", "has it, but it's not in the statement")));
+            // In the statement, but in another part of it (a UNION's other
+            // side, a subquery).
+            let elsewhere = crate::sql::follow::sources(sql, d).iter().any(|(_, tb)| eq(tb, &x.name));
+            hint = Some(if elsewhere {
+                format!("{} «{}» — {}", t("Такое поле есть у таблицы", "Table"), x.name, t("но она в другой части запроса (UNION, подзапрос)", "has it, but in another part of the statement (UNION, a subquery)"))
+            } else {
+                format!("{} «{}» — {}", t("Такое поле есть в таблице", "Table"), x.name, t("её нет в запросе", "has it, but it's not in the statement"))
+            });
         }
     }
     set(p, msg("Нет такого поля «{}»", "No column «{}»", &name), meant, hint);
@@ -1483,6 +1538,43 @@ mod tests {
         let cols: Vec<String> = ["id", "customer_id", "total", "created_at"].map(String::from).to_vec();
         assert_eq!(alike("customer", &cols), vec!["customer_id".to_string()]);
         assert_eq!(alike("created", &cols), vec!["created_at".to_string()]);
+    }
+
+    /// A UNION's lower side lacks the column: that side is named and lit,
+    /// not the upper one (whatever place the server gave, or none).
+    #[test]
+    fn union_side_with_the_error() {
+        crate::i18n::set_ru(true);
+        let rels = rels();
+        let second = |sql: &str, w: &str| {
+            let a = sql.rfind(w).unwrap();
+            a..a + w.len()
+        };
+        let sql = "select t.id, t.total from orders t\nunion all\nselect t.id, t.total from customers t";
+        let at = sql.rfind("t.total").unwrap();
+        let (p, r) = understand("42703: column t.total does not exist", Some(at), sql, &rels, Dialect::Postgres);
+        assert_eq!(p.sentence(), "У таблицы «customers» (t) нет поля «total»");
+        assert_eq!(r, Some(second(sql, "total")));
+        // No place given: the first «total» would be the upper one.
+        let sql = "select o.id, o.note from orders o union all select o.id, o.note from customers o";
+        let (p, r) = understand("no such column: o.note", None, sql, &rels, Dialect::Sqlite);
+        assert_eq!(p.sentence(), "У таблицы «customers» (o) нет поля «note»");
+        assert_eq!(r, Some(second(sql, "note")));
+        // MySQL points at the first name it finds.
+        let sql = "select id, total from orders union all select id, total from customers";
+        let (p, r) = understand("ERROR 1054 (42S22): Unknown column 'total' in 'field list'", Some(11), sql, &rels, Dialect::MySql);
+        assert_eq!(p.sentence(), "Нет такого поля «total»");
+        assert_eq!(p.hint.as_deref(), Some("Такое поле есть у таблицы «orders» — но она в другой части запроса (UNION, подзапрос)"));
+        assert_eq!(r, Some(second(sql, "total")));
+        // A subquery's table isn't seen outside it.
+        let sql = "select x.amount from (select p.amount from payments p) x join orders o on o.id = x.amount where o.amount > 1";
+        let (p, r) = understand("42703: column o.amount does not exist", Some(sql.rfind("o.amount").unwrap()), sql, &rels, Dialect::Postgres);
+        assert_eq!(p.text, "У таблицы «orders» (o) нет поля «amount»");
+        assert_eq!(r, Some(second(sql, "amount")));
+        // Both sides fine where the server says: left as it is.
+        let sql = "select id from orders union select id from customers";
+        let (_, r) = understand("ERROR 1054 (42S22): Unknown column 'id' in 'field list'", Some(7), sql, &rels, Dialect::MySql);
+        assert_eq!(r, Some(7..9));
     }
 
     fn rels() -> Vec<super::super::Relation> {

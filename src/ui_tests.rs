@@ -139,6 +139,29 @@ fn focus_editor(h: &mut Harness<'static, App>, at: usize) {
     h.step();
 }
 
+/// Alt+Shift+A: the line in /* */ with its own comments escaped (the
+/// letter the system types with Alt left out); again: as it was.
+#[test]
+fn block_comment_by_keys() {
+    let src = "select 1 /* one */ from t;\n";
+    let (mut h, _g) = harness("blockc", src, false);
+    focus_editor(&mut h, 3);
+    let alt_shift = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+    let press = |h: &mut Harness<'static, App>| {
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: alt_shift });
+        h.input_mut().events.push(egui::Event::Text("A".into()));
+        h.step();
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: false, repeat: false, modifiers: alt_shift });
+        h.step();
+    };
+    press(&mut h);
+    assert_eq!(h.state().tab().text, "/*select 1 /\\* one *\\/ from t;*/\n");
+    assert!(crate::sql::check::check(&h.state().tab().text, crate::sql::Dialect::Sqlite, None).is_empty());
+    focus_editor(&mut h, 5);
+    press(&mut h);
+    assert_eq!(h.state().tab().text, src);
+}
+
 #[test]
 fn runs_a_statement_and_marks_problems() {
     let (mut h, _g) = harness("run", SCRIPT, false);
