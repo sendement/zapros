@@ -149,6 +149,11 @@ pub struct State {
     pub auto: (u64, Vec<AutoLink>),
     /// The links' ways, found bit by bit (a big schema's take seconds).
     ways: Ways,
+    /// When columns and keys were last looked for: on which board, how
+    /// many items it had.
+    filled: Option<(std::time::Instant, (String, usize))>,
+    /// A board whose view changed: saved at that time.
+    view_save: Option<(String, std::time::Instant)>,
 }
 
 /// Links' ways kept: each with where things stood when it was found.
@@ -174,6 +179,9 @@ struct Way {
     full: bool,
 }
 
+/// The farthest out a board goes (a schema of thousands seen whole).
+const MIN_ZOOM: f32 = 0.02;
+
 /// Time each frame may spend finding links' ways.
 const ROUTE_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
@@ -197,6 +205,10 @@ impl Ways {
     /// The link's way: kept while still true; else found now if `until`
     /// leaves time; else the kept one if its ends stand; else a quick one.
     fn get(&mut self, b: &Board, key: &str, l: &Link, geo: u64, until: Option<std::time::Instant>) -> Option<Vec<Pos2>> {
+        // (Nothing moved since it was found: its ends neither.)
+        if let Some(w) = self.map.get(key).filter(|w| w.geo == geo && w.full) {
+            return Some(w.path.clone());
+        }
         let ends = ends_key(b.link_ends(l)?);
         if let Some(w) = self.map.get(key).filter(|w| w.ends == ends && w.geo == geo && w.full) {
             return Some(w.path.clone());
@@ -214,6 +226,16 @@ impl Ways {
         let path = b.link_path_quick(l)?;
         self.map.insert(key.to_string(), Way { geo, ends, path: path.clone(), full: false });
         Some(path)
+    }
+
+    /// The board rect the link may take: its found way's while nothing
+    /// moved, else round its ends.
+    fn span(&self, b: &Board, key: &str, l: &Link, geo: u64) -> Option<Rect> {
+        if let Some(w) = self.map.get(key).filter(|w| w.geo == geo && w.full) {
+            return Some(Rect::from_points(&w.path));
+        }
+        let ((ra, _), (rb, _)) = b.link_ends(l)?;
+        Some(ra.union(rb).expand(360.0))
     }
 
     /// A point's distance from the link's way (as drawn; nothing routed).
@@ -240,7 +262,7 @@ pub enum Win {
 
 impl Default for State {
     fn default() -> Self {
-        Self { tool: Tool::Select, color: crate::config::COLORS[0], width: 3.0, line: LineStyle::default(), sel: Vec::new(), sel_link: None, sub: None, edit: None, edit_fresh: 0, gesture: Gesture::None, focus_prop: 0, find: String::new(), lib: true, win: None, menu: None, menu_auto: None, menu_field: None, auto: (0, Vec::new()), ways: Ways::default() }
+        Self { tool: Tool::Select, color: crate::config::COLORS[0], width: 3.0, line: LineStyle::default(), sel: Vec::new(), sel_link: None, sub: None, edit: None, edit_fresh: 0, gesture: Gesture::None, focus_prop: 0, find: String::new(), lib: true, win: None, menu: None, menu_auto: None, menu_field: None, auto: (0, Vec::new()), ways: Ways::default(), filled: None, view_save: None }
     }
 }
 
@@ -310,8 +332,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
     open.board.fit_heights();
     // A step when nothing's held or typed.
     let busy = !matches!(app.board_ui.gesture, Gesture::None) || ui.ctx().memory(|m| m.focused()).is_some_and(|f| ui.ctx().read_response(f).is_some_and(|r| r.changed()) || ui.input(|i| i.pointer.any_down()));
+    // Saved: a change at once; the view (panned, zoomed: each frame of
+    // it) once it rests a second — a big board takes a while to write.
     if !busy && open.commit() {
-        let _ = board::save(&open.board);
+        if open.view_only {
+            app.board_ui.view_save = Some((open.board.id.clone(), std::time::Instant::now() + std::time::Duration::from_secs(1)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(1100));
+        } else {
+            app.board_ui.view_save = None;
+            let _ = board::save(&open.board);
+        }
+    }
+    if let Some((bid, at)) = &app.board_ui.view_save {
+        if *bid != open.board.id || std::time::Instant::now() >= *at {
+            if *bid == open.board.id {
+                let _ = board::save(&open.board);
+            } else if let Some(o) = app.boards.open.get(bid) {
+                let _ = board::save(&o.board);
+            }
+            app.board_ui.view_save = None;
+        }
     }
     app.boards.open.insert(id.to_string(), open);
 }
@@ -363,7 +403,8 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
             }
             if resp.on_hover_text(t("Цвет", "Colour")).clicked() {
                 st.color = *c;
-                for it in open.board.items.iter_mut().filter(|i| st.sel.contains(&i.id)) {
+                let picked: std::collections::HashSet<u64> = st.sel.iter().copied().collect();
+                for it in open.board.items.iter_mut().filter(|i| picked.contains(&i.id)) {
                     it.color = *c;
                 }
                 if let Some(l) = open.board.links.iter_mut().find(|l| Some(l.id) == st.sel_link) {
@@ -420,7 +461,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
             }
             ui.label(format!("{:.0}%", open.board.zoom * 100.0));
             if ui.button("−").on_hover_text(t("Мельче", "Zoom out")).clicked() {
-                open.board.zoom = (open.board.zoom / 1.25).max(0.2);
+                open.board.zoom = (open.board.zoom / 1.25).max(MIN_ZOOM);
             }
         });
     });
@@ -543,16 +584,31 @@ fn styled_line(p: &egui::Painter, pts: &[Pos2], s: Stroke, style: &LineStyle, z:
     if pts.len() < 2 {
         return;
     }
-    match style.dash {
+    // (Far out: dashes and dots too fine to tell — and thousands of them
+    // slow — a fainter solid line.)
+    let dash = if z < 0.35 { Dash::Solid } else { style.dash };
+    let s = if z < 0.35 && style.dash != Dash::Solid { Stroke::new(s.width, s.color.gamma_multiply(0.6)) } else { s };
+    // (A whole schema of thousands in view: the lines faint, the tables seen.)
+    let s = if z < 0.1 { Stroke::new(s.width.min(1.0), s.color.gamma_multiply(0.35)) } else { s };
+    match dash {
         Dash::Solid => {
             p.add(egui::Shape::line(pts.to_vec(), s));
         }
+        // (Only what's on the screen cut into dashes: a long way across a
+        // big board would make thousands.)
         Dash::Dashed => {
-            p.extend(egui::Shape::dashed_line(pts, s, (8.0 * z).max(3.0), (5.0 * z).max(2.0)));
+            for run in visible_runs(pts, p.clip_rect().expand(8.0)) {
+                p.extend(egui::Shape::dashed_line(&run, s, (8.0 * z).max(3.0), (5.0 * z).max(2.0)));
+            }
         }
         Dash::Dotted => {
-            p.extend(egui::Shape::dotted_line(pts, s.color, (s.width * 2.6).max(3.0), (s.width * 0.75).max(0.8)));
+            for run in visible_runs(pts, p.clip_rect().expand(8.0)) {
+                p.extend(egui::Shape::dotted_line(&run, s.color, (s.width * 2.6).max(3.0), (s.width * 0.75).max(0.8)));
+            }
         }
+    }
+    if z < 0.2 {
+        return;
     }
     let size = (3.0 + s.width * 1.6).clamp(3.0, 12.0);
     let n = pts.len();
@@ -562,6 +618,61 @@ fn styled_line(p: &egui::Painter, pts: &[Pos2], s: Stroke, style: &LineStyle, z:
     if style.start {
         head(p, pts[1], pts[0], s.color, size);
     }
+}
+
+/// The parts of a line inside `r` (each a run of points, its ends cut at
+/// the edge).
+fn visible_runs(pts: &[Pos2], r: Rect) -> Vec<Vec<Pos2>> {
+    let mut out: Vec<Vec<Pos2>> = Vec::new();
+    let mut run: Vec<Pos2> = Vec::new();
+    for w in pts.windows(2) {
+        match clip_segment(w[0], w[1], r) {
+            Some((a, b)) => {
+                if run.last() != Some(&a) {
+                    if run.len() > 1 {
+                        out.push(std::mem::take(&mut run));
+                    }
+                    run.clear();
+                    run.push(a);
+                }
+                run.push(b);
+            }
+            None => {
+                if run.len() > 1 {
+                    out.push(std::mem::take(&mut run));
+                }
+                run.clear();
+            }
+        }
+    }
+    if run.len() > 1 {
+        out.push(run);
+    }
+    out
+}
+
+/// A segment cut to the rect (Liang–Barsky); None: wholly outside.
+fn clip_segment(a: Pos2, b: Pos2, r: Rect) -> Option<(Pos2, Pos2)> {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, q) in [(-d.x, a.x - r.min.x), (d.x, r.max.x - a.x), (-d.y, a.y - r.min.y), (d.y, r.max.y - a.y)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((if t0 > 0.0 { a + d * t0 } else { a }, if t1 < 1.0 { a + d * t1 } else { b }))
 }
 
 /// "Add": a script, a notebook or a workspace from the tabs, an object of
@@ -1072,7 +1183,7 @@ pub fn add_object(app: &mut App, b: &mut Board, d: &board::Drop, at: Pos2, exact
 }
 
 /// Most tables put on at once.
-const SCHEMA_MAX: usize = 600;
+const SCHEMA_MAX: usize = 10_000;
 /// Tables wider than this: only their keys, links and first fields shown
 /// (the rest folded into the tail).
 const WIDE_TABLE: usize = 15;
@@ -1125,6 +1236,7 @@ pub fn add_schema(app: &mut App, b: &mut Board, conn: &str, schema: Option<&str>
         let p = if sqlite { vec![folder.to_string()] } else { vec![s.to_string(), folder.to_string()] };
         matches!(app.tree.get(&(conn.to_string(), p)), Some(crate::app::Node::Ready(v)) if v.iter().any(|o| o.name == name))
     };
+    let book = KeyBook::of(app, conn);
     let mut schemas: Vec<String> = Vec::new();
     for r in &rels {
         if !schemas.contains(&r.schema) {
@@ -1150,7 +1262,7 @@ pub fn add_schema(app: &mut App, b: &mut Board, conn: &str, schema: Option<&str>
                 _ => "tables",
             };
             let path = if sqlite { vec![folder.to_string(), r.name.clone()] } else { vec![sch.clone(), folder.to_string(), r.name.clone()] };
-            let (keys, keys_seen) = keys_of(app, conn, &path, &r.name);
+            let (keys, keys_seen) = book.get(&path, &r.name);
             let kind = Kind::Object { conn: conn.to_string(), path, obj, name: r.name.clone(), cols: r.cols.clone(), note: String::new(), keys, keys_seen };
             tb.add(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 100.0)), [0, 0, 0], kind);
         }
@@ -1167,7 +1279,8 @@ pub fn add_schema(app: &mut App, b: &mut Board, conn: &str, schema: Option<&str>
             }
         }
         tb.fit_heights();
-        let index = |id: u64| ids.iter().position(|x| *x == id).unwrap_or(0);
+        let at: std::collections::HashMap<u64, usize> = ids.iter().enumerate().map(|(k, id)| (*id, k)).collect();
+        let index = |id: u64| at.get(&id).copied().unwrap_or(0);
         let edges: Vec<(usize, usize)> = auto.iter().map(|a| (index(a.from), index(a.to))).collect();
         let order = board::order_by_links(ids.len(), &edges);
         let sizes: Vec<Vec2> = order.iter().map(|&k| tb.items[k].rect().size()).collect();
@@ -1218,18 +1331,41 @@ pub fn add_schema(app: &mut App, b: &mut Board, conn: &str, schema: Option<&str>
 /// A table's keys as last loaded (and whether they were: none loaded
 /// for its connection yet, it's asked again later).
 fn keys_of(app: &App, conn: &str, path: &[String], name: &str) -> (Vec<crate::db::Constraint>, bool) {
-    let all = app.hints_of(Some(conn)).keys;
-    if all.is_empty() {
-        return (Vec::new(), false);
+    KeyBook::of(app, conn).get(path, name)
+}
+
+/// A connection's keys as last loaded, by their table's name.
+struct KeyBook {
+    all: std::sync::Arc<Vec<crate::db::Constraint>>,
+    by: std::collections::HashMap<String, Vec<usize>>,
+}
+
+impl KeyBook {
+    fn of(app: &App, conn: &str) -> Self {
+        let all = app.hints_of(Some(conn)).keys;
+        let mut by: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        for (k, c) in all.iter().enumerate() {
+            by.entry(c.table.to_lowercase()).or_default().push(k);
+        }
+        Self { all, by }
     }
-    let schema = if path.len() > 2 { path[0].as_str() } else { "" };
-    let bare = name.split('(').next().unwrap_or(name);
-    let mine = all.iter().filter(|c| c.table.eq_ignore_ascii_case(bare) && (schema.is_empty() || c.schema.is_empty() || c.schema.eq_ignore_ascii_case(schema))).cloned().collect();
-    (mine, true)
+
+    /// A table's keys (and whether they were loaded: none for its
+    /// connection yet, it's asked again later).
+    fn get(&self, path: &[String], name: &str) -> (Vec<crate::db::Constraint>, bool) {
+        if self.all.is_empty() {
+            return (Vec::new(), false);
+        }
+        let schema = if path.len() > 2 { path[0].as_str() } else { "" };
+        let bare = name.split('(').next().unwrap_or(name).to_lowercase();
+        let mine = self.by.get(&bare).into_iter().flatten().map(|&k| &self.all[k]).filter(|c| schema.is_empty() || c.schema.is_empty() || c.schema.eq_ignore_ascii_case(schema)).cloned().collect();
+        (mine, true)
+    }
 }
 
 /// Columns arrived since an object was put on: filled in.
 fn fill_columns(app: &App, b: &mut Board) {
+    let mut books: std::collections::HashMap<String, KeyBook> = std::collections::HashMap::new();
     for it in &mut b.items {
         if let Kind::Object { conn, path, obj, name, cols, keys, keys_seen, .. } = &mut it.kind {
             if cols.is_empty() {
@@ -1240,7 +1376,8 @@ fn fill_columns(app: &App, b: &mut Board) {
                 }
             }
             if !*keys_seen && matches!(obj, ObjKind::Table) {
-                (*keys, *keys_seen) = keys_of(app, conn, path, name);
+                let book = books.entry(conn.clone()).or_insert_with(|| KeyBook::of(app, conn));
+                (*keys, *keys_seen) = book.get(path, name);
             }
         }
     }
@@ -1338,13 +1475,27 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     painter.rect_filled(rect, 8.0, if dark { Color32::from_gray(24) } else { Color32::from_gray(250) });
     // Framed in the tab's (its workspace's) colour, as the active tab is.
     let frame_c = rgb(app.ws().color);
-    fill_columns(app, &mut open.board);
+    // Columns and keys come later: looked for twice a second (or when
+    // items come or go), not every frame — boards of thousands.
+    let due = {
+        let now = std::time::Instant::now();
+        let key = (open.board.id.clone(), open.board.items.len());
+        let st = &mut app.board_ui;
+        let due = st.filled.as_ref().is_none_or(|(t, k)| *k != key || now.duration_since(*t) > std::time::Duration::from_millis(500));
+        if due {
+            st.filled = Some((now, key));
+        }
+        due
+    };
+    if due {
+        fill_columns(app, &mut open.board);
+    }
     let b = &mut open.board;
     // Show everything.
     if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("board-fit"))).unwrap_or(false) {
         if let Some(bb) = b.bounds() {
             let bb = bb.expand(40.0);
-            b.zoom = (rect.width() / bb.width()).min(rect.height() / bb.height()).clamp(0.2, 2.0);
+            b.zoom = (rect.width() / bb.width()).min(rect.height() / bb.height()).clamp(MIN_ZOOM, 2.0);
             b.pan = [bb.center().x - rect.width() / 2.0 / b.zoom, bb.center().y - rect.height() / 2.0 / b.zoom];
         } else {
             b.pan = [0.0, 0.0];
@@ -1362,7 +1513,7 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
         if zoom != 1.0 {
             if let Some(p) = pointer {
                 let before = view.w(p);
-                b.zoom = (b.zoom * zoom).clamp(0.2, 4.0);
+                b.zoom = (b.zoom * zoom).clamp(MIN_ZOOM, 4.0);
                 view.zoom = b.zoom;
                 let after = view.w(p);
                 view.pan += before - after;
@@ -1413,7 +1564,8 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
             st.sel = b.items.iter().map(|i| i.id).collect();
         }
         if dup && !st.sel.is_empty() {
-            let copies: Vec<Item> = b.items.iter().filter(|i| st.sel.contains(&i.id)).cloned().collect();
+            let picked: std::collections::HashSet<u64> = st.sel.iter().copied().collect();
+            let copies: Vec<Item> = b.items.iter().filter(|i| picked.contains(&i.id)).cloned().collect();
             st.sel.clear();
             for mut c in copies {
                 c.id = b.take_id();
@@ -1503,7 +1655,8 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                     _ => d,
                 };
                 if step != Vec2::ZERO {
-                    for it in b.items.iter_mut().filter(|i| st.sel.contains(&i.id)) {
+                    let picked: std::collections::HashSet<u64> = st.sel.iter().copied().collect();
+                    for it in b.items.iter_mut().filter(|i| picked.contains(&i.id)) {
                         it.shift(step);
                     }
                 }
@@ -1749,9 +1902,9 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     let until = std::time::Instant::now() + ROUTE_BUDGET;
     st.ways.on(b, geo);
     let world = Rect::from_min_max(view.w(rect.min), view.w(rect.max));
-    let seen = |b: &Board, l: &Link| b.link_ends(l).is_some_and(|((ra, _), (rb, _))| ra.union(rb).expand(360.0).intersects(world));
+    let seen = |ways: &Ways, b: &Board, key: &str, l: &Link| ways.span(b, key, l, geo).is_some_and(|r| r.expand(8.0).intersects(world));
     for l in &b.links {
-        if !seen(b, l) {
+        if !seen(&st.ways, b, &link_key(l), l) {
             continue;
         }
         let Some(path) = st.ways.get(b, &link_key(l), l, geo, Some(until)) else { continue };
@@ -1779,7 +1932,7 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     for (k, al) in st.auto.1.iter().enumerate() {
         let color = b.item(al.from).map_or([128, 128, 128], |i| i.color);
         let l = al.link(color);
-        if !seen(b, &l) {
+        if !seen(&st.ways, b, &al.key, &l) {
             continue;
         }
         let Some(path) = st.ways.get(b, &al.key, &l, geo, Some(until)) else { continue };
@@ -1799,7 +1952,7 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
         if std::time::Instant::now() >= until {
             break;
         }
-        if !seen(b, &l) {
+        if !seen(&st.ways, b, &key, &l) {
             st.ways.get(b, &key, &l, geo, Some(until));
         }
     }
@@ -1828,7 +1981,16 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                 }
                 continue;
             }
-            let r = view.rect(it.rect()).expand(3.0);
+            let r = view.rect(it.rect());
+            if !r.intersects(rect) {
+                continue;
+            }
+            // (Far out: tinted, not framed — frames would run together.)
+            if r.width().min(r.height()) < 14.0 {
+                painter.rect_filled(r, 1.0, accent.gamma_multiply(0.7));
+                continue;
+            }
+            let r = r.expand(3.0);
             painter.rect_stroke(r, 4.0, Stroke::new(1.5, accent), egui::StrokeKind::Middle);
             if st.sel.len() == 1 {
                 let h = handle(view, it);
@@ -2099,7 +2261,8 @@ fn canvas_menu(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
         },
         ("refresh", Some(Win::Item(id))) => refresh_item(app, b, id),
         ("dup", _) => {
-            let copies: Vec<Item> = b.items.iter().filter(|i| st.sel.contains(&i.id)).cloned().collect();
+            let picked: std::collections::HashSet<u64> = st.sel.iter().copied().collect();
+            let copies: Vec<Item> = b.items.iter().filter(|i| picked.contains(&i.id)).cloned().collect();
             st.sel.clear();
             for mut c in copies {
                 c.id = b.take_id();
@@ -2109,12 +2272,14 @@ fn canvas_menu(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
             }
         }
         ("front", Some(Win::Item(_))) => {
-            let (top, rest): (Vec<Item>, Vec<Item>) = b.items.drain(..).partition(|i| st.sel.contains(&i.id));
+            let picked: std::collections::HashSet<u64> = st.sel.iter().copied().collect();
+            let (top, rest): (Vec<Item>, Vec<Item>) = b.items.drain(..).partition(|i| picked.contains(&i.id));
             b.items = rest;
             b.items.extend(top);
         }
         ("back", Some(Win::Item(_))) => {
-            let (low, rest): (Vec<Item>, Vec<Item>) = b.items.drain(..).partition(|i| st.sel.contains(&i.id));
+            let picked: std::collections::HashSet<u64> = st.sel.iter().copied().collect();
+            let (low, rest): (Vec<Item>, Vec<Item>) = b.items.drain(..).partition(|i| picked.contains(&i.id));
             b.items = low;
             b.items.extend(rest);
         }
@@ -2244,6 +2409,11 @@ fn draw_item(p: &egui::Painter, ui: &egui::Ui, it: &mut Item, view: View, col: &
         return;
     }
     let c = rgb(it.color);
+    // (Far out, a few pixels wide: a block of its colour, no lines.)
+    if r.width().min(r.height()) < 14.0 && !matches!(it.kind, Kind::Zone { .. } | Kind::Line { .. } | Kind::Stroke { .. } | Kind::Text { .. }) {
+        p.rect_filled(r, 1.0, c.gamma_multiply(0.55));
+        return;
+    }
     let line = Stroke::new((1.5 * z).clamp(1.0, 3.0), c);
     let legible = 12.0 * z >= 5.0;
     let inside = it.inside();
@@ -3080,4 +3250,23 @@ fn refresh_item(app: &mut App, b: &mut Board, id: u64) {
         _ => {}
     }
     app.board_ui.sub = None;
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    /// Lines cut to the screen: what's inside kept, in runs.
+    #[test]
+    fn lines_cut_to_the_screen() {
+        let r = Rect::from_min_max(Pos2::ZERO, Pos2::new(100.0, 100.0));
+        assert_eq!(clip_segment(Pos2::new(-50.0, 50.0), Pos2::new(150.0, 50.0), r), Some((Pos2::new(0.0, 50.0), Pos2::new(100.0, 50.0))));
+        assert_eq!(clip_segment(Pos2::new(-50.0, -5.0), Pos2::new(150.0, -5.0), r), None);
+        assert_eq!(clip_segment(Pos2::new(10.0, 10.0), Pos2::new(20.0, 30.0), r), Some((Pos2::new(10.0, 10.0), Pos2::new(20.0, 30.0))));
+        // In, out, in again: two runs.
+        let pts = [Pos2::new(50.0, 50.0), Pos2::new(50.0, 500.0), Pos2::new(80.0, 500.0), Pos2::new(80.0, 20.0)];
+        let runs = visible_runs(&pts, r);
+        assert_eq!(runs, vec![vec![Pos2::new(50.0, 50.0), Pos2::new(50.0, 100.0)], vec![Pos2::new(80.0, 100.0), Pos2::new(80.0, 20.0)]]);
+        assert!(visible_runs(&[Pos2::new(500.0, 0.0), Pos2::new(600.0, 0.0)], r).is_empty());
+    }
 }

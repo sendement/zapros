@@ -4769,3 +4769,92 @@ fn board_big_schema_stays_quick() {
     assert!(t.elapsed() < Duration::from_millis(3000), "{:?}", t.elapsed());
     assert!(h.state().boards.open[&id].board.items.is_empty());
 }
+
+/// Thousands of tables (a SQLite base, foreign keys and names linking
+/// them) dragged whole onto a board: it comes quickly, frames stay
+/// quick, zoomed out too; all of it deleted at once.
+#[test]
+fn board_thousands_of_tables() {
+    let n: usize = std::env::var("ZAPROS_BIG_BOARD").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let (mut h, _g) = harness("board-thousands", "select 1;\n", false);
+    let db = dir("board-thousands").join("big.db");
+    let _ = std::fs::remove_file(&db);
+    {
+        let mut c = rusqlite::Connection::open(&db).unwrap();
+        let tx = c.transaction().unwrap();
+        for k in 0..n {
+            let fk = (k * 7 + 13) % n;
+            let by_name = (k * 11 + 5) % n;
+            tx.execute_batch(&format!("create table t{k} (t{k}_id integer primary key, parent int references t{fk}(t{fk}_id), main_t{by_name}_id int, a text, b text, c int, d int, e real, f text, g text, h int);")).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let spec = Spec { id: "big".into(), name: "big.db".into(), kind: Kind::Sqlite, database: db.to_string_lossy().into_owned(), ..Default::default() };
+    h.state_mut().conns.list.push(spec);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "big", None);
+    for _ in 0..2000 {
+        h.step();
+        let hs = h.state().hints_of(Some("big"));
+        if hs.rels.len() >= n && !hs.keys.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(h.state().hints_of(Some("big")).rels.len(), n);
+    let t = std::time::Instant::now();
+    crate::board_ui::schema_to_board(h.state_mut(), "big", None);
+    let put = t.elapsed();
+    let id = h.state().boards.last.clone().unwrap();
+    let tables = h.state().boards.open[&id].board.items.iter().filter(|i| i.table_name().is_some()).count();
+    assert_eq!(tables, n);
+    let frame = |h: &mut Harness<'static, App>, k: usize| {
+        let mut slowest = Duration::ZERO;
+        for _ in 0..k {
+            let t = std::time::Instant::now();
+            h.step();
+            slowest = slowest.max(t.elapsed());
+        }
+        slowest
+    };
+    // (The first frames: the board opens, fits itself.)
+    let first = frame(&mut h, 3);
+    let fit = frame(&mut h, 20);
+    shot(&mut h, "board-thousands");
+    let auto = h.state().board_ui.auto.1.len();
+    // Closer: a corner of it.
+    h.state_mut().boards.open.get_mut(&id).unwrap().board.zoom = 1.0;
+    let close = frame(&mut h, 20);
+    h.state_mut().board_ui.sel.clear();
+    let picked_none = frame(&mut h, 10);
+    // The ways all found meanwhile; then panning (a frame each).
+    frame(&mut h, 200);
+    let pan = {
+        let mut slowest = Duration::ZERO;
+        for k in 0..20 {
+            h.state_mut().boards.open.get_mut(&id).unwrap().board.pan[0] += 30.0 * k as f32;
+            let t = std::time::Instant::now();
+            h.step();
+            slowest = slowest.max(t.elapsed());
+        }
+        slowest
+    };
+    eprintln!("n={n} links={auto} put={put:?} first={first:?} all-in-view={fit:?} close={close:?} unpicked={picked_none:?} pan={pan:?}");
+    assert!(auto >= n, "{auto}");
+    let limit = Duration::from_millis(if cfg!(debug_assertions) { 2500 } else { 150 });
+    assert!(put < limit * 4, "put {put:?}");
+    for d in [fit, close, picked_none, pan] {
+        assert!(d < limit, "n={n} put={put:?} all-in-view={fit:?} close={close:?} unpicked={picked_none:?} pan={pan:?}");
+    }
+    // All picked and deleted: at once.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    let t = std::time::Instant::now();
+    h.key_press(egui::Key::Delete);
+    h.step();
+    h.step();
+    let del = t.elapsed();
+    eprintln!("deleted in {del:?}");
+    assert!(h.state().boards.open[&id].board.items.is_empty());
+    assert!(del < limit * 2, "{del:?}");
+}

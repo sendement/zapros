@@ -36,11 +36,33 @@ pub struct Board {
     pub name_links: bool,
     /// Those of them hidden one by one (`AutoLink::key`).
     pub hidden_auto: Vec<String>,
+    /// Where each item is in `items` (by id): a board of thousands looks
+    /// them up many times a frame.
+    #[serde(skip)]
+    index: Index,
+}
+
+/// Items' places by id, made again whenever found wrong (they moved in
+/// the list, came or went). Not part of what a board is: equal always,
+/// not copied.
+#[derive(Default, Debug)]
+struct Index(std::sync::Mutex<HashMap<u64, usize>>);
+
+impl Clone for Index {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Index {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Default for Board {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), name: String::new(), items: Vec::new(), links: Vec::new(), pan: [0.0, 0.0], zoom: 1.0, next: 1, backdrop: Backdrop::Dots, snap: false, fk_links: true, name_links: true, hidden_auto: Vec::new() }
+        Self { id: crate::db::new_id(), name: String::new(), items: Vec::new(), links: Vec::new(), pan: [0.0, 0.0], zoom: 1.0, next: 1, backdrop: Backdrop::Dots, snap: false, fk_links: true, name_links: true, hidden_auto: Vec::new(), index: Index::default() }
     }
 }
 
@@ -536,9 +558,38 @@ impl Item {
 
     /// Where a field's row is (its middle; a hidden one: the tail's).
     pub fn field_y(&self, f: usize) -> f32 {
+        let Some(names) = self.field_names() else { return self.row_y(f) };
+        if f >= names.len() {
+            return self.row_y(f);
+        }
+        // (As `rows` has them: the fields shown, the tail, the hidden ones
+        // when it's open.)
+        let hidden = |n: &str| self.fold.hidden.iter().any(|h| h == n);
+        let shown_before = names[..f].iter().filter(|n| !hidden(n)).count();
+        if !hidden(names[f]) {
+            return self.row_y(shown_before);
+        }
+        let shown = shown_before + names[f..].iter().filter(|n| !hidden(n)).count();
+        if self.fold.open { self.row_y(shown + 1 + (f - shown_before)) } else { self.row_y(shown) }
+    }
+
+    /// Every field's row middle (as `field_y`), at once.
+    fn fields_y(&self) -> Vec<f32> {
+        let Some(names) = self.field_names() else { return Vec::new() };
         let rows = self.rows();
-        let k = rows.iter().position(|r| *r == Row::Field(f)).or_else(|| rows.iter().position(|r| matches!(r, Row::Tail(_)))).unwrap_or(f);
-        self.row_y(k)
+        let tail = rows.iter().position(|r| matches!(r, Row::Tail(_))).map(|k| self.row_y(k));
+        let mut ys = vec![f32::NAN; names.len()];
+        for (k, r) in rows.iter().enumerate() {
+            if let Row::Field(f) = r {
+                ys[*f] = self.row_y(k);
+            }
+        }
+        for (f, y) in ys.iter_mut().enumerate() {
+            if y.is_nan() {
+                *y = tail.unwrap_or(self.row_y(f));
+            }
+        }
+        ys
     }
 
     /// The tail's row (board units), if there is one.
@@ -665,7 +716,7 @@ impl Item {
     /// ones after the ones round them.
     pub fn anchors(&self) -> Vec<Anchor> {
         let rows = match self.field_names() {
-            Some(n) => (0..n.len()).map(|f| self.field_y(f)).collect(),
+            Some(_) => self.fields_y(),
             None => (0..self.row_count()).map(|i| self.row_y(i)).collect(),
         };
         let mut out = vec![Anchor { at: At::default(), rect: self.rect(), rows }];
@@ -714,6 +765,15 @@ impl Item {
 
     /// A place's rect and its row's middle (None: no such place now).
     pub fn anchor(&self, at: At, row: Option<usize>) -> Option<(Rect, Option<f32>)> {
+        // (The item itself: no need to find every place in it.)
+        if at == At::default() {
+            let n = match self.field_names() {
+                Some(names) => names.len(),
+                None => self.row_count(),
+            };
+            let y = row.filter(|r| *r < n).map(|r| self.field_y(r));
+            return Some((self.rect(), y));
+        }
         let a = self.anchors().into_iter().find(|a| a.at == at)?;
         let y = row.and_then(|r| a.rows.get(r).copied());
         Some((a.rect, y))
@@ -890,6 +950,9 @@ fn same_table(a: &(String, String), b: &(String, String)) -> bool {
     a.1.eq_ignore_ascii_case(&b.1) && (a.0.is_empty() || b.0.is_empty() || a.0.eq_ignore_ascii_case(&b.0))
 }
 
+/// Most items a link's way goes round; past that, straight across.
+pub const ROUTE_WALLS: usize = 120;
+
 /// Order for tables laid out together: each group of linked ones
 /// together (the biggest first), from its most linked table outwards;
 /// the lone ones after, as they came.
@@ -966,11 +1029,31 @@ impl Board {
     }
 
     pub fn item(&self, id: u64) -> Option<&Item> {
-        self.items.iter().find(|i| i.id == id)
+        self.place(id).map(|k| &self.items[k])
     }
 
     pub fn item_mut(&mut self, id: u64) -> Option<&mut Item> {
-        self.items.iter_mut().find(|i| i.id == id)
+        self.place(id).map(|k| &mut self.items[k])
+    }
+
+    /// The item's place in `items`.
+    fn place(&self, id: u64) -> Option<usize> {
+        let mut ix = self.index.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&k) = ix.get(&id) {
+            if self.items.get(k).is_some_and(|i| i.id == id) {
+                return Some(k);
+            }
+        }
+        // (Just added: the last one.)
+        let last = self.items.len().checked_sub(1)?;
+        if self.items[last].id == id {
+            ix.insert(id, last);
+            return Some(last);
+        }
+        // (Not there, or moved: made again.)
+        ix.clear();
+        ix.extend(self.items.iter().enumerate().map(|(k, i)| (i.id, k)));
+        ix.get(&id).copied()
     }
 
     /// Adds an item (its height as it needs), on top; its id.
@@ -997,6 +1080,7 @@ impl Board {
 
     /// Takes out items, and the links to or from them.
     pub fn remove(&mut self, ids: &[u64]) {
+        let ids: std::collections::HashSet<u64> = ids.iter().copied().collect();
         self.items.retain(|i| !ids.contains(&i.id));
         self.links.retain(|l| !ids.contains(&l.from) && !ids.contains(&l.to) && !ids.contains(&l.id));
     }
@@ -1049,6 +1133,11 @@ impl Board {
                 walls.push(r);
             }
         }
+        // (Far apart across a crowd — a big schema's — going round each
+        // would take long and wind past hundreds: straight across.)
+        if walls.len() > ROUTE_WALLS {
+            walls.truncate(2);
+        }
         Some(crate::route::route(&crate::route::ports(ra, ya), &crate::route::ports(rb, yb), &walls))
     }
 
@@ -1080,6 +1169,16 @@ impl Board {
                 v.to_bits().hash(&mut h);
             }
             std::mem::discriminant(&it.kind).hash(&mut h);
+            // (Fields folded or not: their rows move; places inside
+            // notebooks and workspaces, with their statements.)
+            (&it.fold.hidden, it.fold.open, it.field_names().map(|f| f.len())).hash(&mut h);
+            if matches!(it.kind, Kind::Notebook { .. } | Kind::Workspace { .. }) {
+                for a in it.anchors() {
+                    for v in [a.rect.min.x, a.rect.min.y, a.rect.max.x, a.rect.max.y] {
+                        v.to_bits().hash(&mut h);
+                    }
+                }
+            }
         }
         h.finish()
     }
@@ -1124,17 +1223,35 @@ impl Board {
             Kind::Object { conn, .. } => Some(conn.clone()),
             _ => None,
         };
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (k, (_, n, _)) in tables.iter().enumerate() {
+            by_name.entry(n.1.to_lowercase()).or_default().push(k);
+        }
+        // (Links drawn by hand, and those found: a pair of fields once.)
+        let mut joined: std::collections::HashSet<(u64, u64, usize)> = std::collections::HashSet::new();
+        for x in &self.links {
+            if let Some(f) = x.from_field {
+                joined.insert((x.from, x.to, f));
+            }
+            if let Some(f) = x.to_field {
+                joined.insert((x.to, x.from, f));
+            }
+        }
+        let mut found: std::collections::HashSet<(u64, u64, usize)> = std::collections::HashSet::new();
         if self.fk_links {
             for (a, an, af) in &tables {
                 let Kind::Object { keys, .. } = &a.kind else { continue };
                 for c in keys.iter().filter(|c| c.is_fk()) {
                     let target = (c.ref_schema.clone(), c.ref_table.clone());
-                    for (b, bn, bf) in &tables {
+                    for (b, bn, bf) in by_name.get(&c.ref_table.to_lowercase()).into_iter().flatten().map(|&k| &tables[k]) {
                         if !same_table(bn, &target) || (conn_of(a).is_some() && conn_of(b).is_some() && conn_of(a) != conn_of(b)) {
                             continue;
                         }
                         let from_field = c.cols.first().and_then(|n| af.iter().position(|x| x.eq_ignore_ascii_case(n)));
                         let to_field = c.ref_cols.first().and_then(|n| bf.iter().position(|x| x.eq_ignore_ascii_case(n))).or_else(|| b.pk_fields().first().copied());
+                        if let Some(f) = from_field {
+                            found.insert((a.id, b.id, f));
+                        }
                         out.push(AutoLink { key: format!("fk:{}:{}:{}", a.id, c.name, b.id), from: a.id, from_field, to: b.id, to_field, fk: true, name: c.name.clone() });
                         let _ = an;
                     }
@@ -1186,8 +1303,7 @@ impl Board {
                             if n == f && a_pk.contains(&i) {
                                 continue;
                             }
-                            let joined = |x: &Link| (x.from == a.id && x.to == bid && x.from_field == Some(i)) || (x.to == a.id && x.from == bid && x.to_field == Some(i));
-                            if self.links.iter().any(joined) || out.iter().any(|l| l.from == a.id && l.to == bid && l.from_field == Some(i)) {
+                            if joined.contains(&(a.id, bid, i)) || !found.insert((a.id, bid, i)) {
                                 continue;
                             }
                             out.push(AutoLink { key: format!("name:{}:{f}:{bid}", a.id), from: a.id, from_field: Some(i), to: bid, to_field: Some(j), fk: false, name: String::new() });
@@ -1298,6 +1414,10 @@ pub fn delete(id: &str) {
     let _ = std::fs::remove_file(path_of(id));
 }
 
+/// Items all the steps back may hold together (a board of thousands:
+/// some tens of steps).
+const UNDO_ITEMS: usize = 200_000;
+
 /// An open board: what's on screen, what was last saved and the steps
 /// back and forth.
 #[derive(Default)]
@@ -1307,11 +1427,13 @@ pub struct Open {
     pub committed: Board,
     pub undo: Vec<Board>,
     pub redo: Vec<Board>,
+    /// The last commit's change: only the pan or zoom.
+    pub view_only: bool,
 }
 
 impl Open {
     pub fn new(b: Board) -> Self {
-        Self { committed: b.clone(), board: b, undo: Vec::new(), redo: Vec::new() }
+        Self { committed: b.clone(), board: b, undo: Vec::new(), redo: Vec::new(), view_only: false }
     }
 
     /// The board changed since the last step: that's a step (true: to be
@@ -1320,15 +1442,25 @@ impl Open {
         if self.board == self.committed {
             return false;
         }
-        let only_view = Board { pan: self.committed.pan, zoom: self.committed.zoom, ..self.board.clone() } == self.committed;
-        if !only_view {
-            self.undo.push(self.committed.clone());
-            if self.undo.len() > 200 {
-                self.undo.remove(0);
-            }
-            self.redo.clear();
+        // (Compared with the view as it was: no copy of a big board.)
+        let view = (self.board.pan, self.board.zoom);
+        (self.board.pan, self.board.zoom) = (self.committed.pan, self.committed.zoom);
+        let only_view = self.board == self.committed;
+        (self.board.pan, self.board.zoom) = view;
+        self.view_only = only_view;
+        if only_view {
+            (self.committed.pan, self.committed.zoom) = view;
+            return true;
         }
-        self.committed = self.board.clone();
+        let before = std::mem::replace(&mut self.committed, self.board.clone());
+        self.undo.push(before);
+        // (At most 200 steps back, and fewer of a big board's: each is
+        // a whole copy of it.)
+        let mut items: usize = self.undo.iter().map(|b| b.items.len()).sum();
+        while self.undo.len() > 200 || (self.undo.len() > 1 && items > UNDO_ITEMS) {
+            items -= self.undo.remove(0).items.len();
+        }
+        self.redo.clear();
         true
     }
 
@@ -1704,6 +1836,65 @@ pub fn what_of_in(sql: &str, d: Dialect, rels: &[&[Relation]]) -> What {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Items found by id after they're added, moved in the list, taken
+    /// out; a copy finds its own.
+    #[test]
+    fn items_found_by_id() {
+        let mut b = Board::new("b");
+        let ids: Vec<u64> = (0..50).map(|k| entity(&mut b, k as f32 * 200.0, &["a"])).collect();
+        for (k, id) in ids.iter().enumerate() {
+            assert_eq!(b.item(*id).unwrap().rect[0], k as f32 * 200.0);
+        }
+        b.items.reverse();
+        assert_eq!(b.item(ids[3]).unwrap().rect[0], 600.0);
+        b.remove(&[ids[3], ids[10]]);
+        assert!(b.item(ids[3]).is_none());
+        assert_eq!(b.item(ids[11]).unwrap().rect[0], 2200.0);
+        let c = b.clone();
+        assert_eq!(c.item(ids[12]).unwrap().id, ids[12]);
+        b.item_mut(ids[12]).unwrap().rect[0] = 1.0;
+        assert_eq!(b.item(ids[12]).unwrap().rect[0], 1.0);
+        assert_eq!(c.item(ids[12]).unwrap().rect[0], 2400.0);
+    }
+
+    /// A field's row: as `rows` has it, folded or not.
+    #[test]
+    fn field_rows_as_shown() {
+        let mut b = Board::new("b");
+        let id = entity(&mut b, 0.0, &["a", "b", "c", "d", "e"]);
+        let it = b.item_mut(id).unwrap();
+        for (hidden, open) in [(vec![], false), (vec!["b", "d"], false), (vec!["b", "d"], true), (vec!["a", "b", "c", "d", "e"], true)] {
+            it.fold.hidden = hidden.iter().map(|s| s.to_string()).collect();
+            it.fold.open = open;
+            let rows = it.rows();
+            for f in 0..5 {
+                let k = rows.iter().position(|r| *r == Row::Field(f)).or_else(|| rows.iter().position(|r| matches!(r, Row::Tail(_)))).unwrap();
+                assert_eq!(it.field_y(f), it.row_y(k), "{hidden:?} {open} {f}");
+                assert_eq!(it.anchor(At::default(), Some(f)).unwrap().1, Some(it.row_y(k)));
+                assert_eq!(it.anchors()[0].rows[f], it.row_y(k));
+            }
+        }
+    }
+
+    /// Steps back of a big board: fewer kept (each a copy of it).
+    #[test]
+    fn fewer_steps_of_a_big_board() {
+        let mut o = Open::new(Board::new("b"));
+        for _ in 0..10_000 {
+            o.board.add(Rect::from_min_size(Pos2::ZERO, Vec2::splat(10.0)), [1, 2, 3], Kind::Text { text: String::new(), size: 16.0 });
+        }
+        for k in 0..30 {
+            o.board.items[0].rect[0] = k as f32 + 1.0;
+            assert!(o.commit());
+            assert!(!o.view_only);
+        }
+        let kept: usize = o.undo.iter().map(|b| b.items.len()).sum();
+        assert!(kept <= UNDO_ITEMS && o.undo.len() >= 10, "{} steps, {kept} items", o.undo.len());
+        o.board.pan = [5.0, 5.0];
+        assert!(o.commit() && o.view_only);
+        assert_eq!(o.committed.pan, [5.0, 5.0]);
+    }
 
     fn entity(b: &mut Board, x: f32, fields: &[&str]) -> u64 {
         let fields = fields.iter().map(|f| Field { name: f.to_string(), ..Default::default() }).collect();
