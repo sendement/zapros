@@ -382,6 +382,115 @@ fn mysql_tree_routine_and_error() {
     shot(&mut h, "mysql-connection");
 }
 
+/// EXPLAIN's result shown as a plan: a tree, a diagram, the heaviest steps.
+#[test]
+fn plan_views() {
+    if std::env::var("ZAPROS_TEST_PG").is_err() {
+        return;
+    }
+    let script = "explain analyze\nselect c.name, count(*) from customers c join orders o on o.customer_id = c.id\nwhere o.total > 10 group by c.name order by 2 desc;\n";
+    let (mut h, _g) = harness("plan", script, true);
+    h.state_mut().ws_mut().conn = Some("pg".into());
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "pg", None);
+    settle(&mut h);
+    focus_editor(&mut h, 3);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    {
+        let rt = h.state().rt.get(&id).unwrap();
+        let v = &rt.results[0];
+        let p = v.plan.as_ref().and_then(|(_, p)| p.clone()).expect("read as a plan");
+        assert_eq!(p.source, "PostgreSQL");
+        assert!(p.nodes.iter().any(|n| n.op == "Seq Scan" && n.object == "orders o"), "{:?}", p.nodes);
+        assert_eq!(v.plan_mode, Some(crate::plan::Mode::Tree));
+    }
+    shot(&mut h, "plan-tree");
+    for (m, name) in [(crate::plan::Mode::Diagram, "plan-diagram"), (crate::plan::Mode::Heavy, "plan-heavy")] {
+        h.state_mut().rt.get_mut(&id).unwrap().results[0].plan_mode = Some(m);
+        settle(&mut h);
+        shot(&mut h, name);
+    }
+    // Ctrl+E on a plain query: the same.
+    h.state_mut().tab_mut().text = "select * from orders where total > 10 order by total desc;\n".into();
+    focus_editor(&mut h, 3);
+    key(&mut h, egui::Key::E, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let rt = h.state().rt.get(&id).unwrap();
+    assert!(rt.results.iter().any(|v| v.plan.as_ref().is_some_and(|(_, p)| p.is_some())));
+}
+
+/// A comparison's tab: the texts' difference, both plans, both results
+/// row by row.
+#[test]
+fn compare_tab() {
+    if std::env::var("ZAPROS_TEST_PG").is_err() {
+        return;
+    }
+    let (mut h, _g) = harness("compare", "select 1;", true);
+    h.state_mut().ws_mut().conn = Some("pg".into());
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "pg", None);
+    settle(&mut h);
+    // Ctrl+Shift+D: a comparison beside, both sides the tab's text.
+    key(&mut h, egui::Key::D, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    {
+        let c = h.state().tab().compare.clone().expect("a comparison");
+        assert_eq!((c.left.text.as_str(), c.right.text.as_str()), ("select 1;", "select 1;"));
+    }
+    let set = |h: &mut Harness<'static, App>, l: &str, r: &str, mode: u8| {
+        let c = h.state_mut().tab_mut().compare.as_mut().unwrap();
+        c.left.text = l.into();
+        c.right.text = r.into();
+        c.mode = mode;
+    };
+    set(
+        &mut h,
+        "select id, name, active\nfrom customers\nwhere id <= 5\norder by id",
+        "select id, case when id = 3 then 'Zed' else name end as name, active\nfrom customers\nwhere id between 2 and 6\norder by id",
+        0,
+    );
+    settle(&mut h);
+    shot(&mut h, "compare-text");
+    // The plans.
+    set(&mut h, "select * from orders where customer_id = 5", "select * from orders where total > 10", 1);
+    h.state_mut().tab_mut().compare.as_mut().unwrap().mode = 1;
+    focus_editor_key(&mut h, &App::cell_key(&id, "L"));
+    key(&mut h, egui::Key::E, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    for k in ["L", "R"] {
+        let rt = h.state().rt.get(&App::cell_key(&id, k)).unwrap();
+        assert!(rt.results.iter().any(|v| crate::plan::parse(&v.table).is_some()), "{k}: {:?}", rt.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+    }
+    shot(&mut h, "compare-plans");
+    // The data.
+    set(
+        &mut h,
+        "select id, name, active\nfrom customers\nwhere id <= 5\norder by id",
+        "select id, case when id = 3 then 'Zed' else name end as name, active\nfrom customers\nwhere id between 2 and 6\norder by id",
+        2,
+    );
+    focus_editor_key(&mut h, &App::cell_key(&id, "R"));
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let last = |h: &Harness<'static, App>, k: &str| h.state().rt.get(&App::cell_key(&id, k)).unwrap().results.last().unwrap().table.clone();
+    let d = crate::diff::data(&last(&h, "L"), &last(&h, "R"), &[]);
+    assert_eq!(d.key, ["id"]);
+    assert_eq!((d.only_left.len(), d.only_right.len(), d.changed.len(), d.same), (1, 1, 1, 3), "{d:?}");
+    assert_eq!(d.changed[0].cells[0].0, "name");
+    shot(&mut h, "compare-data");
+}
+
+/// The editor of a key's (a comparison side's) focused, its caret at 0.
+fn focus_editor_key(h: &mut Harness<'static, App>, key: &str) {
+    h.state_mut().rt.entry(key.to_string()).or_default().ed.goto = Some(0);
+    h.step();
+    h.step();
+}
+
 #[test]
 fn big_script_stays_quick() {
     let one = "select c.name, count(o.id) from customers c join orders o on o.customer_id = c.id where c.active = 1 group by c.name;\n";

@@ -295,9 +295,22 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
             _ => {}
         });
     });
+    // A plan: read once its rows are in (shown as a tree at first).
+    if let Pane::Result(i) = rt.shown {
+        let v = &mut rt.results[i];
+        if crate::plan::is_plan_sql(&v.sql) && v.plan.as_ref().is_none_or(|(n, _)| *n != v.table.rows.len()) {
+            let first = v.plan.is_none();
+            let p = crate::plan::parse(&v.table).map(std::sync::Arc::new);
+            if first && p.is_some() {
+                v.plan_mode = Some(crate::plan::Mode::Tree);
+            }
+            v.plan = Some((v.table.rows.len(), p));
+        }
+    }
     // A result's own bar: loading, export, copy, filter.
     if let Pane::Result(i) = rt.shown {
         let v = &mut rt.results[i];
+        let plan = v.plan.as_ref().and_then(|(_, p)| p.clone());
         // (Wrapped: in a narrow cell it goes on a second line rather than
         // pushing the cell past the view.)
         ui.horizontal_wrapped(|ui| {
@@ -317,12 +330,30 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
                 stop = Some(i);
             }
             ui.separator();
-            // The table or a chart of it.
-            if ui.selectable_label(!v.chart.on, format!("▦ {}", t("Таблица", "Table"))).clicked() {
-                v.chart.on = false;
+            // A plan: as a tree, a diagram, its heaviest steps, or the table.
+            if plan.is_some() {
+                use crate::plan::Mode;
+                for (m, label, tip) in [
+                    (Mode::Tree, format!("🌳 {}", t("Дерево", "Tree")), t("Шаги плана деревом: доля стоимости, строки, время; щелчок — детали шага", "The plan's steps as a tree: share of the cost, rows, time; a click shows a step's details")),
+                    (Mode::Diagram, format!("▭ {}", t("Схема", "Diagram")), t("Шаги блоками: снизу то, что читается, наверху результат; толщина связи — сколько строк идёт", "Steps as boxes: what's read below, the result on top; a link's width is how many rows go along")),
+                    (Mode::Heavy, format!("🔥 {}", t("Тяжёлое", "Heaviest")), t("Самые дорогие шаги первыми и то, на что стоит посмотреть", "The costliest steps first, and what's worth a look")),
+                ] {
+                    if ui.selectable_label(v.plan_mode == Some(m) && !v.chart.on, label).on_hover_text(tip).clicked() {
+                        v.plan_mode = Some(m);
+                        v.chart.on = false;
+                    }
+                }
             }
-            if ui.selectable_label(v.chart.on, format!("📈 {}", t("График", "Chart"))).on_hover_text(t("Показать результат графиком: столбец по оси X, значения других — точками по Y", "Show the result as a chart: one column along X, the others' values as points over it")).clicked() {
+            // The table or a chart of it.
+            if ui.selectable_label(!v.chart.on && (plan.is_none() || v.plan_mode.is_none()), format!("▦ {}", t("Таблица", "Table"))).clicked() {
+                v.chart.on = false;
+                v.plan_mode = None;
+            }
+            if plan.is_none() && ui.selectable_label(v.chart.on, format!("📈 {}", t("График", "Chart"))).on_hover_text(t("Показать результат графиком: столбец по оси X, значения других — точками по Y", "Show the result as a chart: one column along X, the others' values as points over it")).clicked() {
                 v.chart.on = true;
+            }
+            if plan.is_some() && v.plan_mode == Some(crate::plan::Mode::Tree) {
+                ui.checkbox(&mut v.plan_details, t("все детали", "all details"));
             }
             ui.separator();
             if ui.add(crate::ui::tinted(format!("💾 {}", t("Экспорт…", "Export…")), crate::ui::BLUE)).on_hover_text(t("Сохранить в файл: CSV, TSV, JSON, INSERT, Markdown, HTML, XLSX — целиком или частями", "Save to a file: CSV, TSV, JSON, INSERT, Markdown, HTML, XLSX — whole or in parts")).clicked() {
@@ -360,8 +391,20 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
     }
     ui.add_space(6.0);
     let mut goto = None;
+    let plan_of = |rt: &crate::app::TabRt, i: usize| rt.results[i].plan.as_ref().and_then(|(_, p)| p.clone()).filter(|_| rt.results[i].plan_mode.is_some() && !rt.results[i].chart.on);
     match rt.shown {
         Pane::Result(i) if rt.results[i].chart.on => crate::chart::show(ui, &format!("{tab_id}/{i}"), &mut rt.results[i]),
+        Pane::Result(i) if plan_of(&rt, i).is_some() => {
+            let p = plan_of(&rt, i).unwrap();
+            let id = format!("{tab_id}/{i}");
+            crate::plan::summary(ui, &p);
+            ui.add_space(4.0);
+            match rt.results[i].plan_mode.unwrap() {
+                crate::plan::Mode::Tree => crate::plan::tree(ui, &id, &p, rt.results[i].plan_details),
+                crate::plan::Mode::Diagram => crate::plan::diagram(ui, &id, &p),
+                crate::plan::Mode::Heavy => crate::plan::heavy(ui, &id, &p),
+            }
+        }
         Pane::Result(i) => {
             let k = Keys { on: kbd, menu: menu_now, ..Default::default() };
             let k = table(ui, &tab_id, i, &mut rt.results[i], k);

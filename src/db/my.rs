@@ -13,6 +13,8 @@ use super::*;
 
 pub struct My {
     conn: Conn,
+    /// MariaDB (no EXPLAIN FORMAT=TREE there).
+    maria: bool,
     opts: Opts,
     /// By hand: something's changed since the last COMMIT / ROLLBACK.
     dirty: bool,
@@ -253,7 +255,9 @@ impl My {
                 }
             }
         };
-        Ok(Self { conn, opts, dirty: false, auto: true, stop: Arc::default() })
+        let mut s = Self { conn, opts, dirty: false, auto: true, stop: Arc::default(), maria: false };
+        s.maria = s.one("SELECT version()", &[]).is_ok_and(|v| v.to_lowercase().contains("mariadb"));
+        Ok(s)
     }
 
     /// Rows of text.
@@ -303,6 +307,15 @@ impl My {
 
 impl Session for My {
     fn run(&mut self, sql: &str, fetch: &mut Fetch, notes: &mut dyn FnMut(String)) -> Res<Outcome> {
+        // (The plan's tree: MariaDB's EXPLAIN gives the table.)
+        let tree = "EXPLAIN FORMAT=TREE ";
+        let plain;
+        let sql = if self.maria && sql.len() > tree.len() && sql[..tree.len()].eq_ignore_ascii_case(tree) {
+            plain = format!("EXPLAIN {}", &sql[tree.len()..]);
+            plain.as_str()
+        } else {
+            sql
+        };
         let id = self.conn.connection_id();
         let opts = self.opts.clone();
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);

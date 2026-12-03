@@ -339,6 +339,31 @@ pub struct Tab {
     /// The session it runs in: `None` the connection's common one, else one
     /// of `Session::db_sessions`.
     pub session: Option<String>,
+    /// A comparison's tab: two queries side by side, and what differs.
+    pub compare: Option<Compare>,
+}
+
+/// Two queries compared: their texts, their plans, their results.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Compare {
+    pub left: CompareSide,
+    pub right: CompareSide,
+    /// What's compared: 0 the texts, 1 the plans, 2 the results.
+    pub mode: u8,
+    /// The results' rows matched by these columns ("id, day"; "" — by
+    /// itself).
+    pub key: String,
+    /// The results shown as they are, not their differences.
+    pub raw: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompareSide {
+    pub text: String,
+    /// Its connection (None: the tab's).
+    pub conn: Option<String>,
 }
 
 /// A database session apart from its connection's common one, named; the
@@ -524,7 +549,7 @@ impl Notebook {
 
 impl Default for Tab {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None }
+        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None, compare: None }
     }
 }
 

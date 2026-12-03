@@ -128,6 +128,12 @@ pub struct ResultView {
     pub at: Option<usize>,
     /// Shown as a chart: its settings.
     pub chart: crate::chart::Chart,
+    /// A plan (EXPLAIN's result): read into steps, (its rows when read).
+    pub plan: Option<(usize, Option<std::sync::Arc<crate::plan::Plan>>)>,
+    /// Shown as a plan this way (None: as the table).
+    pub plan_mode: Option<crate::plan::Mode>,
+    /// The tree with every step's details open.
+    pub plan_details: bool,
 }
 
 impl ResultView {
@@ -2333,7 +2339,7 @@ pub fn stopwatch_label(ui: &mut egui::Ui, since: Instant, small: bool) {
 
 /// The last run's time, where its stopwatch was.
 /// The plan of the first statement, each database's way.
-fn explain_stmts(stmts: Vec<Stmt>, d: Dialect) -> Vec<Stmt> {
+pub fn explain_stmts(stmts: Vec<Stmt>, d: Dialect) -> Vec<Stmt> {
     let Some(first) = stmts.first() else { return stmts };
     let q = first.sql.trim_end_matches(';');
     let at = first.at;
@@ -2341,6 +2347,8 @@ fn explain_stmts(stmts: Vec<Stmt>, d: Dialect) -> Vec<Stmt> {
         Dialect::Oracle => vec![Stmt { sql: format!("EXPLAIN PLAN FOR {q}"), at }, Stmt { sql: "SELECT plan_table_output AS plan FROM TABLE(DBMS_XPLAN.DISPLAY())".into(), at }],
         Dialect::Sqlite => vec![Stmt { sql: format!("EXPLAIN QUERY PLAN {q}"), at }],
         Dialect::ClickHouse => vec![Stmt { sql: format!("EXPLAIN indexes = 1 {q}"), at }],
+        // (Its tree, with costs; MariaDB's session asks the plain one.)
+        Dialect::MySql => vec![Stmt { sql: format!("EXPLAIN FORMAT=TREE {q}"), at }],
         _ => vec![Stmt { sql: format!("EXPLAIN {q}"), at }],
     }
 }

@@ -256,6 +256,7 @@ const GLOBAL: &[Cmd] = &[
     Cmd::PrevCell,
     Cmd::NewCell,
     Cmd::ResultsMax,
+    Cmd::Compare,
     Cmd::Outline,
     Cmd::ShowSpec,
     Cmd::ShowBody,
@@ -361,6 +362,7 @@ pub fn do_cmd(app: &mut App, ctx: &egui::Context, c: Cmd) {
         Cmd::PrevCell => step_cell(app, -1),
         Cmd::NewCell => new_cell(app, ctx),
         Cmd::ResultsMax => app.results_max = !app.results_max,
+        Cmd::Compare => crate::diff_ui::open(app),
         Cmd::Outline => {
             // Shown: to its search; shown and searched: hidden (a notebook's
             // cells' panel, or the structure's).

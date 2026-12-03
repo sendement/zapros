@@ -48,10 +48,11 @@ pub enum Cmd {
     NewCell,
     ResultsMax,
     Menu,
+    Compare,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 37] = [
+    pub const ALL: [Cmd; 38] = [
         Cmd::RunStatement,
         Cmd::RunScript,
         Cmd::Explain,
@@ -88,6 +89,7 @@ impl Cmd {
         Cmd::PrevCell,
         Cmd::NewCell,
         Cmd::ResultsMax,
+        Cmd::Compare,
         Cmd::Menu,
     ];
 
@@ -129,6 +131,7 @@ impl Cmd {
             Cmd::PrevCell => t("Блокнот: предыдущий блок", "Notebook: previous cell"),
             Cmd::NewCell => t("Блокнот: новый SQL-блок ниже", "Notebook: new SQL cell below"),
             Cmd::ResultsMax => t("Результаты во всю высоту / обратно", "Results full height / back"),
+            Cmd::Compare => t("Сравнение запросов: текст, планы, данные", "Compare queries: text, plans, data"),
             Cmd::Menu => t("Меню строки дерева или ячейки результата", "The tree row's or result cell's menu"),
         }
     }
@@ -187,6 +190,7 @@ impl Cmd {
             Cmd::PrevCell => vec![Chord::new(Modifiers::ALT, Key::ArrowUp)],
             Cmd::NewCell => vec![Chord::new(Modifiers::ALT, Key::Enter)],
             Cmd::ResultsMax => vec![cs(Key::M)],
+            Cmd::Compare => vec![cs(Key::D)],
             Cmd::Menu => vec![Chord::new(Modifiers::SHIFT, Key::F10)],
         }
     }

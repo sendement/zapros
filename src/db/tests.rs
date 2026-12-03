@@ -1246,3 +1246,42 @@ fn query_blocks_on_real_servers() {
         assert_eq!(printed, ["2", "2 2 2 0"], "{kind:?}");
     }
 }
+
+/// Each database's own plan (as Ctrl+E asks it) read into steps.
+#[test]
+fn plans_from_real_servers() {
+    let dir = std::env::temp_dir().join(format!("zapros-plans-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lite = Spec { kind: Kind::Sqlite, database: dir.join("p.db").to_string_lossy().into_owned(), ..Default::default() };
+    let mut cases: Vec<(Spec, String, &str, Vec<&str>)> = vec![(lite, String::new(), "select * from t a join t b on b.id = a.id where a.n > 1", vec!["create table if not exists t (id integer primary key, n int)"])];
+    for (v, k, q, prep) in [
+        ("ZAPROS_TEST_PG", Kind::Postgres, "select c.name, count(*) from customers c join orders o on o.customer_id = c.id group by c.name", vec![]),
+        ("ZAPROS_TEST_MY", Kind::MySql, "select c.name, count(*) from customers c join orders o on o.customer_id = c.id group by c.name", vec![]),
+        ("ZAPROS_TEST_CH", Kind::ClickHouse, "select number % 3, count() from numbers(1000) group by 1", vec![]),
+        ("ZAPROS_TEST_ORA", Kind::Oracle, "select a.dummy from dual a join dual b on b.dummy = a.dummy", vec![]),
+    ] {
+        if let Some((sp, pw)) = spec(v, k) {
+            cases.push((sp, pw, q, prep));
+        }
+    }
+    for (sp, pw, q, prep) in cases {
+        let kind = sp.kind;
+        let mut s = open(&sp, &pw).unwrap();
+        for p in prep {
+            s.run_limit(p, 0, &mut |_| {}).unwrap();
+        }
+        let stmts = crate::app::explain_stmts(vec![Stmt { sql: q.into(), at: 0 }], kind.dialect());
+        let mut last = None;
+        for st in &stmts {
+            last = Some(s.run_limit(&st.sql, 1000, &mut |_| {}).unwrap_or_else(|e| panic!("{kind:?} {}: {}", st.sql, e.message)));
+        }
+        let t = rows(last.unwrap());
+        let p = crate::plan::parse(&t).unwrap_or_else(|| panic!("{kind:?}: not read: {t:?}"));
+        assert!(p.nodes.len() >= 2, "{kind:?}: {p:?}");
+        assert!(p.nodes.iter().all(|n| !n.op.is_empty()), "{kind:?}: {p:?}");
+        let joins_or_groups = p.nodes.iter().any(|n| matches!(crate::plan::kind(&n.op), crate::plan::Kind::Join | crate::plan::Kind::Sort));
+        assert!(joins_or_groups || kind == Kind::Sqlite, "{kind:?}: {:?}", p.nodes.iter().map(|n| &n.op).collect::<Vec<_>>());
+        eprintln!("{kind:?}: {:?}", p.nodes.iter().map(|n| format!("{}{} {}", "  ".repeat(n.depth), n.op, n.object)).collect::<Vec<_>>());
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

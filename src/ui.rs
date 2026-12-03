@@ -829,9 +829,21 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                 let (fill, stroke) = if r.hovered() { (v.widgets.hovered.weak_bg_fill, Stroke::new(1.0, v.widgets.hovered.bg_stroke.color)) } else { (idle_fill, idle_stroke) };
                 ui.painter().rect(plus.shrink(0.5), RADIUS, fill, stroke, egui::StrokeKind::Inside);
                 ui.painter().text(plus.center(), Align2::CENTER_CENTER, "+", FontId::proportional(16.0), v.text_color());
-                if r.on_hover_text(t("Новый скрипт (Ctrl+T)", "New script (Ctrl+T)")).clicked() {
+                let r = r.on_hover_text(t("Новый скрипт (Ctrl+T); правый щелчок — другие вкладки", "New script (Ctrl+T); right click: other tabs"));
+                if r.clicked() {
                     app.new_tab(None, String::new(), None);
                 }
+                r.context_menu(|ui| {
+                    if ui.button(format!("📄 {}", t("Новый скрипт", "New script"))).clicked() {
+                        app.new_tab(None, String::new(), None);
+                        ui.close();
+                    }
+                    let k = crate::keys::label(&app.settings.keys, crate::keys::Cmd::Compare);
+                    if ui.add(egui::Button::new(format!("⇄ {}", t("Сравнение запросов…", "Compare queries…"))).shortcut_text(k)).on_hover_text(t("Два запроса рядом: разница в тексте, планах и результатах", "Two queries side by side: what differs in text, plans and results")).clicked() {
+                        crate::diff_ui::open(app);
+                        ui.close();
+                    }
+                });
                 if let Some((a, b)) = drag {
                     let ws = app.ws_mut();
                     ws.tabs.swap(a, b);
@@ -1273,6 +1285,11 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
                 crate::design_ui::show(app, ui);
                 return;
             }
+        }
+        // A comparison: its two queries and what differs.
+        if app.tab().compare.is_some() {
+            crate::diff_ui::show(app, ui);
+            return;
         }
         toolbar(app, ui);
         crate::search::bar(app, ui);

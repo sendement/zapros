@@ -474,6 +474,31 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   Ctrl+Shift+Z, Ctrl+D a copy, Delete; tools by keys V R O D T B E A.
 - **SQLite triggers** (`CREATE TRIGGER … BEGIN …; END;`) run and split
   as one statement.
+- **Query plans, read.** Ctrl+E (or an `EXPLAIN` of your own, `EXPLAIN
+  ANALYZE` too) gives the plan as steps, whatever the database printed —
+  PostgreSQL's text, Oracle's DBMS_XPLAN, MySQL's tree (`FORMAT=TREE`;
+  MariaDB's table), SQLite's QUERY PLAN, ClickHouse's EXPLAIN — shown as:
+  a **tree** (each step's share of the cost or time as a bar, rows
+  expected → got, time; a click opens its conditions and keys), a
+  **diagram** (boxes, the data flowing up, links as thick as the rows
+  along them) or the **heaviest** steps first; the table as it came is a
+  click away. What's worth a look is marked: a whole table read where
+  rows are many, a cartesian product, a sort on disk or through a
+  temporary table, rows misestimated tenfold (stale statistics),
+  ClickHouse reading every granule.
+- **Compare queries** (right click on a tab row's "+", the command palette
+  or Ctrl+Shift+D): two queries side by side, each on the tab's
+  connection or one of its own, and what differs —
+  - **text**: lines only one side has, changed lines with their changed
+    words lit;
+  - **plans** (Explain both, or Ctrl+E in either): the steps one side
+    lacks, the same step's cost against the other's, the whole's cost
+    and time with the change in %;
+  - **data** (Run and compare, or Ctrl+Enter in either): the rows matched
+    by a key (given, or the first column when unique, else the whole
+    row), then the fields that differ (key, field, left, right), the rows
+    only one side has, the columns one lacks; numbers compared as numbers
+    (10.5 = 10.50). Both results as they are are a tick away.
 - **MySQL / MariaDB.** Databases in the tree with their tables (a comment
   or "~N rows"), views, functions, procedures, triggers and events;
   columns, keys and indexes of a table; their code by `SHOW CREATE`.
@@ -622,7 +647,8 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 |---|---|
 | Ctrl+Enter | run the statement at the cursor (or the selection) |
 | Ctrl+Shift+Enter, F5 | run the whole script |
-| Ctrl+E, F7 | explain plan |
+| Ctrl+E, F7 | explain plan (tree, diagram, heaviest steps) |
+| Ctrl+Shift+D | compare two queries: text, plans, data |
 | Shift+Esc | stop |
 | Ctrl+Alt+Enter · Ctrl+Alt+Backspace | commit · roll back |
 | Ctrl+Shift+O | structure panel (and its search) |
