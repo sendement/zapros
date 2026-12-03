@@ -4643,3 +4643,83 @@ fn query_block_in_a_script() {
     assert_eq!(n, printed.len().to_string());
     shot(&mut h, "query-block");
 }
+
+/// A whole schema dragged from the tree onto a board: its tables with
+/// their foreign keys' links; the grid; fields folded into the tail.
+#[test]
+fn board_whole_schema() {
+    use crate::board::Kind as B;
+    if std::env::var("ZAPROS_TEST_PG").is_err() {
+        return;
+    }
+    let (mut h, _g) = harness("board-schema", "select 1;\n", true);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "pg", None);
+    settle(&mut h);
+    // (The keys come just after the tables.)
+    for _ in 0..400 {
+        h.step();
+        if !h.state().hints_of(Some("pg")).keys.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!h.state().hints_of(Some("pg")).keys.is_empty(), "keys loaded");
+    let id = h.state_mut().new_board();
+    h.state_mut().open_nodes.insert(("pg".into(), vec![]));
+    settle(&mut h);
+    let canvas: egui::Rect = h.ctx.data(|d| d.get_temp(egui::Id::new("board-canvas"))).unwrap();
+    let public = h.query_all_by_label("public").last().expect("the schema in the library's tree").rect().center();
+    drag_to(&mut h, public, canvas.center(), 12);
+    settle(&mut h);
+    settle(&mut h);
+    let board = |h: &Harness<'static, App>| h.state().boards.open[&id].board.clone();
+    let b = board(&h);
+    let table = |b: &crate::board::Board, n: &str| b.items.iter().find(|i| matches!(&i.kind, B::Object { name, .. } if name == n)).cloned().unwrap_or_else(|| panic!("{n} on the board"));
+    let (orders, customers) = (table(&b, "orders"), table(&b, "customers"));
+    assert!(b.items.iter().any(|i| matches!(&i.kind, B::Zone { title, .. } if title == "public")), "a zone round the schema");
+    let auto = h.state().board_ui.auto.1.clone();
+    let fk = auto.iter().find(|a| a.fk && a.from == orders.id && a.to == customers.id).unwrap_or_else(|| panic!("{auto:?}"));
+    assert_eq!(orders.field_names().unwrap()[fk.from_field.unwrap()], "customer_id");
+    // Keys named id: nothing guessed by names.
+    assert!(auto.iter().all(|a| a.fk), "{auto:?}");
+    shot(&mut h, "board-schema");
+    // The grid: everything on it.
+    h.get_by_label("Сетка").click();
+    settle(&mut h);
+    for it in &board(&h).items {
+        assert!(it.rect.iter().all(|v| v % crate::board::GRID == 0.0), "{:?}", it.rect);
+    }
+    // Orders: only its keys and links; the rest in the tail, which opens.
+    let at = |h: &Harness<'static, App>, w: egui::Pos2| {
+        let b = &h.state().boards.open[&id].board;
+        canvas.min + (w.to_vec2() - egui::vec2(b.pan[0], b.pan[1])) * b.zoom
+    };
+    let o = table(&board(&h), "orders");
+    let p = at(&h, egui::pos2(o.rect[0] + 30.0, o.rect[1] + 8.0));
+    click_at(&mut h, p, egui::PointerButton::Secondary);
+    settle(&mut h);
+    h.get_by_label("Только ключи и связи").click();
+    settle(&mut h);
+    let o = table(&board(&h), "orders");
+    assert!(!o.fold.hidden.is_empty() && !o.fold.hidden.contains(&"customer_id".to_string()) && !o.fold.hidden.contains(&"id".to_string()), "{:?}", o.fold);
+    let tail = o.tail_rect().expect("a tail");
+    // A table without guesses by names: its link from orders stays (a key's).
+    h.get_by_label_contains("Связи 2/2").click();
+    settle(&mut h);
+    shot(&mut h, "board-schema-links");
+    h.get_by_label_contains("По именам полей").click();
+    settle(&mut h);
+    assert!(!board(&h).name_links);
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    settle(&mut h);
+    assert_eq!(h.state().board_ui.auto.1.len(), 1);
+    shot(&mut h, "board-schema-folded");
+    for _ in 0..50 {
+        h.step();
+    }
+    let p = at(&h, tail.center());
+    click_at(&mut h, p, egui::PointerButton::Primary);
+    settle(&mut h);
+    assert!(table(&board(&h), "orders").fold.open, "the tail opened");
+}

@@ -522,6 +522,12 @@ impl Session for Ch {
         Ok(qualify(super::pg::group_relations(rows), &[current]))
     }
 
+    fn keys(&mut self) -> Res<Vec<Constraint>> {
+        // (No foreign keys here: the primary key only.)
+        let rows = self.rows("SELECT 'p', database, table, 'primary key', name, '', '', '' FROM system.columns WHERE is_in_primary_key AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') ORDER BY database, table, position")?;
+        Ok(super::group_keys(rows))
+    }
+
     fn canceller(&self) -> Canceller {
         let (agent, base, user, key, running) = (side_agent(), self.base.clone(), self.user.clone(), self.password.clone(), self.running.clone());
         Arc::new(move || {

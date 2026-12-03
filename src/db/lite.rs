@@ -208,6 +208,20 @@ impl Session for Lite {
         Ok(super::pg::group_relations(rows))
     }
 
+    fn keys(&mut self) -> Res<Vec<Constraint>> {
+        let mut rows = self.rows("SELECT 'p', 'main', m.name, 'primary key', p.name, '', '', '' FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND p.pk > 0 ORDER BY m.name, p.pk", &[])?;
+        rows.extend(self.rows("SELECT 'f', 'main', m.name, 'fk' || f.id, f.\"from\", 'main', f.\"table\", coalesce(f.\"to\", '') FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, f.id, f.seq", &[])?);
+        let mut keys = super::group_keys(rows);
+        // (REFERENCES t without columns: t's primary key.)
+        let pks: Vec<Constraint> = keys.iter().filter(|c| !c.is_fk()).cloned().collect();
+        for k in keys.iter_mut().filter(|c| c.is_fk() && c.ref_cols.is_empty()) {
+            if let Some(p) = pks.iter().find(|p| p.table.eq_ignore_ascii_case(&k.ref_table)) {
+                k.ref_cols = p.cols.clone();
+            }
+        }
+        Ok(keys)
+    }
+
     fn canceller(&self) -> Canceller {
         let h = self.conn.get_interrupt_handle();
         Arc::new(move || h.interrupt())

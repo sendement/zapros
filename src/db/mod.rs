@@ -285,6 +285,49 @@ pub fn folder(name: &str) -> Obj {
     Obj { name: name.into(), kind: ObjKind::Folder, note: String::new(), leaf: false }
 }
 
+/// A table's primary key or one of its foreign keys (for the boards'
+/// links between tables).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Constraint {
+    pub schema: String,
+    pub table: String,
+    pub name: String,
+    pub cols: Vec<String>,
+    /// A foreign key: the table it refers to and its columns (no table:
+    /// the primary key).
+    pub ref_schema: String,
+    pub ref_table: String,
+    pub ref_cols: Vec<String>,
+}
+
+impl Constraint {
+    pub fn is_fk(&self) -> bool {
+        !self.ref_table.is_empty()
+    }
+}
+
+/// Keys from rows of (kind "p" / "f", schema, table, name, column, its
+/// schema, table, column referred to), a key's columns in order.
+pub fn group_keys(rows: Vec<Vec<String>>) -> Vec<Constraint> {
+    let mut out: Vec<Constraint> = Vec::new();
+    for r in rows {
+        let g = |k: usize| r.get(k).map(|s| s.trim().to_string()).unwrap_or_default();
+        let fk = g(0) == "f";
+        let (schema, table, name) = (g(1), g(2), g(3));
+        let same = out.last().is_some_and(|c| c.schema == schema && c.table == table && c.name == name && c.is_fk() == fk);
+        if !same {
+            out.push(Constraint { schema, table, name, ref_schema: if fk { g(5) } else { String::new() }, ref_table: if fk { g(6) } else { String::new() }, ..Default::default() });
+        }
+        let c = out.last_mut().unwrap();
+        c.cols.push(g(4));
+        if fk && !g(7).is_empty() {
+            c.ref_cols.push(g(7));
+        }
+    }
+    out
+}
+
 pub fn obj(name: impl Into<String>, kind: ObjKind, note: impl Into<String>, leaf: bool) -> Obj {
     Obj { name: name.into(), kind, note: note.into(), leaf }
 }
@@ -403,6 +446,10 @@ pub trait Session: Send {
     /// Functions and procedures with their parameters (where the
     /// database names them).
     fn routines(&mut self) -> Res<Vec<Routine>> {
+        Ok(Vec::new())
+    }
+    /// Primary and foreign keys of the user's tables.
+    fn keys(&mut self) -> Res<Vec<Constraint>> {
         Ok(Vec::new())
     }
     /// Stops what `run` is doing, from another thread.
@@ -657,6 +704,7 @@ pub enum What {
     Imported { key: String, result: Result<usize, String>, stopped: bool },
     Relations(Result<Vec<Relation>, String>),
     Routines(Vec<Routine>),
+    Keys(Vec<Constraint>),
     /// Where the transaction stands (after a run or a commit).
     Tx { auto: bool, pending: bool },
     TxDone { op: TxOp, result: Result<(), String> },
@@ -1288,6 +1336,9 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
                     // (Not there: no hints for calls, nothing more.)
                     if let Ok(r) = session.as_mut().unwrap().routines() {
                         tell(What::Routines(r));
+                    }
+                    if let Ok(k) = session.as_mut().unwrap().keys() {
+                        tell(What::Keys(k));
                     }
                 }
             }

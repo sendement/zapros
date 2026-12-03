@@ -631,6 +631,21 @@ impl Session for Ora {
         Ok(qualify(out, &[me]))
     }
 
+    fn keys(&mut self) -> Res<Vec<Constraint>> {
+        let rows = self.rows(
+            "SELECT DECODE(c.constraint_type, 'P', 'p', 'f'), c.owner, c.table_name, c.constraint_name, cc.column_name,
+                    NVL(r.owner, ' '), NVL(r.table_name, ' '), NVL(rc.column_name, ' ')
+               FROM all_constraints c JOIN all_users u ON u.username = c.owner
+               JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name AND cc.table_name = c.table_name
+               LEFT JOIN all_constraints r ON r.owner = c.r_owner AND r.constraint_name = c.r_constraint_name
+               LEFT JOIN all_cons_columns rc ON rc.owner = r.owner AND rc.constraint_name = r.constraint_name AND rc.position = cc.position
+              WHERE c.constraint_type IN ('P', 'R') AND u.oracle_maintained = 'N' AND c.table_name NOT LIKE 'BIN$%'
+              ORDER BY 2, 3, 4, cc.position",
+            &[],
+        )?;
+        Ok(super::group_keys(rows))
+    }
+
     fn routines(&mut self) -> Res<Vec<Routine>> {
         // The user's own and others' it may run (not Oracle's own schemas).
         let rows = self.rows(

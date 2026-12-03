@@ -11,7 +11,7 @@ use egui::{Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Rgb;
-use crate::db::{ObjKind, Relation};
+use crate::db::{Constraint, ObjKind, Relation};
 use crate::sql::Dialect;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -27,12 +27,60 @@ pub struct Board {
     /// The next item's or link's id.
     pub next: u64,
     pub backdrop: Backdrop,
+    /// Items stand on an invisible grid (`GRID` apart), their sizes its
+    /// multiples.
+    pub snap: bool,
+    /// Links drawn by themselves between tables: their foreign keys; by
+    /// their fields' names (a key `subs_id`, a field `main_subs_id`).
+    pub fk_links: bool,
+    pub name_links: bool,
+    /// Those of them hidden one by one (`AutoLink::key`).
+    pub hidden_auto: Vec<String>,
 }
 
 impl Default for Board {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), name: String::new(), items: Vec::new(), links: Vec::new(), pan: [0.0, 0.0], zoom: 1.0, next: 1, backdrop: Backdrop::Dots }
+        Self { id: crate::db::new_id(), name: String::new(), items: Vec::new(), links: Vec::new(), pan: [0.0, 0.0], zoom: 1.0, next: 1, backdrop: Backdrop::Dots, snap: false, fk_links: true, name_links: true, hidden_auto: Vec::new() }
     }
+}
+
+/// The grid's step (as the board's dots).
+pub const GRID: f32 = 24.0;
+
+/// To the nearest grid line.
+pub fn snap(v: f32) -> f32 {
+    (v / GRID).round() * GRID
+}
+
+/// Up to a whole number of grid steps (one at least).
+pub fn snap_up(v: f32) -> f32 {
+    ((v - 0.01) / GRID).ceil().max(1.0) * GRID
+}
+
+/// A table's fields as shown: some hidden under its tail.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fold {
+    /// Fields not shown on the card (by name): under its tail.
+    pub hidden: Vec<String>,
+    /// The tail open: those shown too, dimmed.
+    pub open: bool,
+    /// No links by fields' names to or from it.
+    pub no_auto: bool,
+}
+
+impl Fold {
+    pub fn is_plain(&self) -> bool {
+        *self == Fold::default()
+    }
+}
+
+/// A row of a table's card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Field(usize),
+    /// "N more fields": the hidden ones' row (how many).
+    Tail(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,6 +90,8 @@ pub struct Item {
     pub rect: [f32; 4],
     pub color: Rgb,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Fold::is_plain")]
+    pub fold: Fold,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,7 +182,20 @@ pub enum Kind {
     Workspace { ws: String, name: String, tabs: Vec<Snap>, note: String },
     /// A database's table, view, function, procedure…: its columns (or
     /// parameters) as last seen, and a note.
-    Object { conn: String, path: Vec<String>, obj: ObjKind, name: String, cols: Vec<(String, String)>, note: String },
+    Object {
+        conn: String,
+        path: Vec<String>,
+        obj: ObjKind,
+        name: String,
+        cols: Vec<(String, String)>,
+        note: String,
+        /// Its primary key and foreign keys, as the database says.
+        #[serde(default)]
+        keys: Vec<Constraint>,
+        /// Those were looked for (none found: it has none).
+        #[serde(default)]
+        keys_seen: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -446,10 +509,59 @@ impl Item {
         self.rect = [r.min.x, r.min.y, r.width(), r.height()];
     }
 
+    /// A table's fields' names (an entity's, a database table's).
+    pub fn field_names(&self) -> Option<Vec<&str>> {
+        match &self.kind {
+            Kind::Entity { fields, .. } => Some(fields.iter().map(|f| f.name.as_str()).collect()),
+            Kind::Object { cols, .. } => Some(cols.iter().map(|c| c.0.as_str()).collect()),
+            _ => None,
+        }
+    }
+
+    /// A table's rows in order: the fields shown, the tail of the hidden
+    /// ones, those too when it's open.
+    pub fn rows(&self) -> Vec<Row> {
+        let Some(names) = self.field_names() else { return (0..self.row_count()).map(Row::Field).collect() };
+        let hidden = |n: &str| self.fold.hidden.iter().any(|h| h == n);
+        let mut out: Vec<Row> = (0..names.len()).filter(|&k| !hidden(names[k])).map(Row::Field).collect();
+        let rest: Vec<usize> = (0..names.len()).filter(|&k| hidden(names[k])).collect();
+        if !rest.is_empty() {
+            out.push(Row::Tail(rest.len()));
+            if self.fold.open {
+                out.extend(rest.into_iter().map(Row::Field));
+            }
+        }
+        out
+    }
+
+    /// Where a field's row is (its middle; a hidden one: the tail's).
+    pub fn field_y(&self, f: usize) -> f32 {
+        let rows = self.rows();
+        let k = rows.iter().position(|r| *r == Row::Field(f)).or_else(|| rows.iter().position(|r| matches!(r, Row::Tail(_)))).unwrap_or(f);
+        self.row_y(k)
+    }
+
+    /// The tail's row (board units), if there is one.
+    pub fn tail_rect(&self) -> Option<Rect> {
+        let k = self.rows().iter().position(|r| matches!(r, Row::Tail(_)))?;
+        Some(Rect::from_center_size(Pos2::new(self.rect().center().x, self.row_y(k)), Vec2::new(self.rect[2], ROW_H)))
+    }
+
+    /// The field at a height (None: the head, the tail, the note).
+    pub fn field_at(&self, y: f32) -> Option<usize> {
+        let k = ((y - self.rect[1] - HEAD_H) / ROW_H).floor();
+        if k < 0.0 {
+            return None;
+        }
+        match self.rows().get(k as usize) {
+            Some(Row::Field(f)) => Some(*f),
+            _ => None,
+        }
+    }
+
     pub fn row_count(&self) -> usize {
         match &self.kind {
-            Kind::Entity { fields, .. } => fields.len(),
-            Kind::Object { cols, .. } => cols.len(),
+            Kind::Entity { .. } | Kind::Object { .. } => self.rows().len(),
             Kind::Notebook { snap, .. } if snap.alone() => match &snap.parts[0].what {
                 What::Query { cols, .. } => cols.len().min(MAX_ROWS),
                 _ => 0,
@@ -552,7 +664,11 @@ impl Item {
     /// Every place a link can end at, the item itself first, the deeper
     /// ones after the ones round them.
     pub fn anchors(&self) -> Vec<Anchor> {
-        let mut out = vec![Anchor { at: At::default(), rect: self.rect(), rows: (0..self.row_count()).map(|i| self.row_y(i)).collect() }];
+        let rows = match self.field_names() {
+            Some(n) => (0..n.len()).map(|f| self.field_y(f)).collect(),
+            None => (0..self.row_count()).map(|i| self.row_y(i)).collect(),
+        };
+        let mut out = vec![Anchor { at: At::default(), rect: self.rect(), rows }];
         let parts: Option<Vec<&Part>> = match &self.kind {
             Kind::Notebook { snap, .. } if !snap.alone() => Some(snap.parts.iter().collect()),
             Kind::Workspace { .. } => Some(Vec::new()),
@@ -589,6 +705,9 @@ impl Item {
     pub fn anchor_at(&self, p: Pos2) -> (At, Option<usize>) {
         let all = self.anchors();
         let a = all.iter().rev().find(|a| a.rect.contains(p)).unwrap_or(&all[0]);
+        if a.at == At::default() && self.field_names().is_some() {
+            return (a.at, self.field_at(p.y));
+        }
         let row = a.rows.iter().position(|y| (p.y - y).abs() <= ROW_H / 2.0);
         (a.at, row)
     }
@@ -682,6 +801,135 @@ impl Item {
         }
         self.set_rect(to);
     }
+
+    /// Put on the grid: its corner on a grid point, its size a whole
+    /// number of steps (a text's, a line's: just where it is).
+    pub fn snap_to_grid(&mut self) {
+        match &mut self.kind {
+            Kind::Line { a, b, .. } => {
+                for p in [a, b] {
+                    *p = [snap(p[0]), snap(p[1])];
+                }
+                let (a, b) = match &self.kind {
+                    Kind::Line { a, b, .. } => (*a, *b),
+                    _ => unreachable!(),
+                };
+                self.set_rect(Rect::from_two_pos(Pos2::new(a[0], a[1]), Pos2::new(b[0], b[1])));
+            }
+            Kind::Text { .. } | Kind::Stroke { .. } => {
+                let d = Vec2::new(snap(self.rect[0]) - self.rect[0], snap(self.rect[1]) - self.rect[1]);
+                self.shift(d);
+            }
+            _ => {
+                let r = self.rect();
+                let min = Pos2::new(snap(r.min.x), snap(r.min.y));
+                self.resize(Rect::from_min_size(min, Vec2::new(snap_up(r.width()), snap_up(r.height()))));
+            }
+        }
+    }
+
+    /// Its schema and name (a table's: bare, as the database names it).
+    pub fn table_name(&self) -> Option<(String, String)> {
+        match &self.kind {
+            Kind::Object { path, name, .. } => Some((if path.len() > 2 { path[0].clone() } else { String::new() }, name.split('(').next().unwrap_or(name).to_string())),
+            Kind::Entity { name, .. } => {
+                let (s, n) = name.rsplit_once('.').unwrap_or(("", name));
+                Some((s.trim().to_string(), n.trim().to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A table's primary key's fields (an entity's: those marked keys).
+    pub fn pk_fields(&self) -> Vec<usize> {
+        match &self.kind {
+            Kind::Entity { fields, .. } => (0..fields.len()).filter(|&k| fields[k].key).collect(),
+            Kind::Object { keys, cols, .. } => keys
+                .iter()
+                .find(|c| !c.is_fk())
+                .map(|c| c.cols.iter().filter_map(|n| cols.iter().position(|x| x.0.eq_ignore_ascii_case(n))).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Fields that are a foreign key's.
+    pub fn fk_fields(&self) -> Vec<usize> {
+        match &self.kind {
+            Kind::Object { keys, cols, .. } => keys.iter().filter(|c| c.is_fk()).flat_map(|c| c.cols.iter()).filter_map(|n| cols.iter().position(|x| x.0.eq_ignore_ascii_case(n))).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A link drawn by itself between two tables: from a foreign key, or by
+/// the fields' names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoLink {
+    /// What it's hidden by: `fk:…` or `name:…`.
+    pub key: String,
+    pub from: u64,
+    pub from_field: Option<usize>,
+    pub to: u64,
+    pub to_field: Option<usize>,
+    pub fk: bool,
+    /// The foreign key's name.
+    pub name: String,
+}
+
+impl AutoLink {
+    /// As a link (to route and draw it).
+    pub fn link(&self, color: Rgb) -> Link {
+        let style = LineStyle { dash: if self.fk { Dash::Solid } else { Dash::Dashed }, start: false, end: true, width: 1.4 };
+        Link { id: 0, from: self.from, to: self.to, from_field: self.from_field, to_field: self.to_field, label: String::new(), color, style, from_at: At::default(), to_at: At::default() }
+    }
+}
+
+/// Words for "the same table": names equal, schemas too when both said.
+fn same_table(a: &(String, String), b: &(String, String)) -> bool {
+    a.1.eq_ignore_ascii_case(&b.1) && (a.0.is_empty() || b.0.is_empty() || a.0.eq_ignore_ascii_case(&b.0))
+}
+
+/// Order for tables laid out together: each group of linked ones
+/// together (the biggest first), from its most linked table outwards;
+/// the lone ones after, as they came.
+pub fn order_by_links(n: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(a, b) in edges {
+        if a != b && a < n && b < n {
+            adj[a].push(b);
+            adj[b].push(a);
+        }
+    }
+    let mut seen = vec![false; n];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_degree: Vec<usize> = (0..n).collect();
+    by_degree.sort_by_key(|&k| std::cmp::Reverse(adj[k].len()));
+    for &s in &by_degree {
+        if seen[s] || adj[s].is_empty() {
+            continue;
+        }
+        let mut g = vec![s];
+        seen[s] = true;
+        let mut i = 0;
+        while i < g.len() {
+            let mut next: Vec<usize> = adj[g[i]].iter().copied().filter(|&x| !seen[x]).collect();
+            next.sort_by_key(|&k| std::cmp::Reverse(adj[k].len()));
+            next.dedup();
+            for x in next {
+                if !seen[x] {
+                    seen[x] = true;
+                    g.push(x);
+                }
+            }
+            i += 1;
+        }
+        groups.push(g);
+    }
+    groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
+    let mut out: Vec<usize> = groups.concat();
+    out.extend((0..n).filter(|&k| !seen[k]));
+    out
 }
 
 pub fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -728,7 +976,7 @@ impl Board {
     /// Adds an item (its height as it needs), on top; its id.
     pub fn add(&mut self, rect: Rect, color: Rgb, kind: Kind) -> u64 {
         let id = self.take_id();
-        let mut it = Item { id, rect: [rect.min.x, rect.min.y, rect.width(), rect.height()], color, kind };
+        let mut it = Item { id, rect: [rect.min.x, rect.min.y, rect.width(), rect.height()], color, kind, fold: Fold::default() };
         if let Some(h) = it.natural_h() {
             it.rect[3] = h;
         }
@@ -755,11 +1003,20 @@ impl Board {
 
     /// Items fit to their contents' height.
     pub fn fit_heights(&mut self) {
+        let snap = self.snap;
         for it in &mut self.items {
             if let Some(h) = it.natural_h() {
-                it.rect[3] = h;
+                it.rect[3] = if snap { snap_up(h) } else { h };
             }
         }
+    }
+
+    /// Everything put on the grid: places, and sizes as its multiples.
+    pub fn snap_all(&mut self) {
+        for it in &mut self.items {
+            it.snap_to_grid();
+        }
+        self.fit_heights();
     }
 
     /// The link's way (board units), first point to last: a field's end
@@ -778,8 +1035,11 @@ impl Board {
         // other tables and tabs.
         let holds = |r: Rect, x: Rect| r.expand(0.5).contains_rect(x);
         let mut walls = vec![ra, rb];
+        // (Only what's near the way counts: a big schema's far tables
+        // would only make the search slow.)
+        let near = ra.union(rb).expand(360.0);
         for it in &self.items {
-            if matches!(it.kind, Kind::Zone { .. } | Kind::Line { .. } | Kind::Stroke { .. }) {
+            if matches!(it.kind, Kind::Zone { .. } | Kind::Line { .. } | Kind::Stroke { .. }) || !it.rect().intersects(near) {
                 continue;
             }
             if it.id == a.id || it.id == b.id {
@@ -821,6 +1081,117 @@ impl Board {
             }
         }
         at
+    }
+
+    /// The links tables get by themselves (those hidden one by one left
+    /// out): from their foreign keys; by their fields' names — a field
+    /// named as another table's key (`subs_id`), or ending in it after
+    /// `_` (`main_subs_id`). Never by a key named just `id`: in many a
+    /// database every table's key is.
+    pub fn auto_links(&self) -> Vec<AutoLink> {
+        let mut out: Vec<AutoLink> = Vec::new();
+        let tables: Vec<(&Item, (String, String), Vec<String>)> = self
+            .items
+            .iter()
+            .filter_map(|it| Some((it, it.table_name()?, it.field_names()?.iter().map(|n| n.to_lowercase()).collect())))
+            .collect();
+        let conn_of = |it: &Item| match &it.kind {
+            Kind::Object { conn, .. } => Some(conn.clone()),
+            _ => None,
+        };
+        if self.fk_links {
+            for (a, an, af) in &tables {
+                let Kind::Object { keys, .. } = &a.kind else { continue };
+                for c in keys.iter().filter(|c| c.is_fk()) {
+                    let target = (c.ref_schema.clone(), c.ref_table.clone());
+                    for (b, bn, bf) in &tables {
+                        if !same_table(bn, &target) || (conn_of(a).is_some() && conn_of(b).is_some() && conn_of(a) != conn_of(b)) {
+                            continue;
+                        }
+                        let from_field = c.cols.first().and_then(|n| af.iter().position(|x| x.eq_ignore_ascii_case(n)));
+                        let to_field = c.ref_cols.first().and_then(|n| bf.iter().position(|x| x.eq_ignore_ascii_case(n))).or_else(|| b.pk_fields().first().copied());
+                        out.push(AutoLink { key: format!("fk:{}:{}:{}", a.id, c.name, b.id), from: a.id, from_field, to: b.id, to_field, fk: true, name: c.name.clone() });
+                        let _ = an;
+                    }
+                }
+            }
+        }
+        if self.name_links {
+            // Keys by name: the tables whose key it is (a known primary
+            // key, else a first field ending in "_id").
+            let mut keys: HashMap<String, Vec<(u64, usize)>> = HashMap::new();
+            for (it, _, f) in &tables {
+                if it.fold.no_auto {
+                    continue;
+                }
+                // (Keys not loaded yet: a table's first field ending in
+                // "_id" taken for its key. Views have none.)
+                let mut pk = it.pk_fields();
+                let guess = match &it.kind {
+                    Kind::Object { keys_seen, obj, .. } => !*keys_seen && *obj == ObjKind::Table,
+                    _ => false,
+                };
+                if guess && f.first().is_some_and(|n| n.ends_with("_id")) {
+                    pk = vec![0];
+                }
+                // (A key of several fields: none of them alone.)
+                if pk.len() == 1 && f[pk[0]] != "id" && !f[pk[0]].is_empty() {
+                    keys.entry(f[pk[0]].clone()).or_default().push((it.id, pk[0]));
+                }
+            }
+            for (a, _, af) in &tables {
+                if a.fold.no_auto {
+                    continue;
+                }
+                let a_pk = a.pk_fields();
+                let a_fk = a.fk_fields();
+                for (i, f) in af.iter().enumerate() {
+                    if f == "id" || a_fk.contains(&i) {
+                        continue;
+                    }
+                    // The field's name and each tail of it after a "_".
+                    let mut names = vec![f.as_str()];
+                    names.extend(f.char_indices().filter(|(_, c)| *c == '_').map(|(k, _)| &f[k + 1..]).filter(|t| !t.is_empty() && *t != "id"));
+                    for n in names {
+                        for &(bid, j) in keys.get(n).map(|v| v.as_slice()).unwrap_or(&[]) {
+                            if bid == a.id {
+                                continue;
+                            }
+                            // Both tables keyed by it: one to one, no way to tell which refers.
+                            if n == f && a_pk.contains(&i) {
+                                continue;
+                            }
+                            let joined = |x: &Link| (x.from == a.id && x.to == bid && x.from_field == Some(i)) || (x.to == a.id && x.from == bid && x.to_field == Some(i));
+                            if self.links.iter().any(joined) || out.iter().any(|l| l.from == a.id && l.to == bid && l.from_field == Some(i)) {
+                                continue;
+                            }
+                            out.push(AutoLink { key: format!("name:{}:{f}:{bid}", a.id), from: a.id, from_field: Some(i), to: bid, to_field: Some(j), fk: false, name: String::new() });
+                        }
+                    }
+                }
+            }
+        }
+        out.retain(|l| !self.hidden_auto.contains(&l.key));
+        out
+    }
+
+    /// What `auto_links` depends on, hashed (to keep them till it changes).
+    pub fn auto_sig(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.fk_links, self.name_links, &self.hidden_auto).hash(&mut h);
+        for it in &self.items {
+            if let (Some(n), Some(f)) = (it.table_name(), it.field_names()) {
+                (it.id, n, f, it.fold.no_auto, it.pk_fields()).hash(&mut h);
+                if let Kind::Object { keys, conn, .. } = &it.kind {
+                    (keys, conn).hash(&mut h);
+                }
+            }
+        }
+        for l in &self.links {
+            (l.from, l.to, l.from_field, l.to_field).hash(&mut h);
+        }
+        h.finish()
     }
 
     /// Everything's bounds (None: empty).
@@ -1431,7 +1802,7 @@ mod tests {
         let parts = parts_of(&[(false, "select 1 a;\nselect 1 a, 2 b;\ninsert into t select 1 x;".into())], Dialect::Postgres, &[]);
         let snap = Snap { tab: "t".into(), title: "s".into(), cell: None, parts };
         let mut b = Board::new("b");
-        let mut it = Item { id: 0, rect: [0.0, 0.0, 10.0, 10.0], color: [0, 0, 0], kind: Kind::Notebook { snap: snap.clone(), note: String::new() } };
+        let mut it = Item { id: 0, rect: [0.0, 0.0, 10.0, 10.0], color: [0, 0, 0], kind: Kind::Notebook { snap: snap.clone(), note: String::new() }, fold: Fold::default() };
         it.rect[2] = it.natural_w();
         let id = b.add(it.rect(), [0, 0, 0], it.kind.clone());
         let it = b.item(id).unwrap();
@@ -1446,7 +1817,7 @@ mod tests {
         }
         // A workspace of three such tabs: their frames apart, inside it.
         let ws = Kind::Workspace { ws: "w".into(), name: "W".into(), tabs: vec![snap.clone(), snap.clone(), snap], note: String::new() };
-        let mut it = Item { id: 0, rect: [0.0, 0.0, 10.0, 10.0], color: [0, 0, 0], kind: ws };
+        let mut it = Item { id: 0, rect: [0.0, 0.0, 10.0, 10.0], color: [0, 0, 0], kind: ws, fold: Fold::default() };
         it.rect[2] = it.natural_w().min(900.0);
         it.rect[3] = it.natural_h().unwrap();
         let inside = it.inside();
@@ -1459,7 +1830,7 @@ mod tests {
         }
         // A query alone: just its table, its columns linkable rows.
         let one = Snap { tab: "t".into(), title: "q".into(), cell: None, parts: parts_of(&[(false, "select 1 a, 2 b".into())], Dialect::Postgres, &[]) };
-        let it = Item { id: 0, rect: [0.0, 0.0, PART_W, 10.0], color: [0, 0, 0], kind: Kind::Notebook { snap: one, note: String::new() } };
+        let it = Item { id: 0, rect: [0.0, 0.0, PART_W, 10.0], color: [0, 0, 0], kind: Kind::Notebook { snap: one, note: String::new() }, fold: Fold::default() };
         assert_eq!(it.row_count(), 2);
         assert_eq!(it.natural_h(), Some(table_h(2)));
     }
@@ -1483,7 +1854,7 @@ mod tests {
         let sql: String = (0..12).map(|i| format!("select {i} a, 2 b, 3 c;\n")).collect();
         let snap = Snap { tab: "t".into(), title: "s".into(), cell: None, parts: parts_of(&[(false, sql)], Dialect::Postgres, &[]) };
         for kind in [Kind::Notebook { snap: snap.clone(), note: String::new() }, Kind::Workspace { ws: "w".into(), name: "W".into(), tabs: vec![snap; 9], note: String::new() }] {
-            let mut it = Item { id: 0, rect: [0.0, 0.0, 10.0, 10.0], color: [0, 0, 0], kind };
+            let mut it = Item { id: 0, rect: [0.0, 0.0, 10.0, 10.0], color: [0, 0, 0], kind, fold: Fold::default() };
             it.rect[2] = it.natural_w();
             let (w, h) = (it.rect[2], it.natural_h().unwrap());
             assert!((0.7..2.4).contains(&(w / h)), "{w} × {h}");
@@ -1540,5 +1911,116 @@ mod tests {
         // A board as JSON and back.
         let s = serde_json::to_string(&o.board).unwrap();
         assert_eq!(serde_json::from_str::<Board>(&s).unwrap(), o.board);
+    }
+
+    fn table(b: &mut Board, x: f32, name: &str, fields: &[(&str, bool)]) -> u64 {
+        let fields = fields.iter().map(|(f, k)| Field { name: f.to_string(), key: *k, ..Default::default() }).collect();
+        b.add(Rect::from_min_size(Pos2::new(x, 0.0), Vec2::new(200.0, 10.0)), [1, 2, 3], Kind::Entity { name: name.into(), fields, note: String::new() })
+    }
+
+    /// Links by names: a key subs_id ↔ subs_id, main_subs_id, subs_subs_id;
+    /// never a key named id; off for a table; one hidden.
+    #[test]
+    fn links_guessed_by_names() {
+        let mut b = Board::new("b");
+        let subs = table(&mut b, 0.0, "subs", &[("subs_id", true), ("name", false)]);
+        let pay = table(&mut b, 400.0, "pay", &[("pay_id", true), ("main_subs_id", false), ("subs_subs_id", false), ("subs_id", false), ("amount", false)]);
+        let users = table(&mut b, 800.0, "users", &[("id", true), ("name", false)]);
+        let _orders = table(&mut b, 1200.0, "orders", &[("id", true), ("users_id", false), ("user_id", false), ("pay_id", false)]);
+        let names = |b: &Board| {
+            let mut v: Vec<(u64, String, u64)> = b.auto_links().iter().map(|l| (l.from, b.item(l.from).unwrap().field_names().unwrap()[l.from_field.unwrap()].to_string(), l.to)).collect();
+            v.sort();
+            v
+        };
+        let got = names(&b);
+        assert!(got.contains(&(pay, "main_subs_id".into(), subs)) && got.contains(&(pay, "subs_subs_id".into(), subs)) && got.contains(&(pay, "subs_id".into(), subs)), "{got:?}");
+        // A key named id: nothing guessed by it.
+        assert!(!got.iter().any(|g| g.2 == users), "{got:?}");
+        // orders.pay_id → pay (pay_id is its key).
+        assert!(got.iter().any(|g| g.1 == "pay_id" && g.2 == pay), "{got:?}");
+        assert_eq!(got.len(), 4, "{got:?}");
+        // One hidden; a table without them; the switch off.
+        let key = b.auto_links()[0].key.clone();
+        b.hidden_auto.push(key.clone());
+        assert!(!b.auto_links().iter().any(|l| l.key == key));
+        b.hidden_auto.clear();
+        b.item_mut(subs).unwrap().fold.no_auto = true;
+        assert_eq!(names(&b).len(), 1);
+        b.item_mut(subs).unwrap().fold.no_auto = false;
+        b.name_links = false;
+        assert!(b.auto_links().is_empty());
+        // A link drawn by hand between the same fields: not guessed again.
+        b.name_links = true;
+        let id = b.take_id();
+        b.links.push(Link { id, from: pay, to: subs, from_field: Some(1), to_field: Some(0), label: String::new(), color: [0, 0, 0], style: LineStyle::default(), from_at: At::default(), to_at: At::default() });
+        assert_eq!(names(&b).len(), 3);
+    }
+
+    /// Foreign keys between database tables: field to field.
+    #[test]
+    fn links_from_foreign_keys() {
+        let mut b = Board::new("b");
+        let obj = |name: &str, cols: &[&str], keys: Vec<Constraint>| Kind::Object { conn: "c".into(), path: vec!["s".into(), "tables".into(), name.into()], obj: ObjKind::Table, name: name.into(), cols: cols.iter().map(|c| (c.to_string(), String::new())).collect(), note: String::new(), keys, keys_seen: true };
+        let pk = |t: &str| Constraint { schema: "s".into(), table: t.into(), name: "pk".into(), cols: vec!["id".into()], ..Default::default() };
+        let cust = b.add(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 10.0)), [0, 0, 0], obj("customers", &["id", "name"], vec![pk("customers")]));
+        let fk = Constraint { schema: "s".into(), table: "orders".into(), name: "orders_customer_fk".into(), cols: vec!["customer_id".into()], ref_schema: "s".into(), ref_table: "customers".into(), ref_cols: vec!["id".into()] };
+        let ord = b.add(Rect::from_min_size(Pos2::new(400.0, 0.0), Vec2::new(200.0, 10.0)), [0, 0, 0], obj("orders", &["id", "total", "customer_id"], vec![pk("orders"), fk]));
+        let v = b.auto_links();
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!((v[0].from, v[0].from_field, v[0].to, v[0].to_field, v[0].fk), (ord, Some(2), cust, Some(0), true));
+        assert_eq!(b.item(ord).unwrap().fk_fields(), vec![2]);
+        b.fk_links = false;
+        assert!(b.auto_links().is_empty());
+    }
+
+    /// Fields folded into the tail: links to them end at it; it opens.
+    #[test]
+    fn fields_folded_into_the_tail() {
+        let mut b = Board::new("b");
+        let id = table(&mut b, 0.0, "t", &[("a", true), ("b", false), ("c", false), ("d", false)]);
+        let it = b.item_mut(id).unwrap();
+        it.fold.hidden = vec!["b".into(), "c".into()];
+        assert_eq!(it.rows(), vec![Row::Field(0), Row::Field(3), Row::Tail(2)]);
+        assert_eq!(it.field_y(3), it.row_y(1));
+        assert_eq!(it.field_y(1), it.row_y(2), "a hidden one: at the tail");
+        assert_eq!(it.field_at(it.row_y(1)), Some(3));
+        assert_eq!(it.field_at(it.row_y(2)), None);
+        assert!(it.tail_rect().unwrap().contains(Pos2::new(50.0, it.row_y(2))));
+        it.fold.open = true;
+        assert_eq!(it.rows(), vec![Row::Field(0), Row::Field(3), Row::Tail(2), Row::Field(1), Row::Field(2)]);
+        b.fit_heights();
+        assert_eq!(b.item(id).unwrap().rect[3], HEAD_H + 5.0 * ROW_H + 6.0);
+    }
+
+    /// On the grid: places on its points, sizes its multiples.
+    #[test]
+    fn snapped_to_the_grid() {
+        let mut b = Board::new("b");
+        b.add(Rect::from_min_size(Pos2::new(13.0, 30.0), Vec2::new(170.0, 95.0)), [0, 0, 0], Kind::Frame { shape: Shape::Rect, text: String::new(), fill: true });
+        table(&mut b, 405.0, "t", &[("a", true)]);
+        b.snap = true;
+        b.snap_all();
+        for it in &b.items {
+            for v in it.rect {
+                assert_eq!(v % GRID, 0.0, "{:?}", it.rect);
+            }
+        }
+        assert_eq!(b.items[0].rect, [24.0, 24.0, 192.0, 96.0]);
+    }
+
+    #[test]
+    fn linked_tables_ordered_together() {
+        // 0–3, 3–4 linked; 1, 2 alone.
+        let o = order_by_links(5, &[(0, 3), (4, 3)]);
+        assert_eq!(o, vec![3, 0, 4, 1, 2]);
+    }
+
+    #[test]
+    fn keys_grouped() {
+        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let k = crate::db::group_keys(vec![r(&["p", "s", "t", "pk", "a", "", "", ""]), r(&["p", "s", "t", "pk", "b", "", "", ""]), r(&["f", "s", "t", "fk", "c", "s", "u", "x"])]);
+        assert_eq!(k.len(), 2);
+        assert_eq!(k[0].cols, ["a", "b"]);
+        assert!(k[1].is_fk() && k[1].ref_cols == ["x"]);
     }
 }

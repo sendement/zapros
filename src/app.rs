@@ -41,6 +41,8 @@ pub struct Live {
     pub known: Arc<Known>,
     pub rels_version: u64,
     pub rels_loading: bool,
+    /// Primary and foreign keys (for the boards).
+    pub keys: Arc<Vec<crate::db::Constraint>>,
 }
 
 /// Tables and routines for hints, as last loaded.
@@ -48,6 +50,7 @@ pub struct Live {
 pub struct Hints {
     pub rels: Arc<Vec<Relation>>,
     pub routines: Arc<Vec<crate::db::Routine>>,
+    pub keys: Arc<Vec<crate::db::Constraint>>,
 }
 
 /// `Hints` on the disk.
@@ -56,6 +59,7 @@ pub struct Hints {
 struct HintsFile {
     rels: Vec<Relation>,
     routines: Vec<crate::db::Routine>,
+    keys: Vec<crate::db::Constraint>,
 }
 
 fn hints_file(conn: &str) -> std::path::PathBuf {
@@ -657,7 +661,7 @@ impl App {
         // (What the tree had stays shown, looked at again once drawn.)
         self.mark_stale(&id, &[]);
         let seats = [(String::new(), Seat { worker: common, auto: crate::seats::starts_auto(&spec), pending: false, up: false })].into();
-        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false });
+        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default() });
     }
 
     /// Commit, roll back, or switch auto-commit in a session; asks first
@@ -854,13 +858,13 @@ impl App {
         for id in ids {
             let Ok(s) = std::fs::read_to_string(hints_file(&id)) else { continue };
             if let Ok(h) = serde_json::from_str::<HintsFile>(&s) {
-                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(h.routines) });
+                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(h.routines), keys: Arc::new(h.keys) });
             }
         }
     }
 
     /// Kept for later (written off the UI's thread).
-    fn keep_hints(&mut self, conn: &str, rels: Option<Arc<Vec<Relation>>>, routines: Option<Arc<Vec<crate::db::Routine>>>) {
+    fn keep_hints(&mut self, conn: &str, rels: Option<Arc<Vec<Relation>>>, routines: Option<Arc<Vec<crate::db::Routine>>>, keys: Option<Arc<Vec<crate::db::Constraint>>>) {
         let h = self.hint_cache.entry(conn.to_string()).or_default();
         if let Some(r) = rels {
             h.rels = r;
@@ -868,10 +872,13 @@ impl App {
         if let Some(r) = routines {
             h.routines = r;
         }
+        if let Some(k) = keys {
+            h.keys = k;
+        }
         let h = h.clone();
         let path = hints_file(conn);
         std::thread::spawn(move || {
-            let f = HintsFile { rels: (*h.rels).clone(), routines: (*h.routines).clone() };
+            let f = HintsFile { rels: (*h.rels).clone(), routines: (*h.routines).clone(), keys: (*h.keys).clone() };
             if let Ok(s) = serde_json::to_string(&f) {
                 std::fs::create_dir_all(path.parent().unwrap()).ok();
                 let tmp = path.with_extension("tmp");
@@ -890,7 +897,8 @@ impl App {
         let cached = self.hint_cache.get(c);
         let rels = live.map(|l| l.rels.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.rels.clone())).unwrap_or_default();
         let routines = live.map(|l| l.routines.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.routines.clone())).unwrap_or_default();
-        Hints { rels, routines }
+        let keys = live.map(|l| l.keys.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.keys.clone())).unwrap_or_default();
+        Hints { rels, routines, keys }
     }
 
     fn save_tree(&mut self) {
@@ -2097,7 +2105,12 @@ impl App {
                 What::Routines(r) => {
                     l.routines = Arc::new(r);
                     let r = l.routines.clone();
-                    self.keep_hints(&ev.conn, None, Some(r));
+                    self.keep_hints(&ev.conn, None, Some(r), None);
+                }
+                What::Keys(k) => {
+                    l.keys = Arc::new(k);
+                    let k = l.keys.clone();
+                    self.keep_hints(&ev.conn, None, None, Some(k));
                 }
                 What::Relations(r) => {
                     l.rels_loading = false;
@@ -2107,7 +2120,7 @@ impl App {
                             l.rels = Arc::new(v);
                             l.rels_version += 1;
                             let r = l.rels.clone();
-                            self.keep_hints(&ev.conn, Some(r), None);
+                            self.keep_hints(&ev.conn, Some(r), None, None);
                         }
                         Err(e) => {
                             let m = format!("{}: {e}", t("Не загрузить список таблиц", "Can't load the tables"));

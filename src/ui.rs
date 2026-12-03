@@ -1342,7 +1342,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         let conn = app.tab_conn(&ws, app.tab());
         let dialect = app.dialect_of(conn.as_deref());
         let dark = ui.visuals().dark_mode;
-        let crate::app::Hints { rels, routines } = app.hints_of(conn.as_deref());
+        let crate::app::Hints { rels, routines, .. } = app.hints_of(conn.as_deref());
         // Being typed in another window: shown as it goes, not changed here.
         let held = app.sync.held_elsewhere(&tab_id);
         if held && held_bar(ui) {

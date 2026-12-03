@@ -224,6 +224,10 @@ pub fn tree_rows(app: &mut App, ui: &mut egui::Ui) {
                     app.refresh_relations(&spec.id);
                     ui.close();
                 }
+                if ui.button(t("Всю базу на доску", "The whole database on the board")).on_hover_text(t("Все схемы: каждая в своей зоне, таблицы со связями ключей", "Every schema in a zone of its own, tables with their keys' links")).clicked() {
+                    crate::board_ui::schema_to_board(app, &spec.id, None);
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button(t("Новый скрипт с ним", "New script on it")).clicked() {
                     app.new_tab(None, String::new(), Some(spec.id.clone()));
@@ -589,9 +593,10 @@ fn children(app: &mut App, ui: &mut egui::Ui, conn: &str, kind: Kind, path: Vec<
                 };
                 kind_icon(app, ui, o.kind);
                 // (Objects can be dragged onto a board.)
-                let sense = if boardable(o.kind) { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+                let whole = matches!(o.kind, ObjKind::Schema | ObjKind::Database);
+                let sense = if boardable(o.kind) || whole { egui::Sense::click_and_drag() } else { egui::Sense::click() };
                 let n = ui.add(egui::Label::new(&label).sense(sense).selectable(false));
-                if boardable(o.kind) {
+                if boardable(o.kind) || whole {
                     n.dnd_set_drag_payload(crate::board::Drop { conn: conn.to_string(), path: p.clone(), obj: o.kind, name: o.name.clone() });
                     if n.dragged() {
                         drag_ghost(ui.ctx(), &o.name);
@@ -646,6 +651,14 @@ fn children(app: &mut App, ui: &mut egui::Ui, conn: &str, kind: Kind, path: Vec<
             _ => name,
         };
         crate::nav::menu(&name, act == Some(TreeAct::Menu), |ui| {
+            if matches!(o.kind, ObjKind::Schema | ObjKind::Database) {
+                let where_ = app.boards.last.clone().filter(|id| app.boards.list.iter().any(|(i, _)| i == id)).map(|b| format!("«{}»", app.boards.name(&b))).unwrap_or_else(|| t("новую", "a new one").to_string());
+                let what = if o.kind == ObjKind::Schema { t("Всю схему на доску", "The whole schema on the board") } else { t("Всю базу на доску", "The whole database on the board") };
+                if ui.button(format!("{what} {where_}")).on_hover_text(t("Все таблицы и вью со связями ключей; можно и перетащить схему на доску", "All its tables and views with their keys' links; the schema can be dragged onto a board too")).clicked() {
+                    crate::board_ui::schema_to_board(app, conn, Some(o.name.clone()));
+                    ui.close();
+                }
+            }
             if boardable(o.kind) {
                 if let Some(b) = app.boards.last.clone().filter(|id| app.boards.list.iter().any(|(i, _)| i == id)) {
                     if ui.button(format!("{} «{}»", t("На доску", "On the board"), app.boards.name(&b))).clicked() {

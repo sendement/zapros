@@ -1285,3 +1285,49 @@ fn plans_from_real_servers() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Primary and foreign keys, as each server declares them.
+#[test]
+fn keys_from_real_servers() {
+    let dir = std::env::temp_dir().join(format!("zapros-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lite = Spec { kind: Kind::Sqlite, database: dir.join("k.db").to_string_lossy().into_owned(), ..Default::default() };
+    let mut s = open(&lite, "").unwrap();
+    for q in ["create table p (pid integer primary key, n text)", "create table c (id integer primary key, p_ref int references p, x int)"] {
+        s.run_limit(q, 0, &mut |_| {}).unwrap();
+    }
+    let k = s.keys().unwrap();
+    let fk = k.iter().find(|c| c.is_fk()).expect("sqlite fk");
+    assert_eq!((fk.table.as_str(), fk.cols.clone(), fk.ref_table.as_str(), fk.ref_cols.clone()), ("c", vec!["p_ref".to_string()], "p", vec!["pid".to_string()]), "{k:?}");
+    assert!(k.iter().any(|c| !c.is_fk() && c.table == "p" && c.cols == ["pid"]), "{k:?}");
+    drop(s);
+    std::fs::remove_dir_all(&dir).ok();
+    for (v, kind) in [("ZAPROS_TEST_PG", Kind::Postgres), ("ZAPROS_TEST_MY", Kind::MySql)] {
+        let Some((sp, pw)) = spec(v, kind) else { continue };
+        let k = open(&sp, &pw).unwrap().keys().unwrap();
+        let fk = k.iter().find(|c| c.is_fk() && c.table == "orders" && c.ref_table == "customers").unwrap_or_else(|| panic!("{kind:?}: {k:?}"));
+        assert_eq!((fk.cols.clone(), fk.ref_cols.clone()), (vec!["customer_id".to_string()], vec!["id".to_string()]), "{kind:?}");
+        assert!(k.iter().any(|c| !c.is_fk() && c.table == "customers" && c.cols == ["id"]), "{kind:?}: {k:?}");
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_ORA", Kind::Oracle) {
+        let mut s = open(&sp, &pw).unwrap();
+        for q in ["drop table zk_c", "drop table zk_p"] {
+            s.run_limit(q, 0, &mut |_| {}).ok();
+        }
+        for q in ["create table zk_p (pid number primary key)", "create table zk_c (id number primary key, p_ref number references zk_p)"] {
+            s.run_limit(q, 0, &mut |_| {}).unwrap();
+        }
+        let k = s.keys();
+        for q in ["drop table zk_c", "drop table zk_p"] {
+            s.run_limit(q, 0, &mut |_| {}).ok();
+        }
+        let k = k.unwrap();
+        let fk = k.iter().find(|c| c.is_fk() && c.table == "ZK_C").unwrap_or_else(|| panic!("{k:?}"));
+        assert_eq!((fk.cols.clone(), fk.ref_table.as_str(), fk.ref_cols.clone()), (vec!["P_REF".to_string()], "ZK_P", vec!["PID".to_string()]));
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_CH", Kind::ClickHouse) {
+        let k = open(&sp, &pw).unwrap().keys().unwrap();
+        eprintln!("clickhouse: {:?}", k.iter().take(4).collect::<Vec<_>>());
+        assert!(k.iter().all(|c| !c.is_fk() && !c.cols.is_empty()), "{k:?}");
+    }
+}

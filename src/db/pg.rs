@@ -610,6 +610,24 @@ impl Session for Pg {
             .collect())
     }
 
+    fn keys(&mut self) -> Res<Vec<Constraint>> {
+        let rows = self.rows(
+            "select case c.contype when 'p' then 'p' else 'f' end, n.nspname::text, t.relname::text, c.conname::text, a.attname::text,
+                    coalesce(rn.nspname::text, ''), coalesce(rt.relname::text, ''), coalesce(ra.attname::text, '')
+               from pg_constraint c
+               join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace
+               cross join lateral unnest(c.conkey) with ordinality k(attnum, ord)
+               join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum
+               left join pg_class rt on rt.oid = c.confrelid left join pg_namespace rn on rn.oid = rt.relnamespace
+               left join pg_attribute ra on ra.attrelid = c.confrelid and ra.attnum = c.confkey[k.ord]
+              where c.contype in ('p', 'f') and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
+                and has_schema_privilege(n.oid, 'USAGE')
+              order by 2, 3, 4, k.ord",
+            &[],
+        )?;
+        Ok(super::group_keys(rows))
+    }
+
     fn server_id(&mut self) -> Option<String> {
         self.one("select pg_backend_pid()::text", &[]).ok()
     }

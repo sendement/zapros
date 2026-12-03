@@ -217,7 +217,7 @@ fn side_editor(app: &mut App, ui: &mut Ui, tab_id: &str, k: usize, c: &mut Compa
         }
     });
     let dialect = app.dialect_of(conn.as_deref());
-    let crate::app::Hints { rels, routines } = app.hints_of(conn.as_deref());
+    let crate::app::Hints { rels, routines, .. } = app.hints_of(conn.as_deref());
     let settings = app.settings.clone();
     let dark = ui.visuals().dark_mode;
     let mut rt = app.rt.remove(&key).unwrap_or_default();

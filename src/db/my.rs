@@ -664,6 +664,21 @@ impl Session for My {
         Ok(out)
     }
 
+    fn keys(&mut self) -> Res<Vec<Constraint>> {
+        let rows = self.rows(
+            &format!(
+                "SELECT IF(k.constraint_name = 'PRIMARY', 'p', 'f'), k.table_schema, k.table_name, k.constraint_name, k.column_name,
+                        coalesce(k.referenced_table_schema, ''), coalesce(k.referenced_table_name, ''), coalesce(k.referenced_column_name, '')
+                   FROM information_schema.key_column_usage k
+                  WHERE k.table_schema NOT IN ({}) AND (k.constraint_name = 'PRIMARY' OR k.referenced_table_name IS NOT NULL)
+                  ORDER BY 2, 3, 4, k.ordinal_position",
+                sys_list()
+            ),
+            &[],
+        )?;
+        Ok(super::group_keys(rows))
+    }
+
     fn server_id(&mut self) -> Option<String> {
         Some(self.conn.connection_id().to_string())
     }

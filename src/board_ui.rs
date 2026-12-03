@@ -7,7 +7,7 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::app::App;
-use crate::board::{self, At, Backdrop, Board, Dash, Field, Item, Kind, LineStyle, Link, Part, Pattern, Shape, Snap, What, CODE_LINE_H, HEAD_H, MAX_ROWS, NOTE_LINE_H, PAD, ROW_H, SUB_HEAD};
+use crate::board::{self, At, AutoLink, Backdrop, Board, Dash, Field, Fold, Item, Kind, LineStyle, Link, Part, Pattern, Row, Shape, Snap, What, CODE_LINE_H, HEAD_H, MAX_ROWS, NOTE_LINE_H, PAD, ROW_H, SUB_HEAD};
 use crate::config::Rgb;
 use crate::db::ObjKind;
 use crate::editor::rgb;
@@ -96,8 +96,10 @@ enum Gesture {
     #[default]
     None,
     Pan,
-    /// Moving the picked items.
-    Move,
+    /// Moving the picked items: how far the pointer went, the item held
+    /// and where it started (on the grid: it lands on its points, the
+    /// rest along).
+    Move(Vec2, u64, Pos2),
     /// Resizing an item by its corner.
     Resize(u64),
     /// A line's end dragged (true: its second).
@@ -139,6 +141,12 @@ pub struct State {
     pub win: Option<Win>,
     /// What the right-click menu is about.
     menu: Option<Win>,
+    /// …a link drawn by itself (its key), a table's field.
+    menu_auto: Option<String>,
+    menu_field: Option<usize>,
+    /// The tables' links drawn by themselves, kept till what they come
+    /// from changes (`Board::auto_sig`).
+    pub auto: (u64, Vec<AutoLink>),
 }
 
 /// What the properties' window (or the right-click menu) is about.
@@ -150,7 +158,7 @@ pub enum Win {
 
 impl Default for State {
     fn default() -> Self {
-        Self { tool: Tool::Select, color: crate::config::COLORS[0], width: 3.0, line: LineStyle::default(), sel: Vec::new(), sel_link: None, sub: None, edit: None, edit_fresh: 0, gesture: Gesture::None, focus_prop: 0, find: String::new(), lib: true, win: None, menu: None }
+        Self { tool: Tool::Select, color: crate::config::COLORS[0], width: 3.0, line: LineStyle::default(), sel: Vec::new(), sel_link: None, sub: None, edit: None, edit_fresh: 0, gesture: Gesture::None, focus_prop: 0, find: String::new(), lib: true, win: None, menu: None, menu_auto: None, menu_field: None, auto: (0, Vec::new()) }
     }
 }
 
@@ -213,6 +221,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
     }
     canvas(app, ui, &mut open);
     props_window(app, ui, &mut open.board);
+    // On the grid: whatever came meanwhile (dropped, typed, set) put on it.
+    if open.board.snap && matches!(app.board_ui.gesture, Gesture::None) {
+        open.board.snap_all();
+    }
     open.board.fit_heights();
     // A step when nothing's held or typed.
     let busy = !matches!(app.board_ui.gesture, Gesture::None) || ui.ctx().memory(|m| m.focused()).is_some_and(|f| ui.ctx().read_response(f).is_some_and(|r| r.changed()) || ui.input(|i| i.pointer.any_down()));
@@ -300,6 +312,23 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
             open.redo();
             let _ = board::save(&open.board);
         }
+        ui.separator();
+        let b = &mut open.board;
+        if ui.checkbox(&mut b.snap, t("Сетка", "Grid")).on_hover_text(t("Привязка к невидимой сетке в клетку: элементы встают по клеткам, их размеры кратны клетке. С Alt — двигать свободно", "Snap to an invisible grid: items stand on its cells, their sizes are its multiples. With Alt: move freely")).changed() && b.snap {
+            b.snap_all();
+        }
+        let n_on = b.fk_links as u8 + b.name_links as u8;
+        ui.menu_button(format!("{} {n_on}/2", t("Связи", "Links")), |ui| {
+            ui.set_min_width(320.0);
+            ui.checkbox(&mut b.fk_links, t("Внешние ключи", "Foreign keys")).on_hover_text(t("Стрелки внешних ключей между таблицами из баз — как они объявлены в базе", "Foreign keys' arrows between the databases' tables, as declared there"));
+            ui.checkbox(&mut b.name_links, t("По именам полей (пунктир)", "By fields' names (dashed)")).on_hover_text(t("Ключ subs_id у одной таблицы — поле subs_id, main_subs_id или subs_subs_id у другой. Ключи с именем id не считаются", "A key subs_id in one table: a field subs_id, main_subs_id or subs_subs_id in another. Keys named id don't count"));
+            ui.label(RichText::new(t("Отдельную связь скрывает правый щелчок по ней; угадывание у таблицы выключается в её свойствах", "A right click on a link hides it; guessing is turned off for a table in its properties")).small().weak());
+            if !b.hidden_auto.is_empty() && ui.button(format!("{} ({})", t("Вернуть скрытые связи", "Bring back the hidden links"), b.hidden_auto.len())).clicked() {
+                b.hidden_auto.clear();
+            }
+        })
+        .response
+        .on_hover_text(t("Связи, которые таблицы получают сами: внешние ключи и угаданные по именам полей", "Links tables get by themselves: foreign keys and guessed by fields' names"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("⤢").on_hover_text(t("Показать всё", "Show everything")).clicked() {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("board-fit"), true));
@@ -481,6 +510,43 @@ fn add_menu(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     if let Some(lib) = picked {
         let at = center_of_view(app, ui.ctx(), &open.board);
         add_lib(app, &mut open.board, &lib, at, false);
+        ui.close();
+    }
+    ui.separator();
+    ui.label(RichText::new(t("Схема или база целиком", "A whole schema or database")).strong());
+    let mut whole: Option<(String, Option<String>)> = None;
+    egui::ScrollArea::vertical().id_salt("board-add-schemas").max_height(160.0).show(ui, |ui| {
+        let mut any = false;
+        for spec in app.conns.list.clone() {
+            let rels = app.hints_of(Some(&spec.id)).rels;
+            if rels.is_empty() {
+                continue;
+            }
+            any = true;
+            let mut schemas: Vec<String> = rels.iter().map(|r| r.schema.clone()).collect();
+            schemas.dedup();
+            schemas.sort();
+            schemas.dedup();
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(format!("🗄 {}", spec.title())).on_hover_text(t("Все схемы подключения: каждая в своей зоне", "All the connection's schemas: each in a zone of its own")).clicked() {
+                    whole = Some((spec.id.clone(), None));
+                }
+                if schemas.len() > 1 || spec.kind != crate::db::Kind::Sqlite {
+                    for sch in &schemas {
+                        if ui.small_button(sch).clicked() {
+                            whole = Some((spec.id.clone(), Some(sch.clone())));
+                        }
+                    }
+                }
+            });
+        }
+        if !any {
+            ui.label(RichText::new(t("Подключитесь к базе — её схемы появятся здесь", "Connect to a database: its schemas show here")).weak().small());
+        }
+    });
+    if let Some((conn, sch)) = whole {
+        let at = center_of_view(app, ui.ctx(), &open.board);
+        add_schema(app, &mut open.board, &conn, sch.as_deref(), at);
         ui.close();
     }
     ui.separator();
@@ -700,6 +766,31 @@ pub fn put_on_last(app: &mut App, what: impl FnOnce(&mut App, &mut Board, Pos2))
     app.toast(format!("{} «{name}»", t("Добавлено на доску", "Put on the board")));
 }
 
+/// A schema (None: the whole database) put on the last board shown, or
+/// on a new one named after it; that board opened.
+pub fn schema_to_board(app: &mut App, conn: &str, schema: Option<String>) {
+    let last = app.boards.last.clone().filter(|id| app.boards.list.iter().any(|(i, _)| i == id));
+    let id = match last {
+        Some(id) => id,
+        None => {
+            let id = app.new_board();
+            let name = schema.clone().or_else(|| app.spec(conn).map(|s| s.title())).unwrap_or_default();
+            app.rename_board(&id, &name);
+            id
+        }
+    };
+    app.open_board(&id);
+    app.boards.last = Some(id.clone());
+    let Some(mut open) = app.boards.get(&id).map(std::mem::take) else { return };
+    let at = center_of_view(app, &app.ctx.clone(), &open.board);
+    add_schema(app, &mut open.board, conn, schema.as_deref(), at);
+    open.board.fit_heights();
+    if open.commit() {
+        let _ = board::save(&open.board);
+    }
+    app.boards.open.insert(id, open);
+}
+
 /// The board point at the canvas' middle (last frame's canvas).
 fn center_of_view(_app: &App, ctx: &egui::Context, b: &Board) -> Pos2 {
     let r: Rect = ctx.data(|d| d.get_temp(egui::Id::new("board-canvas"))).unwrap_or(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
@@ -755,7 +846,7 @@ fn refreshed(app: &App, old: &Snap) -> Option<Snap> {
 /// Puts an item of this kind at `at` (its middle; `exact`: right there,
 /// else where it covers nothing), picked; its id.
 fn place(app: &mut App, b: &mut Board, kind: Kind, w: f32, color: Rgb, at: Pos2, exact: bool) -> u64 {
-    let mut probe = Item { id: 0, rect: [0.0, 0.0, w, 100.0], color, kind };
+    let mut probe = Item { id: 0, rect: [0.0, 0.0, w, 100.0], color, kind, fold: Fold::default() };
     let w = if matches!(probe.kind, Kind::Notebook { .. } | Kind::Workspace { .. }) { probe.natural_w() } else { w };
     probe.rect[2] = w;
     let size = Vec2::new(w, probe.natural_h().unwrap_or(100.0));
@@ -893,20 +984,181 @@ pub fn add_object(app: &mut App, b: &mut Board, d: &board::Drop, at: Pos2, exact
         app.request_children(&d.conn, p);
     }
     let cols = columns_of(app, d);
+    let (keys, keys_seen) = keys_of(app, &d.conn, &d.path, &d.name);
     let color = app.board_ui.color;
-    place(app, b, Kind::Object { conn: d.conn.clone(), path: d.path.clone(), obj: d.obj, name: d.name.clone(), cols, note: String::new() }, 240.0, color, at, exact)
+    place(app, b, Kind::Object { conn: d.conn.clone(), path: d.path.clone(), obj: d.obj, name: d.name.clone(), cols, note: String::new(), keys, keys_seen }, 240.0, color, at, exact)
+}
+
+/// Most tables put on at once.
+const SCHEMA_MAX: usize = 600;
+/// Tables wider than this: only their keys, links and first fields shown
+/// (the rest folded into the tail).
+const WIDE_TABLE: usize = 15;
+
+/// Boxes laid left to right in rows `width` wide, `gap` apart: their
+/// places (from 0, 0) and the size they take.
+fn lay_out(sizes: &[Vec2], width: f32, gap: f32) -> (Vec<Pos2>, Vec2) {
+    let mut out = Vec::with_capacity(sizes.len());
+    let (mut x, mut y, mut row_h, mut used) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for s in sizes {
+        if x > 0.0 && x + s.x > width {
+            x = 0.0;
+            y += row_h + gap;
+            row_h = 0.0;
+        }
+        out.push(Pos2::new(x, y));
+        used = used.max(x + s.x);
+        x += s.x + gap;
+        row_h = row_h.max(s.y);
+    }
+    (out, Vec2::new(used, y + row_h))
+}
+
+/// A width that lays these out about as wide as 1.5 times tall.
+fn wide_enough(sizes: &[Vec2], gap: f32) -> f32 {
+    let area: f32 = sizes.iter().map(|s| (s.x + gap) * (s.y + gap)).sum();
+    let widest = sizes.iter().map(|s| s.x).fold(0.0, f32::max);
+    (area * 1.5).sqrt().max(widest)
+}
+
+/// A schema of a connection (None: all of them) put on the board whole:
+/// its tables and views as the hints know them, each schema in a zone of
+/// its own, tables linked to each other near each other.
+pub fn add_schema(app: &mut App, b: &mut Board, conn: &str, schema: Option<&str>, at: Pos2) {
+    let h = app.hints_of(Some(conn));
+    let mut rels: Vec<&crate::db::Relation> = h.rels.iter().filter(|r| schema.is_none_or(|s| r.schema.eq_ignore_ascii_case(s))).collect();
+    if rels.is_empty() {
+        if app.live.contains_key(conn) {
+            app.refresh_relations(conn);
+            app.toast(t("Список таблиц ещё загружается — повторите через несколько секунд", "The tables are still loading: try again in a few seconds"));
+        } else {
+            app.toast(t("Таблиц не знаю: подключитесь к базе", "No tables known: connect to the database"));
+        }
+        return;
+    }
+    let cut = rels.len() > SCHEMA_MAX;
+    rels.truncate(SCHEMA_MAX);
+    let sqlite = app.spec(conn).is_some_and(|s| s.kind == crate::db::Kind::Sqlite);
+    let in_folder = |app: &App, s: &str, folder: &str, name: &str| {
+        let p = if sqlite { vec![folder.to_string()] } else { vec![s.to_string(), folder.to_string()] };
+        matches!(app.tree.get(&(conn.to_string(), p)), Some(crate::app::Node::Ready(v)) if v.iter().any(|o| o.name == name))
+    };
+    let mut schemas: Vec<String> = Vec::new();
+    for r in &rels {
+        if !schemas.contains(&r.schema) {
+            schemas.push(r.schema.clone());
+        }
+    }
+    // Each schema: its tables laid out in a board of their own, a zone round.
+    let gap = board::GRID * 3.0;
+    let mut blocks: Vec<(String, Board, Vec<(u64, Pos2)>, Vec2)> = Vec::new();
+    for sch in &schemas {
+        let mut tb = Board::default();
+        for r in rels.iter().filter(|r| r.schema == *sch) {
+            let obj = if in_folder(app, sch, "matviews", &r.name) {
+                ObjKind::MatView
+            } else if in_folder(app, sch, "views", &r.name) {
+                ObjKind::View
+            } else {
+                ObjKind::Table
+            };
+            let folder = match obj {
+                ObjKind::MatView => "matviews",
+                ObjKind::View => "views",
+                _ => "tables",
+            };
+            let path = if sqlite { vec![folder.to_string(), r.name.clone()] } else { vec![sch.clone(), folder.to_string(), r.name.clone()] };
+            let (keys, keys_seen) = keys_of(app, conn, &path, &r.name);
+            let kind = Kind::Object { conn: conn.to_string(), path, obj, name: r.name.clone(), cols: r.cols.clone(), note: String::new(), keys, keys_seen };
+            tb.add(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 100.0)), [0, 0, 0], kind);
+        }
+        // Wide tables: their keys, links and first fields; the rest folded.
+        let auto = tb.auto_links();
+        let ids: Vec<u64> = tb.items.iter().map(|i| i.id).collect();
+        for id in &ids {
+            let keep = linked_fields(&tb, &auto, *id);
+            if let Some(it) = tb.item_mut(*id) {
+                let names: Vec<String> = it.field_names().unwrap_or_default().iter().map(|s| s.to_string()).collect();
+                if names.len() > WIDE_TABLE {
+                    it.fold.hidden = names.iter().enumerate().filter(|(k, _)| *k >= 10 && !keep.contains(k)).map(|(_, n)| n.clone()).collect();
+                }
+            }
+        }
+        tb.fit_heights();
+        let index = |id: u64| ids.iter().position(|x| *x == id).unwrap_or(0);
+        let edges: Vec<(usize, usize)> = auto.iter().map(|a| (index(a.from), index(a.to))).collect();
+        let order = board::order_by_links(ids.len(), &edges);
+        let sizes: Vec<Vec2> = order.iter().map(|&k| tb.items[k].rect().size()).collect();
+        let (pos, size) = lay_out(&sizes, wide_enough(&sizes, gap), gap);
+        let places: Vec<(u64, Pos2)> = order.iter().zip(pos).map(|(&k, p)| (ids[k], p)).collect();
+        blocks.push((sch.clone(), tb, places, size));
+    }
+    // The zones side by side, about as wide as tall.
+    let (pad, head) = (board::GRID * 1.5, board::GRID * 2.5);
+    let zone_sizes: Vec<Vec2> = blocks.iter().map(|bl| bl.3 + Vec2::new(pad * 2.0, pad + head)).collect();
+    let (zpos, total) = lay_out(&zone_sizes, wide_enough(&zone_sizes, gap * 2.0), gap * 2.0);
+    let c = b.free_spot(at, total);
+    let origin = Pos2::new(board::snap(c.x - total.x / 2.0), board::snap(c.y - total.y / 2.0));
+    let mut put = Vec::new();
+    let title = app.spec(conn).map(|s| s.title()).unwrap_or_default();
+    for (k, ((sch, tb, places, _), zp)) in blocks.into_iter().zip(zpos).enumerate() {
+        let color = crate::config::COLORS[k % 8];
+        let zmin = origin + zp.to_vec2();
+        let zone = if sqlite || sch.is_empty() { title.clone() } else { sch.clone() };
+        b.add(Rect::from_min_size(zmin, zone_sizes[k]), color, Kind::Zone { title: zone, pattern: Pattern::Plain });
+        for (id, p) in places {
+            let Some(it) = tb.item(id) else { continue };
+            let r = Rect::from_min_size(zmin + Vec2::new(pad, head) + p.to_vec2(), Vec2::new(it.rect[2], 100.0));
+            let nid = b.add(r, color, it.kind.clone());
+            if let Some(n) = b.item_mut(nid) {
+                n.fold = it.fold.clone();
+            }
+            put.push(nid);
+        }
+    }
+    b.fit_heights();
+    let n = put.len();
+    app.board_ui.sel = put;
+    app.board_ui.sel_link = None;
+    app.board_ui.sub = None;
+    app.ctx.data_mut(|d| d.insert_temp(egui::Id::new("board-fit"), true));
+    let what = match schema {
+        Some(s) => format!("«{s}»"),
+        None => format!("«{title}»"),
+    };
+    let mut msg = format!("{} {what}: {n} {}", t("На доске", "On the board"), t("табл.", "tables"));
+    if cut {
+        msg.push_str(&format!(" ({} {SCHEMA_MAX})", t("первые", "the first")));
+    }
+    app.toast(msg);
+}
+
+/// A table's keys as last loaded (and whether they were: none loaded
+/// for its connection yet, it's asked again later).
+fn keys_of(app: &App, conn: &str, path: &[String], name: &str) -> (Vec<crate::db::Constraint>, bool) {
+    let all = app.hints_of(Some(conn)).keys;
+    if all.is_empty() {
+        return (Vec::new(), false);
+    }
+    let schema = if path.len() > 2 { path[0].as_str() } else { "" };
+    let bare = name.split('(').next().unwrap_or(name);
+    let mine = all.iter().filter(|c| c.table.eq_ignore_ascii_case(bare) && (schema.is_empty() || c.schema.is_empty() || c.schema.eq_ignore_ascii_case(schema))).cloned().collect();
+    (mine, true)
 }
 
 /// Columns arrived since an object was put on: filled in.
 fn fill_columns(app: &App, b: &mut Board) {
     for it in &mut b.items {
-        if let Kind::Object { conn, path, obj, name, cols, .. } = &mut it.kind {
+        if let Kind::Object { conn, path, obj, name, cols, keys, keys_seen, .. } = &mut it.kind {
             if cols.is_empty() {
                 let d = board::Drop { conn: conn.clone(), path: path.clone(), obj: *obj, name: name.clone() };
                 let got = columns_of(app, &d);
                 if !got.is_empty() {
                     *cols = got;
                 }
+            }
+            if !*keys_seen && matches!(obj, ObjKind::Table) {
+                (*keys, *keys_seen) = keys_of(app, conn, path, name);
             }
         }
     }
@@ -1133,7 +1385,8 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                             st.sel.push(id);
                         }
                         st.sel_link = None;
-                        Gesture::Move
+                        let start = b.item(id).map_or(w, |it| it.rect().min);
+                        Gesture::Move(Vec2::ZERO, id, start)
                     } else if shift {
                         Gesture::Band(w, w)
                     } else {
@@ -1153,25 +1406,41 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
             };
         }
     }
+    // On the grid (Alt held: free).
+    let grid = b.snap && !ui.input(|i| i.modifiers.alt);
+    let on_grid = |p: Pos2| if grid { Pos2::new(board::snap(p.x), board::snap(p.y)) } else { p };
     if resp.dragged_by(egui::PointerButton::Primary) {
         let d = resp.drag_delta() / view.zoom;
         match &mut st.gesture {
             Gesture::Pan => view.pan -= d,
-            Gesture::Move => {
-                for it in b.items.iter_mut().filter(|i| st.sel.contains(&i.id)) {
-                    it.shift(d);
+            Gesture::Move(total, held, start) => {
+                *total += d;
+                // The one held lands on the grid's points, the rest along.
+                let step = match b.item(*held) {
+                    Some(it) if grid => on_grid(*start + *total) - it.rect().min,
+                    _ => d,
+                };
+                if step != Vec2::ZERO {
+                    for it in b.items.iter_mut().filter(|i| st.sel.contains(&i.id)) {
+                        it.shift(step);
+                    }
                 }
             }
             Gesture::Resize(id) => {
                 if let (Some(it), Some(w)) = (b.item_mut(*id), wp) {
                     let r = it.rect();
-                    let to = Rect::from_min_max(r.min, Pos2::new(w.x.max(r.min.x + 30.0), w.y.max(r.min.y + 20.0)));
+                    let to = if grid {
+                        let w = on_grid(w);
+                        Rect::from_min_max(r.min, Pos2::new(w.x.max(r.min.x + board::GRID), w.y.max(r.min.y + board::GRID)))
+                    } else {
+                        Rect::from_min_max(r.min, Pos2::new(w.x.max(r.min.x + 30.0), w.y.max(r.min.y + 20.0)))
+                    };
                     it.resize(to);
                 }
             }
             Gesture::End(id, which) => {
                 if let (Some(it), Some(w)) = (b.item_mut(*id), wp) {
-                    it.set_end(*which, w);
+                    it.set_end(*which, on_grid(w));
                 }
             }
             Gesture::Draw(pts) => {
@@ -1192,6 +1461,7 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     if resp.drag_stopped_by(egui::PointerButton::Primary) {
         match std::mem::take(&mut st.gesture) {
             Gesture::Make(a, z) => {
+                let (a, z) = (on_grid(a), on_grid(z));
                 let r = Rect::from_two_pos(a, z);
                 let id = make(b, st, r, a);
                 st.sel = vec![id];
@@ -1249,6 +1519,10 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                             // A statement inside: picked; a block's fold
                             // button: folds it.
                             if let Some(it) = b.item_mut(id) {
+                                // A table's tail: its hidden fields shown or folded.
+                                if it.tail_rect().is_some_and(|r| r.contains(w)) {
+                                    it.fold.open = !it.fold.open;
+                                }
                                 let hit = it.inside().parts.into_iter().find(|(_, _, r)| r.contains(w));
                                 if let Some((k, j, r)) = hit {
                                     st.sub = Some((k, j));
@@ -1292,6 +1566,8 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     if resp.secondary_clicked() {
         if let Some(p) = resp.interact_pointer_pos() {
             let w = view.w(p);
+            st.menu_auto = None;
+            st.menu_field = None;
             st.menu = match b.hit(w, slack) {
                 Some(id) => {
                     if !st.sel.contains(&id) {
@@ -1300,6 +1576,7 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                     st.sel_link = None;
                     if let Some(it) = b.item(id) {
                         st.sub = it.inside().parts.into_iter().find(|(_, _, r)| r.contains(w)).map(|(k, j, _)| (k, j));
+                        st.menu_field = it.field_names().and_then(|_| it.field_at(w.y));
                     }
                     Some(Win::Item(id))
                 }
@@ -1307,6 +1584,9 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                     let l = b.links.iter().find(|l| b.link_dist(l, w) <= slack + 3.0 / view.zoom).map(|l| l.id);
                     st.sel.clear();
                     st.sel_link = l;
+                    if l.is_none() {
+                        st.menu_auto = st.auto.1.iter().find(|a| b.link_dist(&a.link([0, 0, 0]), w) <= slack + 3.0 / view.zoom).map(|a| a.key.clone());
+                    }
                     l.map(Win::Link)
                 }
             };
@@ -1343,7 +1623,11 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
         if let Some(p) = pointer {
             let at = view.w(p);
             open.board.pan = [view.pan.x, view.pan.y];
-            add_object(app, &mut open.board, &d, at, true);
+            if matches!(d.obj, ObjKind::Schema | ObjKind::Database) {
+                add_schema(app, &mut open.board, &d.conn, Some(&d.name), at);
+            } else {
+                add_object(app, &mut open.board, &d, at, true);
+            }
             return finish(open, view);
         }
     }
@@ -1388,6 +1672,39 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
             let n = pts.len();
             let k = (n - 1) / 2;
             label_on(&painter, pts[k], pts[k + 1], &l.label, view.zoom, &colors);
+        }
+    }
+    // The tables' own links: from their keys (solid), by names (dashed).
+    let sig = b.auto_sig();
+    if st.auto.0 != sig {
+        st.auto = (sig, b.auto_links());
+    }
+    let mut auto_paths: Vec<(usize, Vec<Pos2>)> = Vec::new();
+    for (k, al) in st.auto.1.iter().enumerate() {
+        let color = b.item(al.from).map_or([128, 128, 128], |i| i.color);
+        let l = al.link(color);
+        let Some(path) = b.link_path(&l) else { continue };
+        let pts: Vec<Pos2> = path.iter().map(|p| view.s(*p)).collect();
+        if !Rect::from_points(&pts).expand(4.0).intersects(rect) {
+            continue;
+        }
+        if st.menu_auto.as_deref() == Some(al.key.as_str()) {
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(6.0, accent.gamma_multiply(0.35))));
+        }
+        let c = rgb(color).gamma_multiply(if al.fk { 0.9 } else { 0.65 });
+        styled_line(&painter, &pts, Stroke::new((l.style.width * view.zoom).clamp(1.0, 4.0), c), &l.style, view.zoom);
+        auto_paths.push((k, path));
+    }
+    // What one under the pointer is.
+    if matches!(st.gesture, Gesture::None) && resp.hovered() {
+        if let Some(w) = wp.filter(|w| b.hit(*w, slack).is_none()) {
+            let near = auto_paths.iter().find(|(_, v)| v.windows(2).any(|s| board::dist_to_segment(w, s[0], s[1]) <= slack + 3.0 / view.zoom));
+            if let Some((k, _)) = near {
+                let tip = auto_tip(b, &st.auto.1[*k]);
+                egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::new("board-auto-tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                    ui.label(tip);
+                });
+            }
         }
     }
     // The picked: framed, with a corner to resize by (one picked; a line:
@@ -1506,6 +1823,42 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
 fn canvas_menu(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     let b = &mut open.board;
     let st = &mut app.board_ui;
+    if let Some(key) = st.menu_auto.clone() {
+        let Some(al) = st.auto.1.iter().find(|a| a.key == key).cloned() else {
+            ui.close();
+            return;
+        };
+        ui.label(RichText::new(auto_tip(b, &al)).small().weak());
+        ui.separator();
+        if ui.button(t("Скрыть эту связь", "Hide this link")).clicked() {
+            b.hidden_auto.push(key.clone());
+            st.menu_auto = None;
+            ui.close();
+        }
+        if ui.button(t("Сделать обычной связью", "Make it a usual link")).on_hover_text(t("Её можно будет подписать, перекрасить, удалить", "Then it can be labelled, recoloured, deleted")).clicked() {
+            let color = b.item(al.from).map_or(st.color, |i| i.color);
+            let mut l = al.link(color);
+            l.id = b.take_id();
+            st.sel_link = Some(l.id);
+            b.links.push(l);
+            b.hidden_auto.push(key.clone());
+            st.menu_auto = None;
+            ui.close();
+        }
+        if !al.fk {
+            for id in [al.from, al.to] {
+                let name = b.item(id).and_then(|i| i.table_name()).map(|n| n.1).unwrap_or_default();
+                if ui.button(format!("{} «{name}»", t("Без связей по именам у", "No links by names for"))).clicked() {
+                    if let Some(it) = b.item_mut(id) {
+                        it.fold.no_auto = true;
+                    }
+                    st.menu_auto = None;
+                    ui.close();
+                }
+            }
+        }
+        return;
+    }
     let menu = st.menu;
     let multi = st.sel.len() > 1;
     let mut act = None;
@@ -1514,6 +1867,46 @@ fn canvas_menu(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
             let kind = b.item(id).map(|i| i.kind.clone());
             if !multi && ui.button(t("Свойства…", "Properties…")).clicked() {
                 act = Some("props");
+            }
+            // A table's fields: this one hidden or shown; only those that matter.
+            let tables: Vec<u64> = st.sel.iter().copied().filter(|i| b.item(*i).is_some_and(|it| it.field_names().is_some())).collect();
+            if let (Some(f), false) = (st.menu_field, multi) {
+                if let Some(it) = b.item_mut(id) {
+                    let name = it.field_names().and_then(|n| n.get(f).map(|s| s.to_string())).unwrap_or_default();
+                    let hidden = it.fold.hidden.contains(&name);
+                    let label = if hidden { format!("{} «{name}»", t("Показать поле", "Show the field")) } else { format!("{} «{name}» {}", t("Свернуть поле", "Fold the field"), t("в хвост", "into the tail")) };
+                    if !name.is_empty() && ui.button(label).clicked() {
+                        if hidden {
+                            it.fold.hidden.retain(|h| *h != name);
+                        } else {
+                            it.fold.hidden.push(name);
+                        }
+                        ui.close();
+                    }
+                }
+            }
+            if !tables.is_empty() {
+                if ui.button(t("Только ключи и связи", "Only keys and links")).on_hover_text(t("Остальные поля — в свёрнутый хвост карточки", "The other fields go into the card's folded tail")).clicked() {
+                    let auto = st.auto.1.clone();
+                    for id in &tables {
+                        let keep = linked_fields(b, &auto, *id);
+                        if let Some(it) = b.item_mut(*id) {
+                            let names: Vec<String> = it.field_names().unwrap_or_default().iter().map(|s| s.to_string()).collect();
+                            it.fold.hidden = names.iter().enumerate().filter(|(k, _)| !keep.contains(k)).map(|(_, n)| n.clone()).collect();
+                            it.fold.open = false;
+                        }
+                    }
+                    ui.close();
+                }
+                if tables.iter().any(|id| b.item(*id).is_some_and(|it| !it.fold.hidden.is_empty())) && ui.button(t("Показать все поля", "Show all fields")).clicked() {
+                    for id in &tables {
+                        if let Some(it) = b.item_mut(*id) {
+                            it.fold.hidden.clear();
+                        }
+                    }
+                    ui.close();
+                }
+                ui.separator();
             }
             match &kind {
                 Some(Kind::Object { .. }) if ui.button(t("Открыть объект", "Open the object")).clicked() => act = Some("open"),
@@ -1560,6 +1953,13 @@ fn canvas_menu(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
             }
             if ui.button(if st.lib { t("Скрыть библиотеку", "Hide the library") } else { t("Показать библиотеку", "Show the library") }).clicked() {
                 st.lib = !st.lib;
+                ui.close();
+            }
+            if !b.hidden_auto.is_empty() && ui.button(format!("{} ({})", t("Вернуть скрытые связи", "Bring back the hidden links"), b.hidden_auto.len())).clicked() {
+                b.hidden_auto.clear();
+                for it in &mut b.items {
+                    it.fold.no_auto = false;
+                }
                 ui.close();
             }
         }
@@ -1774,13 +2174,11 @@ fn draw_item(p: &egui::Painter, ui: &egui::Ui, it: &mut Item, view: View, col: &
                 p.text(r.min + Vec2::new(12.0 * z, HEAD_H * z / 2.0), Align2::LEFT_CENTER, title, FontId::proportional(15.0 * z), c);
             }
         }
-        Kind::Entity { name, fields, note } => {
-            let rows: Vec<(String, String, bool)> = fields.iter().map(|f| (f.name.clone(), f.ty.clone(), f.key)).collect();
-            table_card(p, r, z, c, name, None, &rows, note, col);
+        Kind::Entity { name, note, .. } => {
+            table_card(p, r, z, c, name, None, &table_rows(it), note, col);
         }
         Kind::Object { name, obj, cols, note, .. } => {
-            let rows: Vec<(String, String, bool)> = cols.iter().map(|(n, ty)| (n.clone(), ty.clone(), false)).collect();
-            let rows = if rows.is_empty() { vec![(t("колонки — после подключения", "columns: once connected").to_string(), String::new(), false)] } else { rows };
+            let rows = if cols.is_empty() { vec![CardRow::plain(t("колонки — после подключения", "columns: once connected"), "")] } else { table_rows(it) };
             table_card(p, r, z, c, name, Some(*obj), &rows, note, col);
         }
         Kind::Notebook { snap, note } => {
@@ -1846,13 +2244,111 @@ fn frame_head(p: &egui::Painter, r: Rect, z: f32, c: Color32, title: &str, icon:
     }
 }
 
+/// A row of a table's card.
+#[derive(Clone, Debug, Default)]
+struct CardRow {
+    name: String,
+    ty: String,
+    /// The primary key's; a foreign key's.
+    key: bool,
+    fk: bool,
+    /// A hidden field shown under the open tail.
+    dim: bool,
+    /// The tail itself.
+    tail: bool,
+}
+
+impl CardRow {
+    fn plain(name: &str, ty: &str) -> Self {
+        Self { name: name.to_string(), ty: ty.to_string(), ..Default::default() }
+    }
+}
+
 /// Columns as a table's rows, the ones past the most shown counted.
-fn rows_of(cols: &[(String, String)]) -> Vec<(String, String, bool)> {
-    let mut v: Vec<(String, String, bool)> = cols.iter().take(MAX_ROWS).map(|(n, ty)| (n.clone(), ty.clone(), false)).collect();
+fn rows_of(cols: &[(String, String)]) -> Vec<CardRow> {
+    let mut v: Vec<CardRow> = cols.iter().take(MAX_ROWS).map(|(n, ty)| CardRow::plain(n, ty)).collect();
     if cols.len() > MAX_ROWS {
-        v.push((format!("… {} {}", t("ещё", "more"), cols.len() - MAX_ROWS), String::new(), false));
+        v.push(CardRow::plain(&format!("… {} {}", t("ещё", "more"), cols.len() - MAX_ROWS), ""));
     }
     v
+}
+
+/// A table item's rows as its fold says: keys marked, the hidden ones
+/// under the tail.
+fn table_rows(it: &Item) -> Vec<CardRow> {
+    let (pk, fk) = (it.pk_fields(), it.fk_fields());
+    let fields: Vec<(String, String)> = match &it.kind {
+        Kind::Entity { fields, .. } => fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect(),
+        Kind::Object { cols, .. } => cols.clone(),
+        _ => Vec::new(),
+    };
+    it.rows()
+        .into_iter()
+        .map(|r| match r {
+            Row::Field(f) => {
+                let (n, ty) = fields.get(f).cloned().unwrap_or_default();
+                let dim = it.fold.hidden.contains(&n);
+                CardRow { name: n, ty, key: pk.contains(&f), fk: fk.contains(&f), dim, tail: false }
+            }
+            Row::Tail(n) => {
+                let what = if it.fold.open { format!("▾ {}", t("свернуть", "fold")) } else { if crate::i18n::is_ru() { format!("▸ ещё {n} {}", fields_word(n)) } else { format!("▸ {n} more {}", fields_word(n)) } };
+                CardRow { name: what, tail: true, ..Default::default() }
+            }
+        })
+        .collect()
+}
+
+/// "поле / поля / полей" for `n`.
+fn fields_word(n: usize) -> &'static str {
+    if !crate::i18n::is_ru() {
+        return if n == 1 { "field" } else { "fields" };
+    }
+    match (n % 10, n % 100) {
+        (1, k) if k != 11 => "поле",
+        (2..=4, k) if !(12..=14).contains(&k) => "поля",
+        _ => "полей",
+    }
+}
+
+/// Fields of a table that matter for its links: keys, foreign keys,
+/// those a link (drawn or its own) ends at.
+fn linked_fields(b: &Board, auto: &[AutoLink], id: u64) -> Vec<usize> {
+    let Some(it) = b.item(id) else { return Vec::new() };
+    let mut v = it.pk_fields();
+    v.extend(it.fk_fields());
+    for l in &b.links {
+        if l.from == id && l.from_at == At::default() {
+            v.extend(l.from_field);
+        }
+        if l.to == id && l.to_at == At::default() {
+            v.extend(l.to_field);
+        }
+    }
+    for a in auto {
+        if a.from == id {
+            v.extend(a.from_field);
+        }
+        if a.to == id {
+            v.extend(a.to_field);
+        }
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// What a table's own link is: from which field to which, why.
+fn auto_tip(b: &Board, a: &AutoLink) -> String {
+    let end = |id: u64, f: Option<usize>| {
+        let Some(it) = b.item(id) else { return String::new() };
+        let table = it.table_name().map(|n| n.1).unwrap_or_default();
+        match f.and_then(|f| it.field_names().and_then(|n| n.get(f).map(|s| s.to_string()))) {
+            Some(n) => format!("{table}.{n}"),
+            None => table,
+        }
+    };
+    let why = if a.fk { format!("{} {}", t("внешний ключ", "foreign key"), a.name) } else { t("по именам полей — угадана", "by the fields' names: a guess").to_string() };
+    format!("{} → {}\n{why}\n{}", end(a.from, a.from_field), end(a.to, a.to_field), t("Правый щелчок — скрыть или сделать обычной", "Right click: hide it or make it a usual one"))
 }
 
 /// A statement drawn in `r` (screen): a query's table; INSERT's scheme
@@ -1879,7 +2375,7 @@ fn draw_part(p: &egui::Painter, ui: &egui::Ui, r: Rect, z: f32, c: Color32, part
                 Some((st, sc)) => table_card(p, from, z, c, st, None, &rows_of(sc), "", col),
                 None => {
                     let n = format!("{values} {}", t("строк(и)", "row(s)"));
-                    table_card(p, from, z, c, "VALUES", None, &[(n, String::new(), false)], "", col);
+                    table_card(p, from, z, c, "VALUES", None, &[CardRow::plain(&n, "")], "", col);
                 }
             }
             table_card(p, into, z, c, target, Some(ObjKind::Table), &rows_of(cols), "", col);
@@ -1980,7 +2476,7 @@ fn code_text(p: &egui::Painter, r: Rect, z: f32, txt: &str, col: &Colors) {
 /// A table's card: a coloured head (its icon and name), a row per field
 /// (a key's dot, the name, the type), the note below.
 #[allow(clippy::too_many_arguments)]
-fn table_card(p: &egui::Painter, r: Rect, z: f32, c: Color32, name: &str, obj: Option<ObjKind>, rows: &[(String, String, bool)], note: &str, col: &Colors) {
+fn table_card(p: &egui::Painter, r: Rect, z: f32, c: Color32, name: &str, obj: Option<ObjKind>, rows: &[CardRow], note: &str, col: &Colors) {
     p.rect_filled(r, 6.0 * z, col.card);
     p.rect_stroke(r, 6.0 * z, Stroke::new((1.4 * z).clamp(1.0, 2.5), c), egui::StrokeKind::Middle);
     let head = Rect::from_min_size(r.min, Vec2::new(r.width(), HEAD_H * z));
@@ -1999,19 +2495,29 @@ fn table_card(p: &egui::Painter, r: Rect, z: f32, c: Color32, name: &str, obj: O
     }
     let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
     clip.text(Pos2::new(x, head.center().y), Align2::LEFT_CENTER, name, FontId::proportional(14.0 * z), Color32::WHITE);
-    for (k, (n, ty, key)) in rows.iter().enumerate() {
+    for (k, row) in rows.iter().enumerate() {
         let y = head.bottom() + ROW_H * z * (k as f32 + 0.5);
         if k > 0 {
             clip.hline(r.x_range().shrink(6.0 * z), y - ROW_H * z / 2.0, Stroke::new(0.5, col.weak.gamma_multiply(0.4)));
         }
-        if *key {
-            clip.circle_filled(Pos2::new(r.left() + 10.0 * z, y), 3.5 * z, c);
+        if row.tail {
+            let band = Rect::from_center_size(Pos2::new(r.center().x, y), Vec2::new(r.width() - 4.0 * z, ROW_H * z - 2.0));
+            clip.rect_filled(band, 3.0 * z, c.gamma_multiply(0.1));
+            clip.text(Pos2::new(r.left() + 12.0 * z, y), Align2::LEFT_CENTER, &row.name, FontId::proportional(11.5 * z), col.weak);
+            continue;
         }
-        let tw = if ty.is_empty() { 0.0 } else { clip.layout_no_wrap(ty.clone(), FontId::monospace(11.0 * z), col.weak).size().x + 12.0 * z };
+        let dot = Pos2::new(r.left() + 10.0 * z, y);
+        if row.key {
+            clip.circle_filled(dot, 3.5 * z, c);
+        } else if row.fk {
+            clip.circle_stroke(dot, 3.2 * z, Stroke::new((1.3 * z).clamp(0.8, 2.0), c));
+        }
+        let text_c = if row.dim { col.weak } else { col.text };
+        let tw = if row.ty.is_empty() { 0.0 } else { clip.layout_no_wrap(row.ty.clone(), FontId::monospace(11.0 * z), col.weak).size().x + 12.0 * z };
         let name_clip = Rect::from_min_max(Pos2::new(r.left(), y - ROW_H * z / 2.0), Pos2::new(r.right() - tw, y + ROW_H * z / 2.0));
-        clip.with_clip_rect(name_clip.intersect(clip.clip_rect())).text(Pos2::new(r.left() + 19.0 * z, y), Align2::LEFT_CENTER, n, FontId::proportional(12.5 * z), col.text);
-        if !ty.is_empty() {
-            clip.text(Pos2::new(r.right() - 8.0 * z, y), Align2::RIGHT_CENTER, ty, FontId::monospace(11.0 * z), col.weak);
+        clip.with_clip_rect(name_clip.intersect(clip.clip_rect())).text(Pos2::new(r.left() + 19.0 * z, y), Align2::LEFT_CENTER, &row.name, FontId::proportional(12.5 * z), text_c);
+        if !row.ty.is_empty() {
+            clip.text(Pos2::new(r.right() - 8.0 * z, y), Align2::RIGHT_CENTER, &row.ty, FontId::monospace(11.0 * z), col.weak.gamma_multiply(if row.dim { 0.7 } else { 1.0 }));
         }
     }
     note_text(&clip, r, z, note, col.weak);
@@ -2107,6 +2613,41 @@ fn parts_props(ui: &mut egui::Ui, parts: &mut [Part], picked: Option<usize>, sal
     }
 }
 
+/// A table's fields on its card: ticked ones shown, the rest folded into
+/// its tail; its links by names on or off.
+fn fold_props(ui: &mut egui::Ui, fold: &mut Fold, names: &[String], keep: &[usize]) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(t("Поля на карточке", "Fields on the card")).strong());
+    ui.label(RichText::new(t("Снятые с галки уходят в свёрнутый хвост карточки; щелчок по хвосту показывает их", "Unticked ones go into the card's folded tail; a click on the tail shows them")).small().weak());
+    ui.horizontal(|ui| {
+        if ui.small_button(t("Все", "All")).clicked() {
+            fold.hidden.clear();
+        }
+        if ui.small_button(t("Только ключи и связи", "Only keys and links")).clicked() {
+            fold.hidden = names.iter().enumerate().filter(|(k, n)| !keep.contains(k) && !n.is_empty()).map(|(_, n)| n.clone()).collect();
+            fold.open = false;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for n in names.iter().filter(|n| !n.is_empty()) {
+            let mut on = !fold.hidden.contains(n);
+            if ui.checkbox(&mut on, n.as_str()).changed() {
+                if on {
+                    fold.hidden.retain(|h| h != n);
+                } else {
+                    fold.hidden.push(n.clone());
+                }
+            }
+        }
+    });
+    // (Names gone from the table: not kept hidden.)
+    fold.hidden.retain(|h| names.contains(h));
+    let mut by_names = !fold.no_auto;
+    if ui.checkbox(&mut by_names, t("Связи по именам полей", "Links by fields' names")).on_hover_text(t("Угадывать связи этой таблицы по именам полей (ключ subs_id ↔ поле main_subs_id)", "Guess this table's links by fields' names (a key subs_id ↔ a field main_subs_id)")).changed() {
+        fold.no_auto = !by_names;
+    }
+}
+
 /// What's picked, set up: its text, colour, fields, note…
 fn props(app: &mut App, ui: &mut egui::Ui, b: &mut Board, win: Win) {
     let st = &mut app.board_ui;
@@ -2140,6 +2681,7 @@ fn props(app: &mut App, ui: &mut egui::Ui, b: &mut Board, win: Win) {
     let focus = st.focus_prop > 0;
     st.focus_prop = st.focus_prop.saturating_sub(1);
     let sub = st.sub;
+    let keep = linked_fields(b, &st.auto.1, id);
     let mut open_obj = None;
     let mut go_tab = None;
     let mut refresh = false;
@@ -2268,8 +2810,10 @@ fn props(app: &mut App, ui: &mut egui::Ui, b: &mut Board, win: Win) {
                 ui.add_space(4.0);
                 ui.label(t("Описание", "Note"));
                 ui.add(egui::TextEdit::multiline(note).desired_rows(3).desired_width(f32::INFINITY));
+                let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+                fold_props(ui, &mut it.fold, &names, &keep);
             }
-            Kind::Object { conn, path, obj, name, cols, note } => {
+            Kind::Object { conn, path, obj, name, cols, note, keys, keys_seen } => {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(obj.icon()).weak());
                     ui.label(RichText::new(name.as_str()).strong());
@@ -2282,6 +2826,8 @@ fn props(app: &mut App, ui: &mut egui::Ui, b: &mut Board, win: Win) {
                     }
                     if ui.button(t("Обновить колонки", "Refresh columns")).clicked() {
                         cols.clear();
+                        keys.clear();
+                        *keys_seen = false;
                         refresh_obj = true;
                     }
                 });
@@ -2291,6 +2837,21 @@ fn props(app: &mut App, ui: &mut egui::Ui, b: &mut Board, win: Win) {
                 if focus && !r.has_focus() {
                     r.request_focus();
                 }
+                // Its keys, as the database declares them.
+                if !keys.is_empty() {
+                    ui.add_space(4.0);
+                    for c in keys.iter() {
+                        let line = if c.is_fk() {
+                            let to = if c.ref_schema.is_empty() { c.ref_table.clone() } else { format!("{}.{}", c.ref_schema, c.ref_table) };
+                            format!("○ {} → {to} ({})  · {}", c.cols.join(", "), c.ref_cols.join(", "), c.name)
+                        } else {
+                            format!("● {}: {}", t("первичный ключ", "primary key"), c.cols.join(", "))
+                        };
+                        ui.label(RichText::new(line).small());
+                    }
+                }
+                let names: Vec<String> = cols.iter().map(|c| c.0.clone()).collect();
+                fold_props(ui, &mut it.fold, &names, &keep);
             }
             Kind::Notebook { snap, note } => {
                 ui.label(RichText::new(snap.title.as_str()).strong());
