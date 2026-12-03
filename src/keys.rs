@@ -287,7 +287,7 @@ mod tests {
         let ctrl_f = Chord::new(Modifiers::COMMAND, Key::F);
         assert!(ctrl_f.fits(Key::F, Modifiers::CTRL | Modifiers::COMMAND));
         assert!(!ctrl_f.fits(Key::F, Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT));
-        assert_eq!(label(&map, Cmd::RunScript), "Ctrl+Shift+Enter / F5");
+        assert_eq!(label(&map, Cmd::RunScript), if cfg!(target_os = "macos") { "⌘⇧Enter / F5" } else { "Ctrl+Shift+Enter / F5" });
         map.insert(Cmd::RunScript, vec![Chord::new(Modifiers::NONE, Key::F9)]);
         assert_eq!(label(&map, Cmd::RunScript), "F9");
         assert_eq!(taken_by(&map, &ctrl_f, Cmd::Format), Some(Cmd::Find));
