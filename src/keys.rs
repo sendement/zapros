@@ -233,7 +233,7 @@ impl Chord {
             s += "Shift+";
         }
         s += &self.key().map_or_else(|| self.key.clone(), |k| k.symbol_or_name().to_string());
-        s
+        if cfg!(target_os = "macos") { crate::i18n::mac_keys(&s) } else { s }
     }
 }
 

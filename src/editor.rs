@@ -2197,6 +2197,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let (a, b) = (floor(text, a), floor(text, b));
         let has_sel = a < b;
         let item = |ui: &mut egui::Ui, label: &str, keys: &str, enabled: bool| -> bool {
+            let keys = if cfg!(target_os = "macos") { crate::i18n::mac_keys(keys) } else { keys.to_string() };
             let r = ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(keys));
             if r.clicked() {
                 ui.close();

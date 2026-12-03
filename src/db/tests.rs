@@ -1085,6 +1085,9 @@ fn freezing_relay(to: String) -> (u16, Arc<Mutex<Vec<Arc<std::sync::atomic::Atom
 
 /// ClickHouse over a link that dies silently under a running query: the
 /// wait doesn't hang forever, and how the query ended there is told.
+/// (Not on Windows: a socket shut from aside there doesn't wake the read
+/// waiting on it; Stop → force still abandons the session.)
+#[cfg(not(windows))]
 #[test]
 fn clickhouse_dead_link_told() {
     let Some((mut sp, pw)) = spec("ZAPROS_TEST_CH", Kind::ClickHouse) else { return };

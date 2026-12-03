@@ -83,8 +83,10 @@ impl Style {
     /// What Auto is here.
     pub fn resolve(self) -> Style {
         match (self, desktop()) {
-            (Style::Auto, Desktop::Kde) => Style::Breeze,
-            (Style::Auto, Desktop::Gnome) => Style::Adwaita,
+            (Style::Auto, Desktop::Kde) if cfg!(target_os = "linux") => Style::Breeze,
+            (Style::Auto, Desktop::Gnome) if cfg!(target_os = "linux") => Style::Adwaita,
+            (Style::Auto, _) if cfg!(target_os = "macos") => Style::Macos,
+            (Style::Auto, _) if cfg!(windows) => Style::Win11,
             (Style::Auto, Desktop::Other) => Style::Plain,
             (s, _) => s,
         }

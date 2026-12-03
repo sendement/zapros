@@ -10,7 +10,49 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::i18n::t;
 
-const PAGE: &str = "https://www.oracle.com/database/technologies/instant-client/linux-x86-64-downloads.html";
+/// This system's: Oracle's download page, the archives' platform tag, the
+/// library ODPI-C opens, and the system's library path variable.
+#[cfg(target_os = "linux")]
+mod os {
+    pub const PAGE: &str = "https://www.oracle.com/database/technologies/instant-client/linux-x86-64-downloads.html";
+    pub const TAG: &str = "linux.x64";
+    pub const LIB: &str = "libclntsh.so";
+    pub const PATH_VAR: &str = "LD_LIBRARY_PATH";
+}
+#[cfg(windows)]
+mod os {
+    pub const PAGE: &str = "https://www.oracle.com/database/technologies/instant-client/winx64-64-downloads.html";
+    pub const TAG: &str = "windows.x64";
+    pub const LIB: &str = "oci.dll";
+    pub const PATH_VAR: &str = "PATH";
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod os {
+    pub const PAGE: &str = "https://www.oracle.com/database/technologies/instant-client/macos-arm64-downloads.html";
+    pub const TAG: &str = "macos.arm64";
+    pub const LIB: &str = "libclntsh.dylib";
+    pub const PATH_VAR: &str = "DYLD_LIBRARY_PATH";
+}
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+mod os {
+    pub const PAGE: &str = "https://www.oracle.com/database/technologies/instant-client/macos-intel-x86-downloads.html";
+    pub const TAG: &str = "macos.x64";
+    pub const LIB: &str = "libclntsh.dylib";
+    pub const PATH_VAR: &str = "DYLD_LIBRARY_PATH";
+}
+use os::{LIB, PAGE, TAG};
+
+/// The library's name here ("libclntsh.so", "oci.dll"…), for messages.
+pub fn lib_name() -> &'static str {
+    LIB
+}
+
+/// A file of the client's library: the plain name or a versioned one
+/// (libclntsh.so.23.1, libclntsh.dylib.23.1).
+fn is_lib(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n == LIB || n.starts_with(&format!("{LIB}."))
+}
 
 /// An Instant Client one can download.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,13 +76,22 @@ impl Release {
 
 /// The releases in Oracle's download page's links.
 pub fn parse_releases(page: &str) -> Vec<Release> {
+    parse_releases_for(page, TAG)
+}
+
+/// As `parse_releases`, for a platform's tag ("linux.x64", "macos.arm64").
+fn parse_releases_for(page: &str, tag: &str) -> Vec<Release> {
     let mut out: Vec<Release> = Vec::new();
-    for (i, _) in page.match_indices("https://download.oracle.com/otn_software/linux/instantclient/") {
+    // (macOS: disk images; Linux and Windows: zips.)
+    let ext = if tag.starts_with("macos") { ".dmg" } else { ".zip" };
+    for (i, _) in page.match_indices("https://download.oracle.com/otn_software/") {
         let end = page[i..].find(['"', '\'', ' ', '<', '>']).map_or(page.len(), |e| i + e);
         let url = &page[i..end];
         let Some(file) = url.rsplit('/').next() else { continue };
-        let lite = file.starts_with("instantclient-basiclite-linux.x64-");
-        let Some(v) = file.strip_prefix(if lite { "instantclient-basiclite-linux.x64-" } else { "instantclient-basic-linux.x64-" }).and_then(|v| v.strip_suffix(".zip")) else { continue };
+        let lite_pre = format!("instantclient-basiclite-{tag}-");
+        let lite = file.starts_with(&lite_pre);
+        let pre = if lite { lite_pre } else { format!("instantclient-basic-{tag}-") };
+        let Some(v) = file.strip_prefix(pre.as_str()).and_then(|v| v.strip_suffix(ext)) else { continue };
         let version = v.trim_end_matches("dbru").to_string();
         if !out.iter().any(|r| r.url == url) {
             out.push(Release { version, lite, url: url.to_string() });
@@ -61,7 +112,7 @@ pub fn root() -> PathBuf {
 #[derive(Clone, Debug)]
 pub struct Installed {
     pub name: String,
-    /// The folder holding libclntsh.so.
+    /// The folder holding the library (libclntsh.so, oci.dll…).
     pub lib_dir: PathBuf,
     pub size: u64,
     /// Libraries it needs that the system lacks (libaio…).
@@ -72,21 +123,28 @@ fn dir_size(p: &Path) -> u64 {
     std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| if e.file_type().is_ok_and(|t| t.is_dir()) { dir_size(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) }).sum()).unwrap_or(0)
 }
 
-/// The folder under `p` holding libclntsh.so (the zip has one inside).
+/// The folder under `p` holding the library (the archive has one inside).
 fn lib_dir_in(p: &Path) -> Option<PathBuf> {
-    if p.join("libclntsh.so").exists() || std::fs::read_dir(p).ok()?.flatten().any(|e| e.file_name().to_string_lossy().starts_with("libclntsh.so")) {
+    if std::fs::read_dir(p).ok()?.flatten().any(|e| is_lib(&e.file_name().to_string_lossy())) {
         return Some(p.to_path_buf());
     }
     std::fs::read_dir(p).ok()?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).find_map(|e| lib_dir_in(&e.path()))
 }
 
-/// What `ldd` says the library can't find.
+/// What `ldd` says the library can't find (Linux; elsewhere the client
+/// carries what it needs, Windows' Visual C++ runtime aside).
+#[cfg(not(target_os = "linux"))]
+fn missing_libs(_lib_dir: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
 fn missing_libs(lib_dir: &Path) -> Vec<String> {
     let lib = std::fs::read_dir(lib_dir).ok().and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("libclntsh.so."))));
     let Some(lib) = lib.or_else(|| Some(lib_dir.join("libclntsh.so"))) else { return Vec::new() };
     // The folder before the path already set (Flatpak's /app/lib: libaio).
     let mut path = lib_dir.as_os_str().to_owned();
-    if let Some(old) = std::env::var_os("LD_LIBRARY_PATH").filter(|v| !v.is_empty()) {
+    if let Some(old) = std::env::var_os(os::PATH_VAR).filter(|v| !v.is_empty()) {
         path.push(":");
         path.push(old);
     }
@@ -125,10 +183,16 @@ pub enum Job {
 /// Known releases, until Oracle's page is read.
 pub fn known() -> Vec<Release> {
     let mut v = Vec::new();
-    for (dir, ver) in [("2326400", "23.26.4.0.0"), ("2124000", "21.24.0.0.0dbru"), ("1933000", "19.33.0.0.0dbru")] {
+    // (macOS: the page is read first; its versions differ.)
+    let (folder, ext, list): (&str, &str, &[(&str, &str)]) = match TAG {
+        "linux.x64" => ("linux", "zip", &[("2326400", "23.26.4.0.0"), ("2124000", "21.24.0.0.0dbru"), ("1933000", "19.33.0.0.0dbru")]),
+        "windows.x64" => ("nt", "zip", &[("2326400", "23.26.4.0.0"), ("2124000", "21.24.0.0.0dbru"), ("1933000", "19.33.0.0.0dbru")]),
+        _ => ("mac", "dmg", &[]),
+    };
+    for (dir, ver) in list {
         for lite in [false, true] {
             let kind = if lite { "basiclite" } else { "basic" };
-            v.push(Release { version: ver.trim_end_matches("dbru").into(), lite, url: format!("https://download.oracle.com/otn_software/linux/instantclient/{dir}/instantclient-{kind}-linux.x64-{ver}.zip") });
+            v.push(Release { version: ver.trim_end_matches("dbru").into(), lite, url: format!("https://download.oracle.com/otn_software/{folder}/instantclient/{dir}/instantclient-{kind}-{TAG}-{ver}.{ext}") });
         }
     }
     v
@@ -178,7 +242,8 @@ pub fn download(ctx: &egui::Context, r: Release) {
         let res = (|| -> Result<String, String> {
             let dest = root().join(r.dir_name());
             std::fs::create_dir_all(root()).map_err(|e| e.to_string())?;
-            let tmp = root().join(format!(".{}.zip", r.dir_name()));
+            let ext = r.url.rsplit('.').next().unwrap_or("zip");
+            let tmp = root().join(format!(".{}.{ext}", r.dir_name()));
             let mut resp = ureq::get(&r.url).call().map_err(|e| e.to_string())?;
             let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
             let mut body = resp.body_mut().with_config().limit(1 << 31).reader();
@@ -201,17 +266,24 @@ pub fn download(ctx: &egui::Context, r: Release) {
             st.lock().unwrap().job = Job::Unpacking { label: label.clone() };
             ctx.request_repaint();
             let _ = std::fs::remove_dir_all(&dest);
-            let f = std::fs::File::open(&tmp).map_err(|e| e.to_string())?;
-            let mut zip = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-            zip.extract(&dest).map_err(|e| e.to_string())?;
+            if ext == "dmg" {
+                unpack_dmg(&tmp, &dest)?;
+            } else {
+                let f = std::fs::File::open(&tmp).map_err(|e| e.to_string())?;
+                let mut zip = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+                zip.extract(&dest).map_err(|e| e.to_string())?;
+            }
             let _ = std::fs::remove_file(&tmp);
-            let lib = lib_dir_in(&dest).ok_or_else(|| t("В архиве нет libclntsh.so", "No libclntsh.so in the archive").to_string())?;
-            // (The zip may hold the .so.NN only: the plain name ODPI-C opens.)
-            if !lib.join("libclntsh.so").exists() {
-                if let Some(real) = std::fs::read_dir(&lib).ok().and_then(|rd| rd.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().starts_with("libclntsh.so."))) {
-                    let _ = std::os::unix::fs::symlink(real, lib.join("libclntsh.so"));
+            let lib = lib_dir_in(&dest).ok_or_else(|| format!("{} {LIB}", t("В архиве нет", "Not in the archive:")))?;
+            // (The archive may hold the versioned file only: the plain name
+            // ODPI-C opens.)
+            #[cfg(unix)]
+            if !lib.join(LIB).exists() {
+                if let Some(real) = std::fs::read_dir(&lib).ok().and_then(|rd| rd.flatten().map(|e| e.file_name()).find(|n| is_lib(&n.to_string_lossy()))) {
+                    let _ = std::os::unix::fs::symlink(real, lib.join(LIB));
                 }
             }
+            let _ = &lib;
             Ok(label.clone())
         })();
         let mut s = st.lock().unwrap();
@@ -224,6 +296,32 @@ pub fn download(ctx: &egui::Context, r: Release) {
     });
 }
 
+/// macOS: the disk image's files copied out (hdiutil mounts it aside,
+/// unseen in Finder).
+#[cfg(target_os = "macos")]
+fn unpack_dmg(dmg: &Path, dest: &Path) -> Result<(), String> {
+    let mnt = dmg.with_extension("mnt");
+    let _ = std::fs::create_dir_all(&mnt);
+    let ok = std::process::Command::new("hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"]).arg(&mnt).arg(dmg).status().map_err(|e| e.to_string())?;
+    if !ok.success() {
+        return Err(format!("hdiutil attach: {ok}"));
+    }
+    let _ = std::fs::create_dir_all(dest);
+    let copied = std::process::Command::new("cp").arg("-R").arg(mnt.join(".")).arg(dest).status();
+    let _ = std::process::Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mnt).status();
+    let _ = std::fs::remove_dir(&mnt);
+    match copied {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("cp: {s}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn unpack_dmg(_dmg: &Path, _dest: &Path) -> Result<(), String> {
+    Err("a .dmg unpacks on macOS only".into())
+}
+
 /// The client folder to load Oracle from (None: the system's), as set
 /// at start; it can't change once the library is loaded.
 static CHOSEN: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -232,7 +330,9 @@ pub fn choose_at_start(dir: &str) {
     let _ = CHOSEN.set((!dir.is_empty()).then(|| PathBuf::from(dir)));
 }
 
+#[cfg(target_os = "linux")]
 const MARK: &str = "ZAPROS_ORACLE_LIB";
+#[cfg(target_os = "linux")]
 const SAVED: &str = "ZAPROS_SAVED_LD_PATH";
 
 /// At the very start (no threads yet): with a client downloaded here
@@ -242,6 +342,14 @@ const SAVED: &str = "ZAPROS_SAVED_LD_PATH";
 /// loader reads it at a process's start only. Then the variable is put
 /// back as it was, so programs started from here don't get it (the
 /// loader keeps its own copy).
+#[cfg(not(target_os = "linux"))]
+pub fn prepare(dir: &str) {
+    // (ODPI-C loads the library from the folder given at its start: no
+    // variable is needed. Windows: the folder's on the DLL search path.)
+    choose_at_start(dir);
+}
+
+#[cfg(target_os = "linux")]
 pub fn prepare(dir: &str) {
     choose_at_start(dir);
     let Some(d) = chosen_at_start() else { return };
@@ -275,11 +383,24 @@ pub fn prepare(dir: &str) {
 }
 
 /// The program started anew in place of this one (all saved first).
+#[cfg(not(unix))]
+pub fn restart() {
+    // (A new process, this one ending once the window closes.)
+    if let Ok(exe) = std::env::current_exe() {
+        match std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(e) => eprintln!("zapros: couldn't restart: {e}"),
+        }
+    }
+}
+
+#[cfg(unix)]
 pub fn restart() {
     use std::os::unix::process::CommandExt;
     let mut args = std::env::args_os();
     let argv0 = args.next().unwrap_or_default();
-    let e = std::process::Command::new("/proc/self/exe").arg0(argv0).args(args).exec();
+    let exe = if cfg!(target_os = "linux") { PathBuf::from("/proc/self/exe") } else { std::env::current_exe().unwrap_or_default() };
+    let e = std::process::Command::new(exe).arg0(argv0).args(args).exec();
     eprintln!("zapros: couldn't restart: {e}");
 }
 
@@ -316,14 +437,23 @@ pub fn loaded_version() -> Option<String> {
 }
 
 /// What to do when Oracle's client can't be loaded.
-pub fn hint() -> &'static str {
-    t(
-        "Нужен Oracle Instant Client (libclntsh.so). Его можно скачать в Настройки → Драйверы — ставить в систему не нужно.",
-        "Oracle Instant Client (libclntsh.so) is needed. Download it in Settings → Drivers — no system install needed.",
+pub fn hint() -> String {
+    format!(
+        "{} ({LIB}). {}",
+        t("Нужен Oracle Instant Client", "Oracle Instant Client is needed"),
+        t("Его можно скачать в Настройки → Драйверы — ставить в систему не нужно.", "Download it in Settings → Drivers — no system install needed.")
     )
 }
 
+/// The system's client: Windows — oci.dll along PATH; macOS — none known.
+#[cfg(not(target_os = "linux"))]
+pub fn system_client() -> Option<String> {
+    let path = std::env::var_os(os::PATH_VAR)?;
+    std::env::split_paths(&path).map(|d| d.join(LIB)).find(|p| p.exists()).map(|p| p.display().to_string())
+}
+
 /// The system's libclntsh, if ldconfig knows one.
+#[cfg(target_os = "linux")]
 pub fn system_client() -> Option<String> {
     let out = std::process::Command::new("ldconfig").arg("-p").output().ok()?;
     String::from_utf8_lossy(&out.stdout).lines().find(|l| l.trim_start().starts_with("libclntsh.so")).and_then(|l| l.split("=>").nth(1)).map(|p| p.trim().to_string())
@@ -344,14 +474,20 @@ mod tests {
             <a href='https://download.oracle.com/otn_software/linux/instantclient/2326400/instantclient-basiclite-linux.x64-23.26.4.0.0.zip'>
             <a href="https://download.oracle.com/otn_software/linux/instantclient/2326400/instantclient-basic-linux.x64-23.26.4.0.0.zip">
             <a href="https://download.oracle.com/otn_software/linux/instantclient/2326400/instantclient-sqlplus-linux.x64-23.26.4.0.0.zip">"#;
-        let r = parse_releases(page);
+        let r = parse_releases_for(page, "linux.x64");
         assert_eq!(r.iter().map(|r| r.label()).collect::<Vec<_>>(), ["23.26.4.0.0 · Basic", "23.26.4.0.0 · Basic Light", "19.33.0.0.0 · Basic"]);
+        let win = r#"<a href="https://download.oracle.com/otn_software/nt/instantclient/2326400/instantclient-basic-windows.x64-23.26.4.0.0.zip">"#;
+        assert_eq!(parse_releases_for(win, "windows.x64")[0].label(), "23.26.4.0.0 · Basic");
+        let mac = r#"<a href="https://download.oracle.com/otn_software/mac/instantclient/2326300/instantclient-basiclite-macos.arm64-23.26.3.0.0.dmg">
+            <a href="https://download.oracle.com/otn_software/mac/instantclient/2326300/instantclient-basic-macos.arm64-23.26.3.0.0.pkg">
+            <a href="https://download.oracle.com/otn_software/mac/instantclient/instantclient-basic-macos-arm64.dmg">"#;
+        assert_eq!(parse_releases_for(mac, "macos.arm64").iter().map(|r| r.label()).collect::<Vec<_>>(), ["23.26.3.0.0 · Basic Light"]);
     }
 
     /// Downloads Instant Client 19 (the system has 23), loads it and
     /// connects: the client in use is the one downloaded.
     ///   ZAPROS_TEST_ORA=… cargo test drivers::tests::downloaded_client -- --ignored
-    #[cfg(feature = "oracle")]
+    #[cfg(all(feature = "oracle", target_os = "linux"))]
     #[test]
     #[ignore]
     fn downloaded_client() {
@@ -387,7 +523,7 @@ mod tests {
     }
 
     /// (The downloaded_client test's other half.)
-    #[cfg(feature = "oracle")]
+    #[cfg(all(feature = "oracle", target_os = "linux"))]
     #[test]
     #[ignore]
     fn connect_with_downloaded() {

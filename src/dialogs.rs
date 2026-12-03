@@ -1170,7 +1170,7 @@ fn drivers_ui(ui: &mut egui::Ui, s: &mut crate::config::Settings) {
     let bad = Color32::from_rgb(230, 80, 80);
 
     ui.label(RichText::new(t("Встроенные", "Built in")).strong());
-    for n in ["PostgreSQL", "ClickHouse", "SQLite"] {
+    for n in ["PostgreSQL", "MySQL / MariaDB", "ClickHouse", "SQLite"] {
         ui.horizontal(|ui| {
             ui.colored_label(ok, "✔");
             ui.label(n);
@@ -1179,10 +1179,14 @@ fn drivers_ui(ui: &mut egui::Ui, s: &mut crate::config::Settings) {
     }
     ui.separator();
     ui.label(RichText::new("Oracle Instant Client").strong());
-    ui.label(RichText::new(t(
-        "Oracle работает через библиотеку Oracle (libclntsh.so). Её можно скачать прямо отсюда — в папку программы, без установки в систему и без настройки LD_LIBRARY_PATH.",
-        "Oracle works through Oracle's library (libclntsh.so). It can be downloaded right here — into the program's folder, no system install, no LD_LIBRARY_PATH.",
+    ui.label(RichText::new(format!(
+        "{} ({}). {}",
+        t("Oracle работает через библиотеку Oracle", "Oracle works through Oracle's library"),
+        drivers::lib_name(),
+        t("Её можно скачать прямо отсюда — в папку программы, без установки в систему и без настройки путей к библиотекам.", "It can be downloaded right here — into the program's folder, no system install, no library paths to set."),
     )).weak().small());
+    #[cfg(windows)]
+    ui.label(RichText::new(t("Для Instant Client нужен Microsoft Visual C++ Redistributable (обычно уже стоит).", "Instant Client needs the Microsoft Visual C++ Redistributable (usually there already).")).weak().small());
     #[cfg(feature = "oracle")]
     {
         let now = drivers::loaded_version();

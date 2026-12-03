@@ -1,6 +1,7 @@
 //! Fonts: the interface's, the code's (and its bold, for keywords), the
-//! tables' — any family fontconfig knows, the system's sans / monospace
-//! by default; egui's own fonts after them for anything they lack.
+//! tables' — any family the system has (fontconfig on Linux, the font
+//! folders read by fontdb on Windows and macOS), the system's sans /
+//! monospace by default; egui's own fonts after them for anything they lack.
 
 use std::sync::{Arc, OnceLock};
 
@@ -8,6 +9,7 @@ use egui::FontFamily;
 
 use crate::config::Fonts;
 
+#[cfg(target_os = "linux")]
 fn fc_match(pattern: &str) -> Option<(Vec<u8>, u32)> {
     let out = std::process::Command::new("fc-match").args(["-f", "%{file}\t%{index}", pattern]).output().ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
@@ -19,7 +21,71 @@ fn fc_match(pattern: &str) -> Option<(Vec<u8>, u32)> {
     Some((std::fs::read(path.trim()).ok()?, index.trim().parse().unwrap_or(0)))
 }
 
+/// Windows and macOS: the fonts in the system's folders, and what the
+/// generic families are there.
+#[cfg(not(target_os = "linux"))]
+fn db() -> &'static fontdb::Database {
+    static DB: OnceLock<fontdb::Database> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        if cfg!(windows) {
+            db.set_sans_serif_family("Segoe UI");
+            db.set_monospace_family("Consolas");
+        } else {
+            db.set_sans_serif_family("Helvetica Neue");
+            db.set_monospace_family("Menlo");
+        }
+        db
+    })
+}
+
+/// A fontconfig-like pattern ("Fira Code:bold", "sans-serif",
+/// ":charset=…") looked up among the system's fonts.
+#[cfg(not(target_os = "linux"))]
+fn fc_match(pattern: &str) -> Option<(Vec<u8>, u32)> {
+    use fontdb::{Family, Query, Weight};
+    let (name, bold) = match pattern.strip_suffix(":bold") {
+        Some(n) => (n, true),
+        None => (pattern, false),
+    };
+    let name = name.replace("\\-", "-").replace("\\:", ":");
+    // (Symbols: the system's font of them.)
+    let symbols = if cfg!(windows) { "Segoe UI Symbol" } else { "Apple Symbols" };
+    let family = match name.as_str() {
+        "sans-serif" => Family::SansSerif,
+        "monospace" => Family::Monospace,
+        n if n.starts_with(":charset=") => Family::Name(symbols),
+        n => Family::Name(n),
+    };
+    let q = Query { families: &[family], weight: if bold { Weight::BOLD } else { Weight::NORMAL }, ..Query::default() };
+    let id = db().query(&q)?;
+    db().with_face_data(id, |data, index| (data.to_vec(), index))
+}
+
 /// The families installed: (name, monospaced), by name.
+#[cfg(not(target_os = "linux"))]
+pub fn families() -> &'static [(String, bool)] {
+    static LIST: OnceLock<Vec<(String, bool)>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut v: Vec<(String, bool)> = Vec::new();
+        for f in db().faces() {
+            let Some((name, _)) = f.families.first() else { continue };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            match v.iter_mut().find(|(n, _)| n == name) {
+                Some(e) => e.1 |= f.monospaced,
+                None => v.push((name.clone(), f.monospaced)),
+            }
+        }
+        v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        v
+    })
+}
+
+/// The families installed: (name, monospaced), by name.
+#[cfg(target_os = "linux")]
 pub fn families() -> &'static [(String, bool)] {
     static LIST: OnceLock<Vec<(String, bool)>> = OnceLock::new();
     LIST.get_or_init(|| {

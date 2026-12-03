@@ -32,5 +32,30 @@ pub fn is_ru() -> bool {
 
 /// The text in the language in use.
 pub fn t(ru: &'static str, en: &'static str) -> &'static str {
-    if is_ru() { ru } else { en }
+    keys(if is_ru() { ru } else { en })
+}
+
+/// Keys as the system writes them: on macOS "Ctrl+Shift+F" → "⌘⇧F"
+/// (Ctrl there is ⌘, as the keys themselves take it); elsewhere as is.
+#[cfg(not(target_os = "macos"))]
+pub fn keys(s: &'static str) -> &'static str {
+    s
+}
+
+#[cfg(target_os = "macos")]
+pub fn keys(s: &'static str) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    if !s.contains("Ctrl+") && !s.contains("Alt+") && !s.contains("Shift+") {
+        return s;
+    }
+    // (The texts are the program's own, a fixed few: each made once.)
+    static DONE: OnceLock<Mutex<HashMap<usize, &'static str>>> = OnceLock::new();
+    let mut m = DONE.get_or_init(Default::default).lock().unwrap();
+    m.entry(s.as_ptr() as usize ^ s.len()).or_insert_with(|| Box::leak(mac_keys(s).into_boxed_str()))
+}
+
+/// "Ctrl+Alt+Shift+X" → "⌘⌥⇧X" ("Shift+Tab" alone too).
+pub fn mac_keys(s: &str) -> String {
+    s.replace("Ctrl+", "⌘").replace("Alt+", "⌥").replace("Shift+", "⇧")
 }

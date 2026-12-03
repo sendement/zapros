@@ -207,7 +207,7 @@ impl My {
         if spec.read_only {
             init.push("SET SESSION TRANSACTION READ ONLY".into());
         }
-        OptsBuilder::new()
+        let b = OptsBuilder::new()
             .ip_or_hostname(Some(host))
             .tcp_port(if spec.port == 0 { 3306 } else { spec.port })
             .user(Some(&spec.user).filter(|u| !u.is_empty()))
@@ -218,9 +218,11 @@ impl My {
             // A dead link (a firewall or a VPN dropped it) is told within
             // about a minute.
             .tcp_keepalive_time_ms(Some(30_000))
-            .tcp_keepalive_probe_interval_secs(Some(10))
-            .tcp_keepalive_probe_count(Some(3))
-            .init(init)
+            .init(init);
+        // (Probes' pace: where the system lets it be set.)
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let b = b.tcp_keepalive_probe_interval_secs(Some(10)).tcp_keepalive_probe_count(Some(3));
+        b
     }
 
     pub fn open(spec: &Spec, password: &str) -> Res<Self> {

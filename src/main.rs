@@ -1,4 +1,7 @@
-//! zapros: an SQL IDE for PostgreSQL, ClickHouse, Oracle and SQLite.
+//! zapros: an SQL IDE for PostgreSQL, MySQL, ClickHouse, Oracle and SQLite.
+
+// (Windows: no console window beside the program's own.)
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod app;
 mod block;

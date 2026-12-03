@@ -29,7 +29,6 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "native-tls", "buffer-pool", "client_ed25519"] }
 rusqlite = { version = "0.37", features = ["bundled", "column_decltype"] }
 oracle = { version = "0.6", optional = true, features = ["chrono"] }
-keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 chacha20poly1305 = "0.10"
 getrandom = "0.3"
 base64 = "0.22"
@@ -37,6 +36,22 @@ rust_xlsxwriter = { version = "0.102.0", default-features = false, features = ["
 calamine = { version = "0.37", default-features = false, features = ["chrono"] }
 csv = "1.4"
 encoding_rs = "0.8"
+
+# Passwords in the system's own store: Secret Service, Windows Credential
+# Manager, macOS Keychain.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+fontdb = "0.23"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+fontdb = "0.23"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 lto = "thin"

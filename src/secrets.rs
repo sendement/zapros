@@ -1,12 +1,11 @@
-//! Passwords: in the desktop's secret store (Secret Service: GNOME Keyring,
-//! KWallet) when there is one; otherwise in a file of our own, each
+//! Passwords: in the system's secret store (Secret Service — GNOME Keyring,
+//! KWallet; Windows Credential Manager; macOS Keychain) when there is one; otherwise in a file of our own, each
 //! encrypted with ChaCha20-Poly1305 under a key kept beside it (0600).
 //! Calls may wait on the store (an unlock prompt): make them off the UI
 //! thread.
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use base64::Engine;
@@ -59,10 +58,16 @@ fn dir() -> PathBuf {
 fn private_write(path: &PathBuf, data: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
     let tmp = path.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    // (Windows: the user's own profile folder keeps others out.)
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     std::fs::rename(tmp, path)
 }
 

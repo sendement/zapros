@@ -20,6 +20,21 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 
   The Flatpak carries libaio, so an Oracle Instant Client downloaded in
   Settings → Drivers works there as is.
+- **Windows** (10 / 11, x64): `zapros-*-windows-x64.zip` from
+  [Releases](https://github.com/sendement/zapros/releases) — unpack it
+  anywhere and run `zapros.exe`, nothing to install. Passwords go to the
+  Windows Credential Manager. SmartScreen may ask once ("More info → Run
+  anyway"): the program isn't signed. For Oracle, the Instant Client
+  downloaded in Settings → Drivers needs the Microsoft Visual C++
+  Redistributable (most systems have it).
+- **macOS** (11 and later, Apple silicon and Intel): `zapros-*-macos.dmg`
+  from [Releases](https://github.com/sendement/zapros/releases) — drag
+  zapros to Applications. It isn't notarized, so the first start goes by
+  right click → Open (or `xattr -dr com.apple.quarantine
+  /Applications/zapros.app`). Passwords go to the Keychain; keys show as
+  ⌘ / ⌥ / ⇧ (⌘ does what Ctrl does elsewhere). Oracle's Instant Client
+  for macOS comes as a disk image: Settings → Drivers downloads and
+  unpacks it the same way.
 - From source: see [Building](#building).
 
 ## Features
@@ -655,7 +670,16 @@ from): its language and territory are set for the session (messages, date
 formats, the decimal separator); empty: the server's. Build without Oracle:
 `--no-default-features`.
 
-Settings and connections: `~/.config/zapros`; session: `~/.local/share/zapros`.
+On Windows the library is `oci.dll`, on macOS `libclntsh.dylib`; zapros
+loads it from the folder picked, no restart trick needed there.
+
+The same source builds on Windows (MSVC or `x86_64-pc-windows-gnu`) and
+macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`); the
+`.github/workflows/desktop.yml` workflow makes the release's `.zip` and
+`.dmg` (a universal `zapros.app`).
+
+Settings and connections: `~/.config/zapros`; session: `~/.local/share/zapros`
+(Windows: `%APPDATA%\zapros`; macOS: `~/Library/Application Support/zapros`).
 
 ## Tests
 
