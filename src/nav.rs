@@ -287,7 +287,12 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let k = app.settings.keys.clone();
+    // (Compare with code in focus: the editor takes it, its pick along.)
+    let typing = ctx.memory(|m| m.focused().is_some());
     for &c in GLOBAL {
+        if c == Cmd::Compare && typing {
+            continue;
+        }
         if ctx.input_mut(|i| take(i, &k, c)) {
             do_cmd(app, ctx, c);
         }
@@ -362,7 +367,7 @@ pub fn do_cmd(app: &mut App, ctx: &egui::Context, c: Cmd) {
         Cmd::PrevCell => step_cell(app, -1),
         Cmd::NewCell => new_cell(app, ctx),
         Cmd::ResultsMax => app.results_max = !app.results_max,
-        Cmd::Compare => crate::diff_ui::open(app),
+        Cmd::Compare => crate::diff_ui::open_current(app),
         Cmd::Outline => {
             // Shown: to its search; shown and searched: hidden (a notebook's
             // cells' panel, or the structure's).

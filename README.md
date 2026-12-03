@@ -486,9 +486,11 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   rows are many, a cartesian product, a sort on disk or through a
   temporary table, rows misestimated tenfold (stale statistics),
   ClickHouse reading every granule.
-- **Compare queries** (right click on a tab row's "+", the command palette
-  or Ctrl+Shift+D): two queries side by side, each on the tab's
-  connection or one of its own, and what differs —
+- **Compare queries**: right click on a tab row's "+" opens an empty one;
+  **Compare…** in the code's menu (a notebook cell's too) or Ctrl+Shift+D
+  takes the picked code — or the whole text — to its left side, and a
+  tab's own menu takes the tab's code. Two queries side by side, each on
+  the tab's connection or one of its own, and what differs —
   - **text**: lines only one side has, changed lines with their changed
     words lit;
   - **plans** (Explain both, or Ctrl+E in either): the steps one side
@@ -648,7 +650,7 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 | Ctrl+Enter | run the statement at the cursor (or the selection) |
 | Ctrl+Shift+Enter, F5 | run the whole script |
 | Ctrl+E, F7 | explain plan (tree, diagram, heaviest steps) |
-| Ctrl+Shift+D | compare two queries: text, plans, data |
+| Ctrl+Shift+D | compare: the picked code (or all) on the left of a new comparison |
 | Shift+Esc | stop |
 | Ctrl+Alt+Enter · Ctrl+Alt+Backspace | commit · roll back |
 | Ctrl+Shift+O | structure panel (and its search) |

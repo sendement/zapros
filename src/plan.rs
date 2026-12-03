@@ -805,6 +805,78 @@ pub fn diagram(ui: &mut egui::Ui, id: &str, p: &Plan) {
     });
 }
 
+/// The small pictures of the views (drawn: no font has them all).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Tree,
+    Diagram,
+    Heavy,
+    Table,
+    Text,
+}
+
+fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
+    let s = Stroke::new(1.3, c);
+    let (x0, y0, w, h) = (r.left(), r.top(), r.width(), r.height());
+    let at = |x: f32, y: f32| pos2(x0 + x * w, y0 + y * h);
+    match icon {
+        Icon::Tree => {
+            // A trunk and three steps off it, deeper each.
+            p.line_segment([at(0.18, 0.15), at(0.18, 0.85)], s);
+            for (k, y) in [0.2f32, 0.5, 0.8].iter().enumerate() {
+                let x = 0.18 + 0.16 * k as f32;
+                p.line_segment([at(0.18, *y), at(x + 0.16, *y)], s);
+                p.circle_filled(at(x + 0.3, *y), w * 0.09, c);
+            }
+        }
+        Icon::Diagram => {
+            // A box on top, two under it, joined.
+            let bx = |cx: f32, cy: f32| Rect::from_center_size(at(cx, cy), vec2(w * 0.34, h * 0.26));
+            for b in [bx(0.5, 0.18), bx(0.2, 0.82), bx(0.8, 0.82)] {
+                p.rect_stroke(b, CornerRadius::same(1), s, egui::StrokeKind::Inside);
+            }
+            p.line_segment([at(0.5, 0.31), at(0.5, 0.5)], s);
+            p.line_segment([at(0.2, 0.5), at(0.8, 0.5)], s);
+            p.line_segment([at(0.2, 0.5), at(0.2, 0.69)], s);
+            p.line_segment([at(0.8, 0.5), at(0.8, 0.69)], s);
+        }
+        Icon::Heavy => {
+            // Bars, longest first.
+            for (k, len) in [0.9f32, 0.62, 0.36].iter().enumerate() {
+                let y = 0.2 + 0.3 * k as f32;
+                p.rect_filled(Rect::from_min_max(at(0.05, y - 0.09), at(0.05 + len, y + 0.09)), CornerRadius::same(1), c);
+            }
+        }
+        Icon::Table => {
+            let b = Rect::from_min_max(at(0.05, 0.12), at(0.95, 0.88));
+            p.rect_stroke(b, CornerRadius::same(1), s, egui::StrokeKind::Inside);
+            p.line_segment([at(0.05, 0.38), at(0.95, 0.38)], s);
+            p.line_segment([at(0.05, 0.63), at(0.95, 0.63)], s);
+            p.line_segment([at(0.4, 0.12), at(0.4, 0.88)], s);
+        }
+        Icon::Text => {
+            // Lines of text, one changed (a mark beside it).
+            for (k, len) in [0.7f32, 0.5, 0.62].iter().enumerate() {
+                let y = 0.2 + 0.3 * k as f32;
+                p.line_segment([at(0.3, y), at(0.3 + len * 0.7, y)], s);
+            }
+            p.line_segment([at(0.05, 0.5), at(0.2, 0.5)], s);
+            p.line_segment([at(0.125, 0.38), at(0.125, 0.62)], s);
+        }
+    }
+}
+
+/// A view's switch: its drawn picture, then its name.
+pub fn icon_label(ui: &mut egui::Ui, selected: bool, icon: Icon, text: &str) -> egui::Response {
+    // (Room for the picture: an em space before the name.)
+    let r = ui.selectable_label(selected, format!("\u{2003} {text}"));
+    let size = ui.text_style_height(&egui::TextStyle::Body) * 0.85;
+    let rect = Rect::from_min_size(pos2(r.rect.left() + 6.0, r.rect.center().y - size / 2.0), vec2(size, size));
+    let c = if selected { ui.visuals().selection.stroke.color } else if r.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+    paint_icon(ui.painter(), rect, icon, c);
+    r
+}
+
 #[allow(dead_code)]
 fn _unused(_: Pos2, _: Vec2) {}
 

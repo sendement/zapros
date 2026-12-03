@@ -333,12 +333,13 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
             // A plan: as a tree, a diagram, its heaviest steps, or the table.
             if plan.is_some() {
                 use crate::plan::Mode;
-                for (m, label, tip) in [
-                    (Mode::Tree, format!("🌳 {}", t("Дерево", "Tree")), t("Шаги плана деревом: доля стоимости, строки, время; щелчок — детали шага", "The plan's steps as a tree: share of the cost, rows, time; a click shows a step's details")),
-                    (Mode::Diagram, format!("▭ {}", t("Схема", "Diagram")), t("Шаги блоками: снизу то, что читается, наверху результат; толщина связи — сколько строк идёт", "Steps as boxes: what's read below, the result on top; a link's width is how many rows go along")),
-                    (Mode::Heavy, format!("🔥 {}", t("Тяжёлое", "Heaviest")), t("Самые дорогие шаги первыми и то, на что стоит посмотреть", "The costliest steps first, and what's worth a look")),
+                use crate::plan::Icon;
+                for (m, icon, label, tip) in [
+                    (Mode::Tree, Icon::Tree, t("Дерево", "Tree"), t("Шаги плана деревом: доля стоимости, строки, время; щелчок — детали шага", "The plan's steps as a tree: share of the cost, rows, time; a click shows a step's details")),
+                    (Mode::Diagram, Icon::Diagram, t("Схема", "Diagram"), t("Шаги блоками: снизу то, что читается, наверху результат; толщина связи — сколько строк идёт", "Steps as boxes: what's read below, the result on top; a link's width is how many rows go along")),
+                    (Mode::Heavy, Icon::Heavy, t("Тяжёлое", "Heaviest"), t("Самые дорогие шаги первыми и то, на что стоит посмотреть", "The costliest steps first, and what's worth a look")),
                 ] {
-                    if ui.selectable_label(v.plan_mode == Some(m) && !v.chart.on, label).on_hover_text(tip).clicked() {
+                    if crate::plan::icon_label(ui, v.plan_mode == Some(m) && !v.chart.on, icon, label).on_hover_text(tip).clicked() {
                         v.plan_mode = Some(m);
                         v.chart.on = false;
                     }

@@ -2435,6 +2435,7 @@ impl eframe::App for App {
                 }
                 Action::Open { schema, name, call } => self.locate(&ctx, schema, name, call),
                 Action::Help { entry, at } => self.help = Some((entry, at)),
+                Action::Compare(text) => crate::diff_ui::open_with(self, text),
                 Action::Star { cols, range, editor, qualify, at } => {
                     let d = self.dialect_of(self.tab_conn(self.ws(), self.tab()).as_deref());
                     self.star = Some(crate::dialogs::StarWin { on: vec![true; cols.len()], cols, range, editor, qualify, at, d });

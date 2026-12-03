@@ -34,16 +34,28 @@ fn tints(dark: bool) -> (Color32, Color32, Color32, Color32) {
     }
 }
 
-/// A new comparison beside the current tab: both sides start as its text
-/// (change one and see what differs), on its connection.
+/// A new, empty comparison beside the current tab (on its connection).
 pub fn open(app: &mut App) {
-    let cur = app.tab().clone();
+    open_with(app, String::new());
+}
+
+/// The current tab's code compared: its whole text (a script's; nothing
+/// from a board, a designer or a comparison).
+pub fn open_current(app: &mut App) {
+    let cur = app.tab();
     let text = if cur.compare.is_some() || cur.board.is_some() || cur.object.as_ref().is_some_and(|o| !o.code) { String::new() } else { cur.full_text() };
+    open_with(app, text);
+}
+
+/// A comparison beside the current tab, `text` on its left (the right
+/// left empty for the other query), on the tab's connection.
+pub fn open_with(app: &mut App, text: String) {
+    let cur = app.tab().clone();
     let conn = app.tab_conn(app.ws(), &cur);
     let id = app.new_tab_next(Some(format!("⇄ {}", t("Сравнение", "Compare"))), String::new(), conn);
     let tab = app.tab_mut();
     debug_assert_eq!(tab.id, id);
-    tab.compare = Some(Compare { left: crate::config::CompareSide { text: text.clone(), conn: None }, right: crate::config::CompareSide { text, conn: None }, ..Default::default() });
+    tab.compare = Some(Compare { left: crate::config::CompareSide { text, conn: None }, ..Default::default() });
     app.touch();
 }
 
@@ -83,12 +95,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // What's compared, and doing it.
     let mut go: Option<bool> = None;
     ui.horizontal_wrapped(|ui| {
-        for (m, label, tip) in [
-            (0u8, format!("✎ {}", t("Текст", "Text")), t("Что изменилось в тексте запросов, строка за строкой", "What changed in the queries' text, line by line")),
-            (1, format!("🌳 {}", t("Планы", "Plans")), t("Планы обоих запросов рядом: какие шаги разные, сколько стоят", "Both queries' plans side by side: which steps differ, what they cost")),
-            (2, format!("▦ {}", t("Данные", "Data")), t("Результаты обоих запросов: каких строк нет, какие поля отличаются", "Both queries' results: rows missing, fields that differ")),
+        use crate::plan::Icon;
+        for (m, icon, label, tip) in [
+            (0u8, Icon::Text, t("Текст", "Text"), t("Что изменилось в тексте запросов, строка за строкой", "What changed in the queries' text, line by line")),
+            (1, Icon::Tree, t("Планы", "Plans"), t("Планы обоих запросов рядом: какие шаги разные, сколько стоят", "Both queries' plans side by side: which steps differ, what they cost")),
+            (2, Icon::Table, t("Данные", "Data"), t("Результаты обоих запросов: каких строк нет, какие поля отличаются", "Both queries' results: rows missing, fields that differ")),
         ] {
-            if ui.selectable_label(c.mode == m, label).on_hover_text(tip).clicked() {
+            if crate::plan::icon_label(ui, c.mode == m, icon, label).on_hover_text(tip).clicked() {
                 c.mode = m;
             }
         }

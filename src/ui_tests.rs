@@ -433,13 +433,31 @@ fn compare_tab() {
     let ctx = h.ctx.clone();
     h.state_mut().ensure_live(&ctx, "pg", None);
     settle(&mut h);
-    // Ctrl+Shift+D: a comparison beside, both sides the tab's text.
+    // From "+": empty.
+    crate::diff_ui::open(h.state_mut());
+    settle(&mut h);
+    assert_eq!(h.state().tab().compare.clone().map(|c| (c.left.text, c.right.text)), Some((String::new(), String::new())));
+    // Ctrl+Shift+D in the code, a part picked: that part on the left.
+    let first = h.state().ws().tabs.iter().position(|t| t.compare.is_none()).unwrap();
+    h.state_mut().ws_mut().active = first;
+    settle(&mut h);
+    let code = h.state().tab().id.clone();
+    h.state_mut().rt.entry(code.clone()).or_default().ed.goto = Some(0);
+    h.step();
+    h.step();
+    let ed = egui::Id::new(("editor", &code, false));
+    let mut st = egui::text_edit::TextEditState::load(&h.ctx, ed).unwrap_or_default();
+    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(8))));
+    st.store(&h.ctx, ed);
+    h.ctx.memory_mut(|m| m.request_focus(ed));
+    h.step();
+    h.step();
     key(&mut h, egui::Key::D, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
     settle(&mut h);
     let id = h.state().tab().id.clone();
     {
         let c = h.state().tab().compare.clone().expect("a comparison");
-        assert_eq!((c.left.text.as_str(), c.right.text.as_str()), ("select 1;", "select 1;"));
+        assert_eq!((c.left.text.as_str(), c.right.text.as_str()), ("select 1", ""));
     }
     let set = |h: &mut Harness<'static, App>, l: &str, r: &str, mode: u8| {
         let c = h.state_mut().tab_mut().compare.as_mut().unwrap();

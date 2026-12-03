@@ -400,7 +400,7 @@ fn query_menu(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 Action::Cancel => app.cancel(),
                 Action::Commit => app.commit_current(true),
                 Action::Rollback => app.commit_current(false),
-                Action::Save | Action::Open { .. } | Action::Help { .. } | Action::Star { .. } => {}
+                Action::Save | Action::Open { .. } | Action::Help { .. } | Action::Star { .. } | Action::Compare(_) => {}
             }
         }
     };
@@ -807,6 +807,13 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                         });
+                        let tb = &app.ws().tabs[i];
+                        if tb.compare.is_none() && tb.board.is_none() && !tb.full_text().trim().is_empty() && ui.button(format!("⇄ {}", t("Сравнить…", "Compare…"))).on_hover_text(t("Окно сравнения, код вкладки — слева", "A comparison, the tab's code on the left")).clicked() {
+                            let text = tb.full_text();
+                            app.session.workspaces[wi].active = i;
+                            crate::diff_ui::open_with(app, text);
+                            ui.close();
+                        }
                         if ui.button(t("Закрыть остальные", "Close others")).clicked() {
                             let keep = app.ws().tabs[i].clone();
                             let gone: Vec<String> = app.ws().tabs.iter().filter(|t| t.id != keep.id).map(|t| t.id.clone()).collect();
@@ -838,8 +845,7 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                         app.new_tab(None, String::new(), None);
                         ui.close();
                     }
-                    let k = crate::keys::label(&app.settings.keys, crate::keys::Cmd::Compare);
-                    if ui.add(egui::Button::new(format!("⇄ {}", t("Сравнение запросов…", "Compare queries…"))).shortcut_text(k)).on_hover_text(t("Два запроса рядом: разница в тексте, планах и результатах", "Two queries side by side: what differs in text, plans and results")).clicked() {
+                    if ui.button(format!("⇄ {}", t("Сравнение запросов", "Compare queries"))).on_hover_text(t("Пустое окно для двух запросов: разница в тексте, планах и результатах", "An empty window for two queries: what differs in text, plans and results")).clicked() {
                         crate::diff_ui::open(app);
                         ui.close();
                     }

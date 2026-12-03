@@ -39,6 +39,9 @@ pub enum Action {
     /// type, whose), by the pointer; `range` in the editor `editor`'s text,
     /// `qualify`: written with their table's name.
     Star { cols: Vec<(String, String, String)>, range: Range<usize>, editor: egui::Id, qualify: bool, at: egui::Pos2 },
+    /// Compare this code (the pick, or the editor's whole text) with
+    /// another: a comparison's tab, it on the left.
+    Compare(String),
 }
 
 /// Text put in place of `range` in an editor's text on its next frame
@@ -1420,6 +1423,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let mut new_sel: Option<(usize, usize)> = None;
         ui.input_mut(|i| {
             out.actions = shortcuts(i, &cx.settings.keys);
+            if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Compare) {
+                let a = floor(text, a.min(text.len()));
+                let b = floor(text, b.min(text.len()));
+                out.actions.push(Action::Compare(if a < b { text[a..b].to_string() } else { text.clone() }));
+            }
             if let Some(pop) = st.popup.as_mut() {
                 let n = pop.rows();
                 if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
@@ -2244,6 +2252,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             let (s, e) = toggle_block(text, a, b, cx.dialect);
             set_cursor(&ctx, id, text, e, s);
             out.changed = true;
+        }
+        let cmp = crate::keys::label(&cx.settings.keys, crate::keys::Cmd::Compare);
+        if item(ui, if has_sel { tr("⇄  Сравнить выделенное…", "⇄  Compare the pick…") } else { tr("⇄  Сравнить…", "⇄  Compare…") }, &cmp, !text.trim().is_empty()) {
+            out.actions.push(Action::Compare(if has_sel { text[a..b].to_string() } else { text.clone() }));
         }
         if item(ui, tr("Дублировать строку", "Duplicate line"), "Ctrl+D", true) {
             let (s, e) = lines_of(text, a, b);
