@@ -147,6 +147,88 @@ pub struct State {
     /// The tables' links drawn by themselves, kept till what they come
     /// from changes (`Board::auto_sig`).
     pub auto: (u64, Vec<AutoLink>),
+    /// The links' ways, found bit by bit (a big schema's take seconds).
+    ways: Ways,
+}
+
+/// Links' ways kept: each with where things stood when it was found.
+/// Routing is slow, so each frame finds only what time leaves room for;
+/// meanwhile the old way (its ends still in place) or a quick one.
+#[derive(Default)]
+struct Ways {
+    board: String,
+    map: std::collections::HashMap<String, Way>,
+    /// Some way not fresh yet: more frames wanted.
+    behind: bool,
+    /// Where things stood last frame; they still move (a drag): ways
+    /// whose ends stand wait till they settle.
+    last_geo: u64,
+    moving: bool,
+}
+
+struct Way {
+    geo: u64,
+    ends: [u32; 10],
+    path: Vec<Pos2>,
+    /// Found going round everything (not the quick one).
+    full: bool,
+}
+
+/// Time each frame may spend finding links' ways.
+const ROUTE_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+
+fn ends_key(e: ((Rect, Option<f32>), (Rect, Option<f32>))) -> [u32; 10] {
+    let ((ra, ya), (rb, yb)) = e;
+    [ra.min.x, ra.min.y, ra.max.x, ra.max.y, ya.unwrap_or(f32::NAN), rb.min.x, rb.min.y, rb.max.x, rb.max.y, yb.unwrap_or(f32::NAN)].map(f32::to_bits)
+}
+
+impl Ways {
+    /// Started on the board (another board: nothing kept).
+    fn on(&mut self, b: &Board, geo: u64) {
+        if self.board != b.id {
+            self.board = b.id.clone();
+            self.map.clear();
+        }
+        self.behind = false;
+        self.moving = geo != self.last_geo;
+        self.last_geo = geo;
+    }
+
+    /// The link's way: kept while still true; else found now if `until`
+    /// leaves time; else the kept one if its ends stand; else a quick one.
+    fn get(&mut self, b: &Board, key: &str, l: &Link, geo: u64, until: Option<std::time::Instant>) -> Option<Vec<Pos2>> {
+        let ends = ends_key(b.link_ends(l)?);
+        if let Some(w) = self.map.get(key).filter(|w| w.ends == ends && w.geo == geo && w.full) {
+            return Some(w.path.clone());
+        }
+        let standing = self.map.get(key).is_some_and(|w| w.ends == ends);
+        if until.is_some_and(|t| std::time::Instant::now() < t) && !(standing && self.moving) {
+            let path = b.link_path(l)?;
+            self.map.insert(key.to_string(), Way { geo, ends, path: path.clone(), full: true });
+            return Some(path);
+        }
+        self.behind = true;
+        if let Some(w) = self.map.get(key).filter(|w| w.ends == ends) {
+            return Some(w.path.clone());
+        }
+        let path = b.link_path_quick(l)?;
+        self.map.insert(key.to_string(), Way { geo, ends, path: path.clone(), full: false });
+        Some(path)
+    }
+
+    /// A point's distance from the link's way (as drawn; nothing routed).
+    fn dist(&mut self, b: &Board, key: &str, l: &Link, geo: u64, p: Pos2) -> f32 {
+        self.get(b, key, l, geo, None).map_or(f32::INFINITY, |v| v.windows(2).map(|w| board::dist_to_segment(p, w[0], w[1])).fold(f32::INFINITY, f32::min))
+    }
+
+    /// Only these links' ways kept.
+    fn keep(&mut self, keys: &std::collections::HashSet<String>) {
+        self.map.retain(|k, _| keys.contains(k));
+    }
+}
+
+fn link_key(l: &Link) -> String {
+    format!("l:{}", l.id)
 }
 
 /// What the properties' window (or the right-click menu) is about.
@@ -158,7 +240,7 @@ pub enum Win {
 
 impl Default for State {
     fn default() -> Self {
-        Self { tool: Tool::Select, color: crate::config::COLORS[0], width: 3.0, line: LineStyle::default(), sel: Vec::new(), sel_link: None, sub: None, edit: None, edit_fresh: 0, gesture: Gesture::None, focus_prop: 0, find: String::new(), lib: true, win: None, menu: None, menu_auto: None, menu_field: None, auto: (0, Vec::new()) }
+        Self { tool: Tool::Select, color: crate::config::COLORS[0], width: 3.0, line: LineStyle::default(), sel: Vec::new(), sel_link: None, sub: None, edit: None, edit_fresh: 0, gesture: Gesture::None, focus_prop: 0, find: String::new(), lib: true, win: None, menu: None, menu_auto: None, menu_field: None, auto: (0, Vec::new()), ways: Ways::default() }
     }
 }
 
@@ -1538,7 +1620,8 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                             // A link near the pointer, or nothing.
                             st.sel.clear();
                             st.sub = None;
-                            st.sel_link = b.links.iter().find(|l| b.link_dist(l, w) <= slack + 2.0 / view.zoom).map(|l| l.id);
+                            let geo = b.geo_sig();
+                            st.sel_link = b.links.iter().find(|l| st.ways.dist(b, &link_key(l), l, geo, w) <= slack + 2.0 / view.zoom).map(|l| l.id);
                         }
                     }
                     // Something else picked: the window goes.
@@ -1581,11 +1664,12 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                     Some(Win::Item(id))
                 }
                 None => {
-                    let l = b.links.iter().find(|l| b.link_dist(l, w) <= slack + 3.0 / view.zoom).map(|l| l.id);
+                    let geo = b.geo_sig();
+                    let l = b.links.iter().find(|l| st.ways.dist(b, &link_key(l), l, geo, w) <= slack + 3.0 / view.zoom).map(|l| l.id);
                     st.sel.clear();
                     st.sel_link = l;
                     if l.is_none() {
-                        st.menu_auto = st.auto.1.iter().find(|a| b.link_dist(&a.link([0, 0, 0]), w) <= slack + 3.0 / view.zoom).map(|a| a.key.clone());
+                        st.menu_auto = st.auto.1.iter().find(|a| st.ways.dist(b, &a.key, &a.link([0, 0, 0]), geo, w) <= slack + 3.0 / view.zoom).map(|a| a.key.clone());
                     }
                     l.map(Win::Link)
                 }
@@ -1659,8 +1743,18 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     }
     // Links over everything (backgrounds, frames, tables): never hidden
     // behind what they join or pass.
+    // Their ways: those on the screen found first, the rest after (for
+    // pointing at them), as time allows.
+    let geo = b.geo_sig();
+    let until = std::time::Instant::now() + ROUTE_BUDGET;
+    st.ways.on(b, geo);
+    let world = Rect::from_min_max(view.w(rect.min), view.w(rect.max));
+    let seen = |b: &Board, l: &Link| b.link_ends(l).is_some_and(|((ra, _), (rb, _))| ra.union(rb).expand(360.0).intersects(world));
     for l in &b.links {
-        let Some(path) = b.link_path(l) else { continue };
+        if !seen(b, l) {
+            continue;
+        }
+        let Some(path) = st.ways.get(b, &link_key(l), l, geo, Some(until)) else { continue };
         let pts: Vec<Pos2> = path.iter().map(|p| view.s(*p)).collect();
         let picked = st.sel_link == Some(l.id);
         let line = Stroke::new((l.style.width * view.zoom).clamp(1.0, 6.0), rgb(l.color));
@@ -1678,12 +1772,17 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     let sig = b.auto_sig();
     if st.auto.0 != sig {
         st.auto = (sig, b.auto_links());
+        let keys: std::collections::HashSet<String> = st.auto.1.iter().map(|a| a.key.clone()).chain(b.links.iter().map(link_key)).collect();
+        st.ways.keep(&keys);
     }
     let mut auto_paths: Vec<(usize, Vec<Pos2>)> = Vec::new();
     for (k, al) in st.auto.1.iter().enumerate() {
         let color = b.item(al.from).map_or([128, 128, 128], |i| i.color);
         let l = al.link(color);
-        let Some(path) = b.link_path(&l) else { continue };
+        if !seen(b, &l) {
+            continue;
+        }
+        let Some(path) = st.ways.get(b, &al.key, &l, geo, Some(until)) else { continue };
         let pts: Vec<Pos2> = path.iter().map(|p| view.s(*p)).collect();
         if !Rect::from_points(&pts).expand(4.0).intersects(rect) {
             continue;
@@ -1694,6 +1793,18 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
         let c = rgb(color).gamma_multiply(if al.fk { 0.9 } else { 0.65 });
         styled_line(&painter, &pts, Stroke::new((l.style.width * view.zoom).clamp(1.0, 4.0), c), &l.style, view.zoom);
         auto_paths.push((k, path));
+    }
+    // Time left: the ways off the screen too (to point at them later).
+    for (key, l) in b.links.iter().map(|l| (link_key(l), l.clone())).chain(st.auto.1.iter().map(|a| (a.key.clone(), a.link([0, 0, 0])))) {
+        if std::time::Instant::now() >= until {
+            break;
+        }
+        if !seen(b, &l) {
+            st.ways.get(b, &key, &l, geo, Some(until));
+        }
+    }
+    if st.ways.behind {
+        ui.ctx().request_repaint();
     }
     // What one under the pointer is.
     if matches!(st.gesture, Gesture::None) && resp.hovered() {

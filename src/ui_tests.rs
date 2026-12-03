@@ -4723,3 +4723,49 @@ fn board_whole_schema() {
     settle(&mut h);
     assert!(table(&board(&h), "orders").fold.open, "the tail opened");
 }
+
+/// A big schema on a board (600 tables, 1800 links): frames stay quick
+/// while the links' ways are found bit by bit; all picked and deleted.
+#[test]
+fn board_big_schema_stays_quick() {
+    use crate::board::{Field, Kind as B};
+    let (mut h, _g) = harness("board-big", "select 1;\n", false);
+    let id = h.state_mut().new_board();
+    settle(&mut h);
+    {
+        let b = &mut h.state_mut().boards.open.get_mut(&id).unwrap().board;
+        let n = 600;
+        for k in 0..n {
+            let mut fields = vec![Field { name: format!("t{k}_id"), key: true, ..Default::default() }];
+            for j in 1..4 {
+                fields.push(Field { name: format!("t{}_id", (k * 7 + j * 13) % n), ..Default::default() });
+            }
+            for j in 0..8 {
+                fields.push(Field { name: format!("f{j}"), ..Default::default() });
+            }
+            let (x, y) = ((k % 25) as f32 * 300.0, (k / 25) as f32 * 320.0);
+            b.add(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(240.0, 10.0)), [1, 2, 3], B::Entity { name: format!("t{k}"), fields, note: String::new() });
+        }
+        b.fit_heights();
+        // All of it on the screen.
+        b.zoom = 0.1;
+    }
+    let mut slowest = Duration::ZERO;
+    for _ in 0..20 {
+        let t = std::time::Instant::now();
+        h.step();
+        slowest = slowest.max(t.elapsed());
+    }
+    assert_eq!(h.state().board_ui.auto.1.len(), 1800);
+    eprintln!("slowest frame {slowest:?}");
+    assert!(slowest < Duration::from_millis(1500), "{slowest:?}");
+    // Picked all, deleted: gone at once.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    let t = std::time::Instant::now();
+    h.key_press(egui::Key::Delete);
+    h.step();
+    h.step();
+    assert!(t.elapsed() < Duration::from_millis(3000), "{:?}", t.elapsed());
+    assert!(h.state().boards.open[&id].board.items.is_empty());
+}

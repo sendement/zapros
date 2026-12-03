@@ -1027,9 +1027,7 @@ impl Board {
     pub fn link_path(&self, l: &Link) -> Option<Vec<Pos2>> {
         let a = self.item(l.from)?;
         let b = self.item(l.to)?;
-        // (A place gone — a statement no longer there: the item itself.)
-        let (ra, ya) = a.anchor(l.from_at, l.from_field).or_else(|| a.anchor(At::default(), None))?;
-        let (rb, yb) = b.anchor(l.to_at, l.to_field).or_else(|| b.anchor(At::default(), None))?;
+        let ((ra, ya), (rb, yb)) = self.link_ends(l)?;
         // In the way: everything but backgrounds, drawn lines and what
         // holds an end (a frame round it); inside the ends' own items, the
         // other tables and tabs.
@@ -1054,9 +1052,36 @@ impl Board {
         Some(crate::route::route(&crate::route::ports(ra, ya), &crate::route::ports(rb, yb), &walls))
     }
 
-    /// A point's distance from a link's way.
-    pub fn link_dist(&self, l: &Link, p: Pos2) -> f32 {
-        self.link_path(l).map_or(f32::INFINITY, |v| v.windows(2).map(|w| dist_to_segment(p, w[0], w[1])).fold(f32::INFINITY, f32::min))
+    /// Where a link's ends hold: the places (a field's row's height) in
+    /// the two items. (A place gone — a statement no longer there: the
+    /// item itself.)
+    pub fn link_ends(&self, l: &Link) -> Option<((Rect, Option<f32>), (Rect, Option<f32>))> {
+        let a = self.item(l.from)?;
+        let b = self.item(l.to)?;
+        let ea = a.anchor(l.from_at, l.from_field).or_else(|| a.anchor(At::default(), None))?;
+        let eb = b.anchor(l.to_at, l.to_field).or_else(|| b.anchor(At::default(), None))?;
+        Some((ea, eb))
+    }
+
+    /// A link's way going round nothing but its own ends: quick, for
+    /// while the true one is still being found.
+    pub fn link_path_quick(&self, l: &Link) -> Option<Vec<Pos2>> {
+        let ((ra, ya), (rb, yb)) = self.link_ends(l)?;
+        Some(crate::route::route(&crate::route::ports(ra, ya), &crate::route::ports(rb, yb), &[ra, rb]))
+    }
+
+    /// Where everything stands, hashed: links' ways change only with it.
+    pub fn geo_sig(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for it in &self.items {
+            it.id.hash(&mut h);
+            for v in it.rect {
+                v.to_bits().hash(&mut h);
+            }
+            std::mem::discriminant(&it.kind).hash(&mut h);
+        }
+        h.finish()
     }
 
     /// A place for something `size` big near `at` (its centre) that
@@ -1712,7 +1737,7 @@ mod tests {
         let v = b.link_path(&b.links[0]).unwrap();
         assert_eq!(v.len(), 4, "{v:?}");
         assert!((v[1].x > 160.0 || v[1].x < 0.0) && v[1].x == v[2].x, "{v:?}");
-        assert_eq!(b.link_dist(&b.links[0], Pos2::new(v[1].x, 200.0)), 0.0);
+        assert_eq!(dist_to_segment(Pos2::new(v[1].x, 200.0), v[1], v[2]), 0.0);
         b.item_mut(c).unwrap().rect[0] = 400.0;
         b.item_mut(c).unwrap().rect[1] = 0.0;
         // The top one is hit; taking it out takes its links.
@@ -2024,3 +2049,4 @@ mod tests {
         assert!(k[1].is_fk() && k[1].ref_cols == ["x"]);
     }
 }
+
