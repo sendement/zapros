@@ -402,6 +402,8 @@ pub struct App {
     /// The boards (Side panel → Boards) and their tools.
     pub boards: crate::board::Boards,
     pub board_ui: crate::board_ui::State,
+    pub dashes: crate::dash::Dashes,
+    pub dash_ui: crate::dash_ui::State,
     /// Connections started on their own once (not again after failing).
     auto_tried: HashSet<String>,
 }
@@ -473,6 +475,8 @@ impl App {
             tree_search: Default::default(),
             boards: crate::board::Boards::load(),
             board_ui: Default::default(),
+            dashes: crate::dash::Dashes::load(),
+            dash_ui: Default::default(),
             settings,
             conns: config::load(&conns_path()),
             session,
@@ -1043,7 +1047,7 @@ impl App {
         let name = self.boards.name(id);
         // An untouched empty tab gives way.
         let ws = self.ws();
-        let blank = ws.tabs.len() == 1 && ws.tabs[0].text.is_empty() && ws.tabs[0].path.is_none() && ws.tabs[0].board.is_none() && ws.tabs[0].object.is_none() && ws.tabs[0].notebook.is_none();
+        let blank = ws.tabs.len() == 1 && ws.tabs[0].text.is_empty() && ws.tabs[0].path.is_none() && ws.tabs[0].board.is_none() && ws.tabs[0].dash.is_none() && ws.tabs[0].object.is_none() && ws.tabs[0].notebook.is_none();
         if blank {
             let tab = self.tab_mut();
             tab.title = name;
@@ -1071,6 +1075,56 @@ impl App {
             }
         }
         self.touch();
+    }
+
+    /// A dashboard in its tab (the one it has in this workspace, or a new
+    /// one beside the current).
+    pub fn open_dash(&mut self, id: &str) {
+        let wi = self.session.active;
+        if let Some(i) = self.session.workspaces[wi].tabs.iter().position(|tb| tb.dash.as_deref() == Some(id)) {
+            self.session.workspaces[wi].active = i;
+            self.touch();
+            return;
+        }
+        let name = self.dashes.name(id);
+        let ws = self.ws();
+        let blank = ws.tabs.len() == 1 && ws.tabs[0].text.is_empty() && ws.tabs[0].path.is_none() && ws.tabs[0].board.is_none() && ws.tabs[0].dash.is_none() && ws.tabs[0].object.is_none() && ws.tabs[0].notebook.is_none();
+        if blank {
+            let tab = self.tab_mut();
+            tab.title = name;
+            tab.dash = Some(id.to_string());
+        } else {
+            self.new_tab_next(Some(name), String::new(), None);
+            self.tab_mut().dash = Some(id.to_string());
+        }
+        self.touch();
+    }
+
+    pub fn new_dash(&mut self) -> String {
+        let n = self.dashes.list.len() + 1;
+        let id = self.dashes.create(&format!("{} {n}", t("Дашборд", "Dashboard")));
+        self.open_dash(&id);
+        id
+    }
+
+    pub fn rename_dash(&mut self, id: &str, name: &str) {
+        self.dashes.rename(id, name);
+        for ws in &mut self.session.workspaces {
+            for tb in ws.tabs.iter_mut().filter(|tb| tb.dash.as_deref() == Some(id)) {
+                tb.title = name.to_string();
+            }
+        }
+        self.touch();
+    }
+
+    /// A dashboard deleted, its tabs closed.
+    pub fn delete_dash(&mut self, id: &str) {
+        for wi in 0..self.session.workspaces.len() {
+            while let Some(ti) = self.session.workspaces[wi].tabs.iter().position(|tb| tb.dash.as_deref() == Some(id)) {
+                self.close_tab(wi, ti);
+            }
+        }
+        self.dashes.remove(id);
     }
 
     /// A board deleted, its tabs closed.
@@ -1118,7 +1172,7 @@ impl App {
     pub fn save_tab(&mut self, wi: usize, ti: usize) {
         let tab = &self.session.workspaces[wi].tabs[ti];
         // (A board keeps itself.)
-        if tab.board.is_some() {
+        if tab.board.is_some() || tab.dash.is_some() {
             return;
         }
         match tab.path.clone() {

@@ -229,7 +229,7 @@ pub fn set_area(app: &mut App, ctx: &egui::Context, a: Area) {
 /// The parts F6 goes round: those on screen (the editor always).
 fn round(app: &App) -> Vec<Area> {
     let outline = if app.tab().is_notebook() { app.session.nb_outline } else { app.session.outline };
-    let plain = app.tab().board.is_none() && (app.tab().object.is_none() || app.tab().object.as_ref().is_some_and(|o| o.code));
+    let plain = app.tab().board.is_none() && app.tab().dash.is_none() && (app.tab().object.is_none() || app.tab().object.as_ref().is_some_and(|o| o.code));
     ORDER
         .into_iter()
         .filter(|a| match a {

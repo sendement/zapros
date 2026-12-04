@@ -341,6 +341,8 @@ pub struct Tab {
     pub session: Option<String>,
     /// A comparison's tab: two queries side by side, and what differs.
     pub compare: Option<Compare>,
+    /// A dashboard's tab (its id): its tiles instead of the text.
+    pub dash: Option<String>,
 }
 
 /// Two queries compared: their texts, their plans, their results.
@@ -549,7 +551,7 @@ impl Notebook {
 
 impl Default for Tab {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None, compare: None }
+        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None, compare: None, dash: None }
     }
 }
 

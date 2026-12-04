@@ -286,11 +286,16 @@ pub fn drag_ghost(ctx: &egui::Context, name: &str) {
 /// The boards: a row each (a click opens it), "New board" above.
 fn boards(app: &mut App, ui: &mut egui::Ui) {
     let rename_id = egui::Id::new("board-rename");
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button(format!("➕ {}", t("Новая доска", "New board"))).clicked() {
             let id = app.new_board();
             let name = app.boards.name(&id);
             ui.ctx().data_mut(|d| d.insert_temp(rename_id, Some((id, name, 3u8))));
+        }
+        if ui.button(format!("➕ {}", t("Новый дашборд", "New dashboard"))).on_hover_text(t("Графики, числа и таблицы из запросов вкладок и ноутбуков, на сетке, с обновлением по времени", "Charts, numbers and tables from the tabs' and notebooks' queries, on a grid, refreshed on time")).clicked() {
+            let id = app.new_dash();
+            let name = app.dashes.name(&id);
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("dash-rename"), Some((id, name, 3u8))));
         }
     });
     ui.add_space(4.0);
@@ -359,6 +364,7 @@ fn boards(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         }
+        dashes(app, ui);
     });
     if let Some((id, name, keep)) = done_rename {
         if keep && !name.trim().is_empty() {
@@ -368,6 +374,84 @@ fn boards(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(id) = delete {
         app.delete_board(&id);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(rename_id, rename));
+}
+
+/// The dashboards, under the boards: a row each.
+fn dashes(app: &mut App, ui: &mut egui::Ui) {
+    if app.dashes.list.is_empty() {
+        return;
+    }
+    let rename_id = egui::Id::new("dash-rename");
+    let mut rename: Option<(String, String, u8)> = ui.ctx().data(|d| d.get_temp(rename_id)).flatten();
+    let open_id = app.tab().dash.clone();
+    let mut delete = None;
+    let mut done_rename = None;
+    ui.add_space(8.0);
+    ui.label(RichText::new(t("Дашборды", "Dashboards")).strong());
+    for (id, name) in app.dashes.list.clone() {
+        if let Some((rid, text, fresh)) = rename.as_mut().filter(|r| r.0 == id) {
+            let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+            if *fresh > 0 {
+                if !r.has_focus() {
+                    r.request_focus();
+                }
+                *fresh -= 1;
+            }
+            if r.lost_focus() && *fresh == 0 {
+                let keep = !ui.input(|i| i.key_pressed(egui::Key::Escape));
+                done_rename = Some((rid.clone(), text.clone(), keep));
+            }
+            continue;
+        }
+        let on = open_id.as_deref() == Some(id.as_str());
+        let r = ui.horizontal(|ui| {
+            let (ic, _) = ui.allocate_exact_size(egui::Vec2::new(16.0, 16.0), egui::Sense::hover());
+            let c = ui.visuals().weak_text_color();
+            crate::dash_ui::chart_icon(ui.painter(), egui::Rect::from_center_size(ic.center(), egui::Vec2::new(12.0, 10.0)), crate::dash::Chart::Bars, c);
+            ui.add(egui::Button::selectable(on, &name).frame_when_inactive(false))
+        }).inner;
+        if r.clicked() {
+            app.open_dash(&id);
+        }
+        if r.double_clicked() {
+            rename = Some((id.clone(), name.clone(), 3));
+        }
+        r.context_menu(|ui| {
+            if ui.button(t("Открыть", "Open")).clicked() {
+                app.open_dash(&id);
+                ui.close();
+            }
+            if ui.button(t("Переименовать", "Rename")).clicked() {
+                rename = Some((id.clone(), name.clone(), 3));
+                ui.close();
+            }
+            if ui.button(t("Копия дашборда", "Duplicate")).clicked() {
+                if let Some(d) = app.dashes.get(&id) {
+                    let mut d = d.clone();
+                    d.id = crate::db::new_id();
+                    d.name = format!("{name} (2)");
+                    let _ = crate::dash::save(&d);
+                    app.dashes.list = crate::dash::list();
+                }
+                ui.close();
+            }
+            ui.separator();
+            if ui.add(crate::ui::tinted(t("Удалить дашборд", "Delete the dashboard").into(), crate::ui::RED)).clicked() {
+                delete = Some(id.clone());
+                ui.close();
+            }
+        });
+    }
+    if let Some((id, name, keep)) = done_rename {
+        if keep && !name.trim().is_empty() {
+            app.rename_dash(&id, name.trim());
+        }
+        rename = None;
+    }
+    if let Some(id) = delete {
+        app.delete_dash(&id);
     }
     ui.ctx().data_mut(|d| d.insert_temp(rename_id, rename));
 }

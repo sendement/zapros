@@ -770,6 +770,35 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                         }
+                        // Its query (a notebook: a cell's) as a dashboard's tile.
+                        let tb = &app.ws().tabs[i];
+                        if tb.board.is_none() && tb.dash.is_none() && tb.compare.is_none() && tb.object.as_ref().is_none_or(|o| o.code) {
+                            let cells: Option<Vec<(String, String)>> = tb.notebook.as_ref().filter(|n| n.on).map(|n| n.cells.iter().filter(|c| c.kind == crate::config::CellKind::Sql && !c.text.trim().is_empty()).map(|c| (c.id.clone(), crate::dash_ui::first_line(&c.text))).collect());
+                            ui.menu_button(format!("📊 {}", t("На дашборд", "On a dashboard")), |ui| {
+                                let mut targets: Vec<(Option<String>, String)> = app.dashes.list.iter().map(|(id, n)| (Some(id.clone()), n.clone())).collect();
+                                targets.push((None, format!("➕ {}", t("Новый дашборд", "New dashboard"))));
+                                for (dash, label) in targets {
+                                    match &cells {
+                                        Some(cells) => {
+                                            ui.menu_button(label, |ui| {
+                                                for (cid, line) in cells {
+                                                    if ui.button(line).clicked() {
+                                                        crate::dash_ui::put_source(app, dash.clone(), crate::dash::Source { tab: tb_id.clone(), cell: Some(cid.clone()) });
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        None => {
+                                            if ui.button(label).clicked() {
+                                                crate::dash_ui::put_source(app, dash.clone(), crate::dash::Source { tab: tb_id.clone(), cell: None });
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
                         if ui.button(t("Дублировать", "Duplicate")).clicked() {
                             let tb = app.ws().tabs[i].clone();
                             app.new_tab(Some(format!("{} (2)", tb.title)), tb.full_text(), tb.conn);
@@ -1280,6 +1309,11 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         // A board: its canvas instead of everything else.
         if let Some(id) = app.tab().board.clone() {
             crate::board_ui::show(app, ui, &id);
+            return;
+        }
+        // A dashboard: its tiles.
+        if let Some(id) = app.tab().dash.clone() {
+            crate::dash_ui::show(app, ui, &id);
             return;
         }
         // A table's or a job's tab: Designer | Code; the designer instead

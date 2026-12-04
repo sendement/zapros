@@ -435,6 +435,15 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   in red with whose it is. Menus and tooltips show the keys as set.
 - **Settings** in sections at the side, the section's settings beside
   them; the window stays in the middle.
+- **Dashboards** (Side panel → Boards → "New dashboard", or a tab's
+  menu → "On a dashboard"): tiles on a grid (columns and row height set
+  on the toolbar), moved by their heads and sized by their corners on
+  whole cells; the others make room and rise into the gaps, like Tetris.
+  Each tile shows what a tab's (or a notebook cell's) single SELECT gives,
+  run in a session of its own, by hand or every 5 s … 1 h, as lines,
+  areas, bars, stacked bars, horizontal bars, points, pie, donut, a big
+  number (with the change from a second row), a gauge, a heatmap or a
+  table; X and value columns guessed or picked, its own colour.
 - **Boards** (Side panel → Boards): a canvas beside the scripts, each
   board in a tab of its own and kept by itself (a JSON file in the data
   folder). A library on its left, dragged from (or clicked): the

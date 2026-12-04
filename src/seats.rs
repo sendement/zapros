@@ -93,6 +93,10 @@ impl App {
 
     /// The session the runs under `key` (a tab, or "tab#cell") go to.
     pub fn seat_of(&self, key: &str, conn: &str) -> String {
+        // (Dashboards: a session of their own, apart from the tabs'.)
+        if key.starts_with("dash:") {
+            return crate::dash::SEAT.to_string();
+        }
         let (tab, cell) = parts(key);
         let Some(tab) = self.find_tab(tab) else { return String::new() };
         match cell.and_then(|c| tab.notebook.as_ref().and_then(|n| n.cells.iter().find(|x| x.id == c))) {
@@ -191,7 +195,7 @@ impl App {
         let running = |key: &str, sid: &str| self.rt.get(key).and_then(|r| r.run.as_ref()).is_some_and(|r| r.conn == conn && r.seat == sid);
         for (wi, ws) in self.session.workspaces.iter().enumerate() {
             for tab in &ws.tabs {
-                if tab.board.is_some() || self.tab_conn(ws, tab).as_deref() != Some(conn) {
+                if tab.board.is_some() || tab.dash.is_some() || self.tab_conn(ws, tab).as_deref() != Some(conn) {
                     continue;
                 }
                 let title = self.user_title(ws, tab);

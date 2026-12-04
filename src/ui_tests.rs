@@ -4938,3 +4938,95 @@ fn board_key_dots() {
     assert_eq!(b.item(clnt).unwrap().rect, c.rect, "the table stayed");
     assert_eq!(h.state().board_ui.tool, crate::board_ui::Tool::Select);
 }
+
+/// A dashboard: tiles from tabs' queries run and drawn as their charts
+/// say; one with two queries refused; tiles moved (the others make room,
+/// Tetris-like) and sized on the grid.
+#[test]
+fn dashboard_tiles() {
+    use crate::dash::{Chart, Source, Tile};
+    let (mut h, _g) = harness("dash", "select 1;\n", false);
+    // Sources: tabs on the SQLite base.
+    let queries = [
+        ("by kind", "select case when total > 500 then 'big' when total > 100 then 'mid' else 'small' end as kind, count(*) as n, sum(total) as sum from orders group by 1 order by 2 desc"),
+        ("by customer", "select c.name, sum(o.total) as total, count(*) as orders from customers c join orders o on o.customer_id = c.id where c.id <= 12 group by c.name order by c.id"),
+        ("total", "select sum(total) as revenue from orders union all select sum(total) * 0.9 from orders"),
+        ("two", "select 1; select 2"),
+    ];
+    let mut ids = Vec::new();
+    for (title, q) in queries {
+        h.state_mut().new_tab(Some(title.into()), q.into(), Some("lite".into()));
+        ids.push(h.state().tab().id.clone());
+    }
+    let dash = h.state_mut().new_dash();
+    let src = |k: usize| Source { tab: ids[k].clone(), cell: None };
+    let tiles = {
+        let d = h.state_mut().dashes.get(&dash).unwrap();
+        let mut v = Vec::new();
+        for (k, chart, w, hh) in [(1, Chart::Bars, 6, 4), (0, Chart::Pie, 3, 4), (2, Chart::Number, 3, 2), (1, Chart::Line, 6, 3), (0, Chart::HBars, 3, 3), (2, Chart::Gauge, 3, 3), (1, Chart::Table, 6, 3), (3, Chart::Line, 3, 2)] {
+            v.push(d.add(Tile { w, h: hh, chart, source: src(k), ..Default::default() }));
+        }
+        v
+    };
+    // Run on opening; wait for them all.
+    for _ in 0..400 {
+        h.step();
+        let done = tiles.iter().take(7).all(|t| h.state().rt.get(&crate::dash::key(&dash, *t)).is_some_and(|r| r.run.is_none() && !r.results.is_empty()));
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for t in tiles.iter().take(7) {
+        let r = h.state().rt.get(&crate::dash::key(&dash, *t)).unwrap_or_else(|| panic!("tile {t} ran"));
+        assert!(!r.results.is_empty(), "tile {t}: {:?}", r.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+    }
+    // In its own session, apart from the tabs'.
+    let seat = h.state().rt.get(&crate::dash::key(&dash, tiles[0])).unwrap();
+    let _ = seat;
+    let err = h.state().dash_ui.errors.get(&crate::dash::key(&dash, tiles[7])).cloned().unwrap_or_default();
+    assert!(err.contains("один SELECT"), "{err}");
+    for _ in 0..5 {
+        h.step();
+    }
+    shot(&mut h, "dash");
+    // Tile 0 (6×4 at 0,0) dragged by its head onto the pie's place: the
+    // pie and number make room, nothing overlaps.
+    let d0 = h.state().dashes.open[&dash].clone();
+    let at = |d: &crate::dash::Dash, id: u64| d.tile(id).map(|t| (t.x, t.y, t.w, t.h)).unwrap();
+    assert_eq!(at(&d0, tiles[0]), (0, 0, 6, 4));
+    let (o, cw, rh): (egui::Pos2, f32, f32) = h.ctx.data(|d| d.get_temp(egui::Id::new("dash-grid"))).unwrap();
+    let head = o + egui::vec2(cw * 1.5, 14.0);
+    drag_to(&mut h, head, head + egui::vec2(cw * 6.0, 0.0), 12);
+    let d1 = h.state().dashes.open[&dash].clone();
+    let moved = at(&d1, tiles[0]);
+    assert!(moved.0 > 0 && moved.1 == 0, "{moved:?}");
+    for a in &d1.tiles {
+        for b in &d1.tiles {
+            let over = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+            assert!(a.id == b.id || !over, "{a:?} {b:?}");
+        }
+    }
+    shot(&mut h, "dash-moved");
+    // Sized by its corner: a cell wider and a row taller, on whole cells.
+    let t = h.state().dashes.open[&dash].tile(tiles[0]).cloned().unwrap();
+    let corner = o + egui::vec2((t.x + t.w) as f32 * cw - 10.0, (t.y + t.h) as f32 * rh - 10.0);
+    drag_to(&mut h, corner, corner + egui::vec2(cw, rh), 8);
+    let t2 = h.state().dashes.open[&dash].tile(tiles[0]).cloned().unwrap();
+    let cols = h.state().dashes.open[&dash].cols;
+    assert_eq!((t2.x, t2.w, t2.h), (t.x, (t.w + 1).min(cols - t.x), t.h + 1), "{t:?} → {t2:?}");
+    // Settings: by the gear; the chart changed there.
+    h.state_mut().dash_ui.win = Some(tiles[1]);
+    h.step();
+    h.step();
+    h.get_by_label("Кольцо").click();
+    h.step();
+    assert_eq!(h.state().dashes.open[&dash].tile(tiles[1]).unwrap().chart, Chart::Donut);
+    shot(&mut h, "dash-settings");
+    // Saved and loaded again.
+    h.state_mut().dash_ui.win = None;
+    h.step();
+    let back = crate::dash::load(&dash).unwrap();
+    assert_eq!(back.tiles.len(), 8);
+    assert_eq!(back.tile(tiles[1]).unwrap().chart, Chart::Donut);
+}

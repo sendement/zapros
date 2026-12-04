@@ -8,6 +8,8 @@ mod block;
 mod board;
 mod board_ui;
 mod config;
+mod dash;
+mod dash_ui;
 mod db;
 mod design;
 mod design_ui;
