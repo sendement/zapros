@@ -440,10 +440,16 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   on the toolbar), moved by their heads and sized by their corners on
   whole cells; the others make room and rise into the gaps, like Tetris.
   Each tile shows what a tab's (or a notebook cell's) single SELECT gives,
-  run in a session of its own, by hand or every 5 s … 1 h, as lines,
+  run in a session of its own (one per tile, so a slow one holds up
+  nothing else), by hand or every 5 s … 1 h (a run slower than its
+  interval isn't piled on: the next waits for it, and the tile is marked),
+  as lines,
   areas, bars, stacked bars, horizontal bars, points, pie, donut, a big
   number (with the change from a second row), a gauge, a heatmap or a
-  table; X and value columns guessed or picked, its own colour.
+  table; X and value columns guessed or picked, a colour per series or
+  slice. The source is picked from cards with each query's first lines
+  coloured; tabs and cells a dashboard uses are marked, and closing or
+  deleting them asks first.
 - **Boards** (Side panel → Boards): a canvas beside the scripts, each
   board in a tab of its own and kept by itself (a JSON file in the data
   folder). A library on its left, dragged from (or clicked): the

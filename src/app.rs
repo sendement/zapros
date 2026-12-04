@@ -404,6 +404,8 @@ pub struct App {
     pub board_ui: crate::board_ui::State,
     pub dashes: crate::dash::Dashes,
     pub dash_ui: crate::dash_ui::State,
+    /// Closing a tab (or deleting a cell) a dashboard uses: asked first.
+    pub close_ask: Option<crate::dash_ui::CloseAsk>,
     /// Connections started on their own once (not again after failing).
     auto_tried: HashSet<String>,
 }
@@ -477,6 +479,7 @@ impl App {
             board_ui: Default::default(),
             dashes: crate::dash::Dashes::load(),
             dash_ui: Default::default(),
+            close_ask: None,
             settings,
             conns: config::load(&conns_path()),
             session,
@@ -1006,6 +1009,27 @@ impl App {
         ws.active = ws.tabs.len() - 1;
         self.rt.entry(id).or_default().ed.focus = true;
         self.touch();
+    }
+
+    /// Tabs closed by the user: asked first when a dashboard takes its
+    /// query from one of them.
+    pub fn ask_close_tabs(&mut self, wi: usize, ids: Vec<String>) {
+        if ids.iter().any(|id| self.dashes.uses.contains_key(id)) {
+            self.close_ask = Some(crate::dash_ui::CloseAsk::Tabs { wi, ids });
+        } else {
+            self.close_tabs_now(wi, &ids);
+        }
+    }
+
+    pub fn close_tabs_now(&mut self, wi: usize, ids: &[String]) {
+        for id in ids {
+            if let Some(ti) = self.session.workspaces.get(wi).and_then(|w| w.tabs.iter().position(|tb| tb.id == *id)) {
+                if self.session.workspaces[wi].tabs[ti].modified {
+                    self.toast(t("Несохранённые правки файла остались в сессии — вкладка закрыта", "Unsaved file edits were in the tab — closed"));
+                }
+                self.close_tab(wi, ti);
+            }
+        }
     }
 
     pub fn close_tab(&mut self, wi: usize, ti: usize) {
@@ -2510,6 +2534,7 @@ impl eframe::App for App {
             }
         }
         crate::dialogs::all(self, &ctx);
+        crate::dash_ui::close_ask_window(self, &ctx);
         crate::nav::palette(self, &ctx);
         crate::nav::goto_line(self, &ctx);
         crate::results::export_window(self, &ctx);

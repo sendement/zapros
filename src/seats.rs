@@ -68,6 +68,11 @@ impl App {
         if sid.is_empty() {
             return t("Общая", "Common").into();
         }
+        if let Some(rest) = sid.strip_prefix("dash:") {
+            let (d, tile) = rest.split_once(':').unwrap_or((rest, ""));
+            let tile = tile.parse::<u64>().ok().and_then(|n| self.dashes.open.get(d).and_then(|x| x.tile(n))).map(|x| if x.title.is_empty() { format!("#{}", x.id) } else { x.title.clone() }).unwrap_or_default();
+            return format!("📊 {} · {tile}", self.dashes.name(d));
+        }
         self.db_session(sid).map_or_else(|| "?".into(), |s| s.name.clone())
     }
 
@@ -87,15 +92,16 @@ impl App {
         self.chosen(cell.session.as_deref(), conn).unwrap_or_else(|| self.tab_seat(tab, conn))
     }
 
-    fn find_tab(&self, id: &str) -> Option<&Tab> {
+    pub fn find_tab(&self, id: &str) -> Option<&Tab> {
         self.session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == id)
     }
 
     /// The session the runs under `key` (a tab, or "tab#cell") go to.
     pub fn seat_of(&self, key: &str, conn: &str) -> String {
-        // (Dashboards: a session of their own, apart from the tabs'.)
+        // (Dashboards' tiles: each a session of its own, apart from the
+        // tabs' and one another's, so a long one holds up nothing else.)
         if key.starts_with("dash:") {
-            return crate::dash::SEAT.to_string();
+            return key.to_string();
         }
         let (tab, cell) = parts(key);
         let Some(tab) = self.find_tab(tab) else { return String::new() };
@@ -236,7 +242,10 @@ impl App {
                 continue;
             }
             let users = self.seat_users(conn);
-            for (sid, seat) in l.seats.iter().filter(|(sid, _)| !sid.is_empty()) {
+            // (A dashboard's tile keeps its session while the tile is
+            // there: no new link each refresh.)
+            let kept = |sid: &str| sid.strip_prefix("dash:").and_then(|r| r.split_once(':')).is_some_and(|(d, n)| self.dashes.open.get(d).is_some_and(|x| n.parse::<u64>().is_ok_and(|n| x.tile(n).is_some())));
+            for (sid, seat) in l.seats.iter().filter(|(sid, _)| !sid.is_empty() && !kept(sid)) {
                 if users.get(sid).is_none_or(|u| u.is_empty()) && !seat.pending && !self.seat_busy(conn, sid) && !self.seat_cursor(conn, sid) {
                     shut.push((conn.clone(), sid.clone()));
                 }

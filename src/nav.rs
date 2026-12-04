@@ -397,7 +397,8 @@ pub fn do_cmd(app: &mut App, ctx: &egui::Context, c: Cmd) {
         Cmd::NewTab => app.new_tab(None, String::new(), None),
         Cmd::CloseTab => {
             let (wi, ti) = (app.session.active, app.ws().active);
-            app.close_tab(wi, ti);
+            let id = app.ws().tabs[ti].id.clone();
+            app.ask_close_tabs(wi, vec![id]);
         }
         Cmd::NextTab | Cmd::PrevTab => {
             let n = app.ws().tabs.len();

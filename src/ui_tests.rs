@@ -4981,9 +4981,14 @@ fn dashboard_tiles() {
         let r = h.state().rt.get(&crate::dash::key(&dash, *t)).unwrap_or_else(|| panic!("tile {t} ran"));
         assert!(!r.results.is_empty(), "tile {t}: {:?}", r.log.iter().map(|l| &l.text).collect::<Vec<_>>());
     }
-    // In its own session, apart from the tabs'.
-    let seat = h.state().rt.get(&crate::dash::key(&dash, tiles[0])).unwrap();
-    let _ = seat;
+    // Each tile in a session of its own, apart from the tabs' and one
+    // another's.
+    {
+        let l = &h.state().live["lite"];
+        for t in tiles.iter().take(7) {
+            assert!(l.seats.contains_key(&crate::dash::key(&dash, *t)), "{:?}", l.seats.keys().collect::<Vec<_>>());
+        }
+    }
     let err = h.state().dash_ui.errors.get(&crate::dash::key(&dash, tiles[7])).cloned().unwrap_or_default();
     assert!(err.contains("один SELECT"), "{err}");
     for _ in 0..5 {
@@ -5023,8 +5028,47 @@ fn dashboard_tiles() {
     h.step();
     assert_eq!(h.state().dashes.open[&dash].tile(tiles[1]).unwrap().chart, Chart::Donut);
     shot(&mut h, "dash-settings");
-    // Saved and loaded again.
+    // The source picked from cards with the queries' first lines.
+    h.get_by_label_contains("▾").click();
+    h.step();
+    h.step();
+    shot(&mut h, "dash-source");
+    h.get_by_label("📄 by customer").click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().dashes.open[&dash].tile(tiles[1]).unwrap().source.tab, ids[1]);
+    // A colour of its own for a series.
+    h.state_mut().dashes.get(&dash).unwrap().tile_mut(tiles[0]).unwrap().colors.insert("orders".into(), [230, 80, 160]);
     h.state_mut().dash_ui.win = None;
+    // Slower than its interval: marked.
+    let k0 = crate::dash::key(&dash, tiles[4]);
+    h.state_mut().dashes.get(&dash).unwrap().tile_mut(tiles[4]).unwrap().every = 5;
+    h.state_mut().dashes.took.insert(k0.clone(), Duration::from_secs(40));
+    h.state_mut().dashes.ran.insert(k0, std::time::Instant::now());
+    for _ in 0..4 {
+        h.step();
+    }
+    shot(&mut h, "dash-slow");
+    // The source tabs are marked; closing one asks first.
+    assert!(!h.state().dashes.used_by(&ids[2], None).is_empty());
+    h.state_mut().ask_close_tabs(0, vec![ids[2].clone()]);
+    h.step();
+    h.step();
+    shot(&mut h, "dash-close-ask");
+    h.get_by_label("Отмена").click();
+    h.step();
+    assert!(h.state().find_tab(&ids[2]).is_some());
+    h.state_mut().ask_close_tabs(0, vec![ids[2].clone()]);
+    h.step();
+    h.get_by_label("Всё равно закрыть").click();
+    h.step();
+    assert!(h.state().find_tab(&ids[2]).is_none());
+    // A tab no dashboard uses: closed at once.
+    h.state_mut().new_tab(Some("free".into()), "select 1".into(), None);
+    let free = h.state().tab().id.clone();
+    h.state_mut().ask_close_tabs(0, vec![free.clone()]);
+    assert!(h.state().close_ask.is_none() && h.state().find_tab(&free).is_none());
+    // Saved and loaded again.
     h.step();
     let back = crate::dash::load(&dash).unwrap();
     assert_eq!(back.tiles.len(), 8);

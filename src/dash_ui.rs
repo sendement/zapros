@@ -20,6 +20,19 @@ pub struct State {
     pub win: Option<u64>,
     /// Why a tile couldn't run (by run key).
     pub errors: HashMap<String, String>,
+    /// Runs going on: since when (by run key), for how long they took.
+    started: HashMap<String, Instant>,
+    /// The source picker open (for the tile in `win`), its filter.
+    pick: bool,
+    pick_filter: String,
+}
+
+/// A tab (or a cell) to close that a dashboard takes its query from:
+/// asked first.
+#[derive(Clone, Debug)]
+pub enum CloseAsk {
+    Tabs { wi: usize, ids: Vec<String> },
+    Cell { tab: String, cell: String },
 }
 
 struct Drag {
@@ -32,6 +45,30 @@ struct Drag {
     grab: Vec2,
     /// The place it would land (x, y, w, h).
     to: (i32, i32, i32, i32),
+}
+
+const AMBER: Color32 = Color32::from_rgb(232, 160, 40);
+
+fn took_text(d: Duration) -> String {
+    let s = d.as_secs_f64();
+    if s < 60.0 {
+        format!("{s:.1} {}", t("с", "s"))
+    } else if s < 3600.0 {
+        format!("{} {} {} {}", (s / 60.0) as u64, t("мин", "min"), (s % 60.0) as u64, t("с", "s"))
+    } else {
+        format!("{} {} {} {}", (s / 3600.0) as u64, t("ч", "h"), ((s % 3600.0) / 60.0) as u64, t("мин", "min"))
+    }
+}
+
+/// A tile's session closed (it's gone).
+fn drop_seat(app: &mut App, key: &str) {
+    for l in app.live.values_mut() {
+        if let Some(s) = l.seats.remove(key) {
+            s.worker.abandon();
+        }
+    }
+    app.dashes.took.remove(key);
+    app.dashes.ran.remove(key);
 }
 
 /// Gaps between tiles (pixels).
@@ -121,6 +158,7 @@ fn run_tile(app: &mut App, dash_id: &str, tile: &Tile) {
     match source_query(app, &tile.source) {
         Ok((sql, conn)) => {
             app.dash_ui.errors.remove(&key);
+            app.dash_ui.started.insert(key.clone(), Instant::now());
             let ctx = app.ctx.clone();
             app.dispatch(&ctx, key, vec![crate::db::Stmt { sql, at: 0 }], &conn);
         }
@@ -163,6 +201,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
     let mut next: Option<Duration> = None;
     for tile in d.tiles.clone() {
         let key = dash::key(&d.id, tile.id);
+        // Ended: how long it took.
+        if !running(app, &key) {
+            if let Some(at) = app.dash_ui.started.remove(&key) {
+                app.dashes.took.insert(key.clone(), now.duration_since(at));
+            }
+        }
         if running(app, &key) || tile.source.tab.is_empty() && !app.dash_ui.errors.contains_key(&key) {
             if tile.source.tab.is_empty() {
                 app.dash_ui.errors.insert(key, t("Выберите источник в настройках элемента", "Pick a source in the tile's settings").to_string());
@@ -194,6 +238,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
         if d.name != before.name {
             app.dashes.list = dash::list();
         }
+        let sources = |x: &Dash| x.tiles.iter().map(|t| t.source.clone()).collect::<Vec<_>>();
+        let reindex = sources(&d) != sources(&before);
+        app.dashes.open.insert(id.to_string(), d);
+        if reindex {
+            app.dashes.reindex();
+        }
+        return;
     }
     app.dashes.open.insert(id.to_string(), d);
 }
@@ -316,6 +367,8 @@ fn grid(app: &mut App, ui: &mut egui::Ui, d: &mut Dash) {
         let gear = Rect::from_min_size(Pos2::new(head.right() - 26.0, head.top() + 3.0), Vec2::splat(20.0));
         let again = gear.translate(Vec2::new(-22.0, 0.0));
         let busy = running(app, &key);
+        let took = app.dashes.took.get(&key).copied().unwrap_or_default().max(app.dash_ui.started.get(&key).filter(|_| busy).map_or(Duration::ZERO, |at| at.elapsed()));
+        let slow = tile.every > 0 && took > Duration::from_secs(tile.every as u64);
         if btn(&mut cui, gear, "⚙", t("Настройки элемента", "The tile's settings"), ("tile-gear", tile.id)) {
             open_win = Some(tile.id);
         }
@@ -324,13 +377,30 @@ fn grid(app: &mut App, ui: &mut egui::Ui, d: &mut Dash) {
         } else if btn(&mut cui, again, "⟳", t("Обновить", "Refresh"), ("tile-again", tile.id)) {
             refresh = Some(tile.id);
         }
-        let title_clip = Rect::from_min_max(head.min, Pos2::new(again.left() - 4.0, head.bottom()));
+        let title_clip = Rect::from_min_max(head.min, Pos2::new(again.left() - if slow { 26.0 } else { 4.0 }, head.bottom()));
         cp.with_clip_rect(title_clip.intersect(cp.clip_rect())).text(head.left_center() + Vec2::new(10.0, 1.0), Align2::LEFT_CENTER, &title, FontId::proportional(13.0), v.strong_text_color());
+        // Slower than its interval: the next waits for it, and it says so.
+        let mut badge_left = again.left();
+        if slow {
+            let at = again.translate(Vec2::new(-22.0, 0.0));
+            badge_left = at.left();
+            let r = cui.interact(at, egui::Id::new(("tile-slow", tile.id)), Sense::hover());
+            cp.text(at.center(), Align2::CENTER_CENTER, "⚠", FontId::proportional(13.0), AMBER);
+            r.on_hover_text(format!(
+                "{} {} {} {}. {}",
+                t("Запрос выполняется", "The query takes"),
+                took_text(took),
+                t("при интервале", "with an interval of"),
+                every_text(tile.every),
+                t("Обновления не копятся: следующее начнётся только после окончания текущего. Увеличьте интервал или ускорьте запрос.", "Refreshes don't pile up: the next starts only once this one ends. Make the interval longer or the query faster.")
+            ));
+            cp.rect_stroke(shown, 8.0, Stroke::new(1.0, AMBER.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+        }
         if tile.every > 0 {
             let when = every_text(tile.every);
-            let g = cp.layout_no_wrap(format!("⏱ {when}"), FontId::proportional(10.5), v.weak_text_color());
+            let g = cp.layout_no_wrap(format!("⏱ {when}"), FontId::proportional(10.5), if slow { AMBER } else { v.weak_text_color() });
             if g.size().x + 120.0 < head.width() {
-                cp.galley(Pos2::new(again.left() - g.size().x - 6.0, head.center().y - g.size().y / 2.0), g, v.weak_text_color());
+                cp.galley(Pos2::new(badge_left - g.size().x - 6.0, head.center().y - g.size().y / 2.0), g, if slow { AMBER } else { v.weak_text_color() });
             }
         }
         if head_resp.drag_started() {
@@ -413,6 +483,7 @@ fn grid(app: &mut App, ui: &mut egui::Ui, d: &mut Dash) {
         d.tiles.retain(|x| x.id != id);
         d.rise(None);
         app.rt.remove(&dash::key(&d.id, id));
+        drop_seat(app, &dash::key(&d.id, id));
         if app.dash_ui.win == Some(id) {
             app.dash_ui.win = None;
         }
@@ -431,6 +502,12 @@ fn settings_window(app: &mut App, ctx: &egui::Context, d: &mut Dash) {
     let mut run_now = false;
     let mut remove = false;
     let cols: Vec<String> = app.rt.get(&key).and_then(|r| r.results.last()).map(|v| v.table.cols.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
+    // (What its colours are set for: its series, or a pie's slices.)
+    let view = app.rt.get(&key).and_then(|r| r.results.last()).map(|v| {
+        let f = frame(&tile, v);
+        let names: Vec<String> = if slices(tile.chart) { f.labels.iter().take(9).cloned().collect() } else { f.series.iter().map(|s| s.name.clone()).collect() };
+        names
+    });
     egui::Window::new(t("Элемент дашборда", "A dashboard tile")).id(egui::Id::new("dash-tile-win")).open(&mut open).collapsible(false).resizable(false).default_width(380.0).show(ctx, |ui| {
         egui::Grid::new("dash-tile-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
             ui.label(t("Заголовок", "Title"));
@@ -438,32 +515,10 @@ fn settings_window(app: &mut App, ctx: &egui::Context, d: &mut Dash) {
             ui.end_row();
             ui.label(t("Источник", "Source"));
             let now = source_name(app, &tile.source);
-            egui::ComboBox::from_id_salt("dash-src").width(260.0).selected_text(if now.is_empty() { t("— выберите вкладку или ячейку —", "— pick a tab or a cell —").to_string() } else { now }).show_ui(ui, |ui| {
-                ui.set_min_width(320.0);
-                for ws in &app.session.workspaces {
-                    ui.label(RichText::new(&ws.name).small().weak());
-                    for tb in ws.tabs.iter().filter(|tb| tb.board.is_none() && tb.dash.is_none() && tb.compare.is_none() && tb.object.as_ref().is_none_or(|o| o.code)) {
-                        match tb.notebook.as_ref().filter(|n| n.on) {
-                            Some(nb) => {
-                                for c in nb.cells.iter().filter(|c| c.kind == crate::config::CellKind::Sql && !c.text.trim().is_empty()) {
-                                    let src = dash::Source { tab: tb.id.clone(), cell: Some(c.id.clone()) };
-                                    if ui.selectable_label(tile.source == src, format!("📓 {} · {}", tb.title, first_line(&c.text))).clicked() {
-                                        tile.source = src;
-                                        run_now = true;
-                                    }
-                                }
-                            }
-                            None => {
-                                let src = dash::Source { tab: tb.id.clone(), cell: None };
-                                if ui.selectable_label(tile.source == src, format!("📄 {}", tb.title)).clicked() {
-                                    tile.source = src;
-                                    run_now = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            let label = if now.is_empty() { t("— выберите вкладку или ячейку —", "— pick a tab or a cell —").to_string() } else { now };
+            if ui.add(egui::Button::new(format!("{label}  ▾")).min_size(Vec2::new(260.0, 0.0)).truncate()).on_hover_text(t("Вкладки и ячейки ноутбуков с их запросами", "Tabs and notebook cells with their queries")).clicked() {
+                app.dash_ui.pick = !app.dash_ui.pick;
+            }
             ui.end_row();
             ui.label(t("Обновлять", "Refresh"));
             egui::ComboBox::from_id_salt("dash-every").width(260.0).selected_text(every_text(tile.every)).show_ui(ui, |ui| {
@@ -546,19 +601,7 @@ fn settings_window(app: &mut App, ctx: &egui::Context, d: &mut Dash) {
                 }
             });
         }
-        ui.horizontal(|ui| {
-            ui.label(t("Цвет", "Colour"));
-            let mut c = tile.color.unwrap_or_else(|| {
-                let c = chart::color(0);
-                [c.r(), c.g(), c.b()]
-            });
-            if ui.color_edit_button_srgb(&mut c).changed() {
-                tile.color = Some(c);
-            }
-            if tile.color.is_some() && ui.small_button(t("обычный", "the usual")).clicked() {
-                tile.color = None;
-            }
-        });
+        colours(ui, &mut tile, view.as_ref());
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button(format!("⟳ {}", t("Запустить", "Run"))).clicked() {
@@ -576,17 +619,227 @@ fn settings_window(app: &mut App, ctx: &egui::Context, d: &mut Dash) {
         d.tiles.retain(|x| x.id != id);
         d.rise(None);
         app.rt.remove(&key);
+        drop_seat(app, &key);
         app.dash_ui.win = None;
         return;
     }
     if let Some(slot) = d.tile_mut(id) {
         *slot = tile.clone();
     }
+    if app.dash_ui.pick {
+        if let Some(src) = source_picker(app, ctx, &tile.source) {
+            if let Some(slot) = d.tile_mut(id) {
+                slot.source = src;
+                tile = slot.clone();
+            }
+            app.dash_ui.pick = false;
+            run_now = true;
+        }
+    }
     if run_now {
         run_tile(app, &d.id, &tile);
     }
     if !open {
         app.dash_ui.win = None;
+        app.dash_ui.pick = false;
+    }
+}
+
+fn slices(c: Chart) -> bool {
+    matches!(c, Chart::Pie | Chart::Donut)
+}
+
+/// A colour button each for the series (a pie's slices), and "the usual".
+fn colours(ui: &mut egui::Ui, tile: &mut Tile, names: Option<&Vec<String>>) {
+    ui.label(t("Цвета", "Colours"));
+    let Some(names) = names.filter(|n| !n.is_empty()) else {
+        ui.label(RichText::new(t("Цвета серий — после первого запуска", "Series' colours: after the first run")).weak().small());
+        return;
+    };
+    egui::Grid::new("dash-colours").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
+        for (k, name) in names.iter().enumerate() {
+            let c = series_color(tile, name, k);
+            let mut rgb = [c.r(), c.g(), c.b()];
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                tile.colors.insert(name.clone(), rgb);
+                if k == 0 {
+                    tile.color = None;
+                }
+            }
+            ui.label(if name.is_empty() { "∅" } else { name.as_str() });
+            let own = tile.colors.contains_key(name) || (k == 0 && tile.color.is_some());
+            if own {
+                if ui.small_button(t("обычный", "the usual")).clicked() {
+                    tile.colors.remove(name);
+                    if k == 0 {
+                        tile.color = None;
+                    }
+                }
+            } else {
+                ui.label("");
+            }
+            ui.end_row();
+        }
+    });
+}
+
+/// A series' (or a slice's) colour: its own, else the usual by its place.
+fn series_color(tile: &Tile, name: &str, k: usize) -> Color32 {
+    if let Some(c) = tile.colors.get(name) {
+        return Color32::from_rgb(c[0], c[1], c[2]);
+    }
+    match (k, tile.color) {
+        (0, Some(c)) => Color32::from_rgb(c[0], c[1], c[2]),
+        _ => chart::color(k),
+    }
+}
+
+/// The tabs and notebooks' cells to take a query from, each with its
+/// first lines coloured: the one clicked.
+fn source_picker(app: &mut App, ctx: &egui::Context, now: &dash::Source) -> Option<dash::Source> {
+    struct Item {
+        src: dash::Source,
+        title: String,
+        ws: String,
+        text: String,
+        dialect: crate::sql::Dialect,
+        conn: String,
+    }
+    let mut items = Vec::new();
+    for ws in &app.session.workspaces {
+        for tb in ws.tabs.iter().filter(|tb| tb.board.is_none() && tb.dash.is_none() && tb.compare.is_none() && tb.object.as_ref().is_none_or(|o| o.code)) {
+            let conn = app.tab_conn(ws, tb);
+            let dialect = app.dialect_of(conn.as_deref());
+            let conn = conn.and_then(|c| app.spec(&c).map(|s| s.title())).unwrap_or_else(|| t("без подключения", "no connection").to_string());
+            match tb.notebook.as_ref().filter(|n| n.on) {
+                Some(nb) => {
+                    for (k, c) in nb.cells.iter().enumerate().filter(|(_, c)| c.kind == crate::config::CellKind::Sql && !c.text.trim().is_empty()) {
+                        items.push(Item { src: dash::Source { tab: tb.id.clone(), cell: Some(c.id.clone()) }, title: format!("📓 {} · {} {}", tb.title, t("блок", "cell"), k + 1), ws: ws.name.clone(), text: c.text.clone(), dialect, conn: conn.clone() });
+                    }
+                }
+                None if !tb.full_text().trim().is_empty() => {
+                    items.push(Item { src: dash::Source { tab: tb.id.clone(), cell: None }, title: format!("📄 {}", tb.title), ws: ws.name.clone(), text: tb.full_text(), dialect, conn: conn.clone() });
+                }
+                None => {}
+            }
+        }
+    }
+    let mut picked = None;
+    let mut open = true;
+    let dark = ctx.global_style().visuals.dark_mode;
+    let mono_bold = ctx.fonts(|f| f.families().iter().any(|fam| *fam == egui::FontFamily::Name("mono-bold".into())));
+    let font = app.settings.font_size * 0.85;
+    let mut filter = std::mem::take(&mut app.dash_ui.pick_filter);
+    egui::Window::new(t("Источник элемента", "The tile's source")).id(egui::Id::new("dash-src-win")).open(&mut open).collapsible(false).default_width(520.0).default_height(460.0).show(ctx, |ui| {
+        ui.add(egui::TextEdit::singleline(&mut filter).hint_text(t("🔎 по названию или тексту запроса", "🔎 by title or the query's text")).desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        let q = filter.to_lowercase();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut shown = 0;
+            for it in items.iter().filter(|it| q.is_empty() || it.title.to_lowercase().contains(&q) || it.text.to_lowercase().contains(&q)) {
+                shown += 1;
+                let on = it.src == *now;
+                // (Its first three lines that say something.)
+                let lines: Vec<&str> = it.text.lines().filter(|l| !l.trim().is_empty()).collect();
+                let mut head = lines.iter().take(3).copied().collect::<Vec<_>>().join("\n");
+                if lines.len() > 3 {
+                    head.push_str("\n…");
+                }
+                let ok = dash::one_select(&it.text, it.dialect).is_ok();
+                let frame = egui::Frame::group(ui.style()).fill(if on { ui.visuals().selection.bg_fill.gamma_multiply(0.35) } else { ui.visuals().extreme_bg_color }).corner_radius(6.0);
+                let r = frame
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&it.title).strong());
+                            ui.label(RichText::new(format!("{} · {}", it.ws, it.conn)).weak().small());
+                            if !ok {
+                                ui.label(RichText::new(format!("⚠ {}", t("не один SELECT", "not one SELECT"))).color(AMBER).small());
+                            }
+                        });
+                        let cx = crate::editor::Ctx { dialect: it.dialect, settings: &app.settings, dark, issues: &[], server_err: None, rels: &[], lent: &[], routines: &[], rows: 1, read_only: true, outer_wheel: false };
+                        let job = crate::editor::layout(&head, &cx, None, font, mono_bold);
+                        ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Truncate).selectable(false).sense(Sense::hover()));
+                    })
+                    .response;
+                let r = ui.interact(r.rect, egui::Id::new(("dash-src-item", &it.src.tab, &it.src.cell)), Sense::click());
+                if r.hovered() {
+                    ui.painter().rect_stroke(r.rect, 6.0, Stroke::new(1.0, ui.visuals().selection.stroke.color), egui::StrokeKind::Inside);
+                }
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    picked = Some(it.src.clone());
+                }
+                ui.add_space(2.0);
+            }
+            if shown == 0 {
+                ui.label(RichText::new(t("Нет вкладок с запросами", "No tabs with queries")).weak());
+            }
+        });
+    });
+    app.dash_ui.pick_filter = filter;
+    if !open {
+        app.dash_ui.pick = false;
+    }
+    picked
+}
+
+/// Closing a tab (deleting a cell) a dashboard takes its query from:
+/// asked first.
+pub fn close_ask_window(app: &mut App, ctx: &egui::Context) {
+    let Some(ask) = app.close_ask.clone() else { return };
+    let (what, names): (String, Vec<String>) = match &ask {
+        CloseAsk::Tabs { ids, .. } => {
+            let mut names: Vec<String> = ids.iter().flat_map(|id| app.dashes.used_by(id, None)).collect();
+            names.sort();
+            names.dedup();
+            let titles: Vec<String> = ids.iter().filter(|id| !app.dashes.used_by(id, None).is_empty()).filter_map(|id| app.find_tab(id).map(|tb| format!("«{}»", tb.title))).collect();
+            (format!("{} {}", if titles.len() > 1 { t("Вкладки", "The tabs") } else { t("Вкладка", "The tab") }, titles.join(", ")), names)
+        }
+        CloseAsk::Cell { tab, cell } => (t("Этот блок ноутбука", "This notebook cell").to_string(), app.dashes.used_by(tab, Some(cell))),
+    };
+    let mut answer = None;
+    egui::Modal::new(egui::Id::new("dash-close-ask")).show(ctx, |ui| {
+        ui.set_max_width(420.0);
+        ui.heading(t("Закреплено за дашбордом", "Pinned to a dashboard"));
+        ui.add_space(6.0);
+        ui.label(format!(
+            "{what} — {} {}.",
+            t("источник данных для", "the data source of"),
+            names.iter().map(|n| format!("«{n}»")).collect::<Vec<_>>().join(", ")
+        ));
+        ui.label(RichText::new(t("Если продолжить, элементы дашборда потеряют свой запрос и покажут ошибку, пока не выберете им новый источник.", "If you go on, the dashboard's tiles lose their query and show an error until you pick them a new source.")).weak());
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let go = match ask {
+                CloseAsk::Tabs { .. } => t("Всё равно закрыть", "Close anyway"),
+                CloseAsk::Cell { .. } => t("Всё равно удалить", "Delete anyway"),
+            };
+            if ui.add(crate::ui::tinted(go.into(), crate::ui::RED)).clicked() {
+                answer = Some(true);
+            }
+            if ui.button(t("Отмена", "Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                answer = Some(false);
+            }
+        });
+    });
+    match answer {
+        Some(true) => {
+            app.close_ask = None;
+            match ask {
+                CloseAsk::Tabs { wi, ids } => app.close_tabs_now(wi, &ids),
+                CloseAsk::Cell { tab, cell } => {
+                    if let Some(nb) = app.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).find(|tb| tb.id == tab).and_then(|tb| tb.notebook.as_mut()) {
+                        nb.cells.retain(|c| c.id != cell);
+                        if nb.cells.is_empty() {
+                            nb.cells.push(crate::config::Cell::default());
+                        }
+                    }
+                    app.touch();
+                }
+            }
+        }
+        Some(false) => app.close_ask = None,
+        None => {}
     }
 }
 
@@ -631,11 +884,9 @@ fn frame(tile: &Tile, v: &ResultView) -> Frame {
         .filter(|&&c| c != x || ys.len() == 1)
         .enumerate()
         .map(|(k, &c)| {
-            let color = match (k, tile.color) {
-                (0, Some(c)) => Color32::from_rgb(c[0], c[1], c[2]),
-                _ => chart::color(k),
-            };
-            Series { name: names.get(c).unwrap_or(&"").to_string(), color, vals: rows.iter().map(|&r| cell(r, c).and_then(chart::number)).collect() }
+            let name = names.get(c).unwrap_or(&"").to_string();
+            let color = series_color(tile, &name, k);
+            Series { name, color, vals: rows.iter().map(|&r| cell(r, c).and_then(chart::number)).collect() }
         })
         .collect();
     Frame { labels, xs, dates, series }
@@ -737,7 +988,7 @@ fn number(ui: &mut egui::Ui, r: Rect, tile: &Tile, v: &ResultView) {
     let small = 11.5f32;
     let under = small + 4.0 + if change.is_some() { small + 4.0 } else { 0.0 };
     let mut size = ((r.height() - under) * 0.8).clamp(10.0, 96.0);
-    let color = tile.color.map_or(vis.strong_text_color(), |c| Color32::from_rgb(c[0], c[1], c[2]));
+    let color = if tile.colors.contains_key(&name) || tile.color.is_some() { series_color(tile, &name, 0) } else { vis.strong_text_color() };
     let mut g = p.layout_no_wrap(text.clone(), FontId::proportional(size), color);
     while g.size().x > r.width() - 8.0 && size > 10.0 {
         size *= 0.85;
@@ -770,7 +1021,7 @@ fn gauge(ui: &mut egui::Ui, r: Rect, tile: &Tile, v: &ResultView) {
     let arc = |from: f32, to: f32| -> Vec<Pos2> { (0..=48).map(|k| from + (to - from) * k as f32 / 48.0).map(|a| c + Vec2::new(a.cos(), a.sin()) * rad).collect() };
     let w = (rad * 0.18).clamp(4.0, 22.0);
     p.add(egui::Shape::line(arc(a0 - 0.15, a1 + 0.15), Stroke::new(w, vis.widgets.noninteractive.bg_fill)));
-    let color = tile.color.map_or(chart::color(0), |c| Color32::from_rgb(c[0], c[1], c[2]));
+    let color = series_color(tile, &name, 0);
     if f > 0.0 {
         p.add(egui::Shape::line(arc(a0 - 0.15, a0 - 0.15 + (a1 - a0 + 0.3) * f), Stroke::new(w, color)));
     }
@@ -1062,7 +1313,7 @@ fn pie(ui: &mut egui::Ui, r: Rect, tile: &Tile, v: &ResultView) {
     let mut lit = None;
     for (k, (name, x)) in parts.iter().enumerate() {
         let sweep = (*x / total) as f32 * std::f32::consts::TAU;
-        let color = if k == 0 { s.color } else { chart::color(k) };
+        let color = slice_color(tile, name, k);
         let steps = ((sweep / 0.08).ceil() as usize).max(2);
         let on = hover.is_some_and(|h| {
             let d = h - c;
@@ -1104,7 +1355,7 @@ fn pie(ui: &mut egui::Ui, r: Rect, tile: &Tile, v: &ResultView) {
         let top = r.center().y - lh * parts.len() as f32 / 2.0;
         for (k, (name, x)) in parts.iter().enumerate() {
             let y = top + lh * (k as f32 + 0.5);
-            let color = if k == 0 { s.color } else { chart::color(k) };
+            let color = slice_color(tile, name, k);
             p.circle_filled(Pos2::new(r.right() - legend_w + 8.0, y), 4.0, color);
             let text = format!("{name} · {:.0}%", x / total * 100.0);
             p.with_clip_rect(Rect::from_min_max(Pos2::new(r.right() - legend_w, r.top()), r.max)).text(Pos2::new(r.right() - legend_w + 16.0, y), Align2::LEFT_CENTER, text, FontId::proportional(10.5), vis.text_color());
@@ -1114,6 +1365,14 @@ fn pie(ui: &mut egui::Ui, r: Rect, tile: &Tile, v: &ResultView) {
         egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), ui.id().with("pie-tip"), egui::PopupAnchor::Pointer).show(|ui| {
             ui.label(format!("{name}: {} ({:.1}%)", full(x), x / total * 100.0));
         });
+    }
+}
+
+/// A pie's slice colour: its own, else the usual by its place.
+fn slice_color(tile: &Tile, label: &str, k: usize) -> Color32 {
+    match tile.colors.get(label) {
+        Some(c) => Color32::from_rgb(c[0], c[1], c[2]),
+        None => chart::color(k),
     }
 }
 

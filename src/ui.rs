@@ -681,6 +681,7 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                     };
                     let path = tab.path.clone();
                     let title = tab_title(tab);
+                    let pinned = app.dashes.used_by(&id, None);
                     let fr = egui::Frame::NONE.fill(fill).corner_radius(RADIUS).inner_margin(egui::Margin { left: 9, right: 5, top: 2, bottom: 2 }).stroke(stroke);
                     // (Its id by the tab's, not its place: a drag goes on after a swap.)
                     let shown = ui.push_id(("script-tab", &id), |ui| fr
@@ -693,6 +694,12 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                                 if let Some(since) = running_since {
                                     ui.add(egui::Spinner::new().size(12.0));
                                     crate::app::stopwatch_label(ui, since, true);
+                                }
+                                // Pinned to a dashboard (its query feeds a tile).
+                                if !pinned.is_empty() {
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::new(12.0, 14.0), egui::Sense::hover());
+                                    crate::dash_ui::chart_icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::new(10.0, 9.0)), crate::dash::Chart::Bars, if active { color } else { v.weak_text_color() });
+                                    resp.on_hover_text(format!("{} {}", t("Источник данных дашборда:", "A data source of the dashboard:"), pinned.iter().map(|n| format!("«{n}»")).collect::<Vec<_>>().join(", ")));
                                 }
                                 let mut txt = RichText::new(title);
                                 if active {
@@ -844,15 +851,9 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                             ui.close();
                         }
                         if ui.button(t("Закрыть остальные", "Close others")).clicked() {
-                            let keep = app.ws().tabs[i].clone();
-                            let gone: Vec<String> = app.ws().tabs.iter().filter(|t| t.id != keep.id).map(|t| t.id.clone()).collect();
-                            for g in gone {
-                                app.rt.remove(&g);
-                            }
-                            let ws = app.ws_mut();
-                            ws.tabs = vec![keep];
-                            ws.active = 0;
-                            app.touch();
+                            let keep = app.ws().tabs[i].id.clone();
+                            let gone: Vec<String> = app.ws().tabs.iter().filter(|t| t.id != keep).map(|t| t.id.clone()).collect();
+                            app.ask_close_tabs(wi, gone);
                             ui.close();
                         }
                         if ui.button(t("Закрыть", "Close")).clicked() {
@@ -890,11 +891,8 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                     app.touch();
                 }
                 if let Some(i) = close {
-                    let tab = &app.ws().tabs[i];
-                    if tab.modified {
-                        app.toast(t("Несохранённые правки файла остались в сессии — вкладка закрыта", "Unsaved file edits were in the tab — closed"));
-                    }
-                    app.close_tab(wi, i);
+                    let id = app.ws().tabs[i].id.clone();
+                    app.ask_close_tabs(wi, vec![id]);
                 }
             });
         });

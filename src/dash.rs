@@ -108,11 +108,13 @@ pub struct Tile {
     pub max: Option<f64>,
     /// The first series' colour (None: the usual).
     pub color: Option<Rgb>,
+    /// Colours of its own by series (a column's name) or slice (a label).
+    pub colors: std::collections::BTreeMap<String, Rgb>,
 }
 
 impl Default for Tile {
     fn default() -> Self {
-        Self { id: 0, x: 0, y: 0, w: 4, h: 3, title: String::new(), source: Source::default(), chart: Chart::default(), every: 0, x_col: String::new(), y_cols: Vec::new(), min: None, max: None, color: None }
+        Self { id: 0, x: 0, y: 0, w: 4, h: 3, title: String::new(), source: Source::default(), chart: Chart::default(), every: 0, x_col: String::new(), y_cols: Vec::new(), min: None, max: None, color: None, colors: Default::default() }
     }
 }
 
@@ -250,8 +252,6 @@ pub fn key(dash: &str, tile: u64) -> String {
     format!("dash:{dash}:{tile}")
 }
 
-/// The session dashboards run their queries in (apart from the tabs').
-pub const SEAT: &str = "dash";
 
 /// A source's query, checked: exactly one statement, and it reads (a
 /// SELECT, a WITH…, VALUES, SHOW…). Err: why not.
@@ -314,6 +314,14 @@ pub fn list() -> Vec<(String, String)> {
     v
 }
 
+/// A tab (or its cell) a dashboard's tile takes its query from.
+#[derive(Clone, Debug)]
+pub struct Use {
+    pub dash: String,
+    pub dash_name: String,
+    pub cell: Option<String>,
+}
+
 /// The dashboards: their list and those open (with when each tile last
 /// ran).
 #[derive(Default)]
@@ -322,11 +330,50 @@ pub struct Dashes {
     pub open: HashMap<String, Dash>,
     /// Tiles' last runs (by run key).
     pub ran: HashMap<String, std::time::Instant>,
+    /// How long tiles' last runs took (by run key).
+    pub took: HashMap<String, std::time::Duration>,
+    /// Tabs dashboards take queries from (by tab id).
+    pub uses: HashMap<String, Vec<Use>>,
 }
 
 impl Dashes {
     pub fn load() -> Self {
-        Self { list: list(), ..Default::default() }
+        let mut d = Self { list: list(), ..Default::default() };
+        d.reindex();
+        d
+    }
+
+    /// `uses` again, from every dashboard (those open as they are now).
+    pub fn reindex(&mut self) {
+        let mut uses: HashMap<String, Vec<Use>> = HashMap::new();
+        for (id, name) in &self.list {
+            let owned;
+            let d = match self.open.get(id) {
+                Some(d) => d,
+                None => match load(id) {
+                    Some(d) => {
+                        owned = d;
+                        &owned
+                    }
+                    None => continue,
+                },
+            };
+            for t in d.tiles.iter().filter(|t| !t.source.tab.is_empty()) {
+                let v = uses.entry(t.source.tab.clone()).or_default();
+                if !v.iter().any(|u| u.dash == *id && u.cell == t.source.cell) {
+                    v.push(Use { dash: id.clone(), dash_name: name.clone(), cell: t.source.cell.clone() });
+                }
+            }
+        }
+        self.uses = uses;
+    }
+
+    /// The dashboards a tab's query (`cell`: that cell's; None: any of
+    /// it) is on: their names.
+    pub fn used_by(&self, tab: &str, cell: Option<&str>) -> Vec<String> {
+        let mut v: Vec<String> = self.uses.get(tab).into_iter().flatten().filter(|u| cell.is_none() || u.cell.as_deref() == cell).map(|u| u.dash_name.clone()).collect();
+        v.dedup();
+        v
     }
 
     pub fn get(&mut self, id: &str) -> Option<&mut Dash> {
@@ -343,6 +390,7 @@ impl Dashes {
         let _ = save(&d);
         self.open.insert(id.clone(), d);
         self.list = list();
+        self.reindex();
         id
     }
 
@@ -352,12 +400,14 @@ impl Dashes {
             let _ = save(d);
         }
         self.list = list();
+        self.reindex();
     }
 
     pub fn remove(&mut self, id: &str) {
         self.open.remove(id);
         let _ = std::fs::remove_file(path_of(id));
         self.list = list();
+        self.reindex();
     }
 
     pub fn name(&self, id: &str) -> String {

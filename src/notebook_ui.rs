@@ -689,6 +689,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
                             }
                         }
                         if cell.kind == CellKind::Sql {
+                            // Pinned to a dashboard (its query feeds a tile).
+                            let pinned = app.dashes.used_by(&tab.id, Some(&cell.id));
+                            if !pinned.is_empty() {
+                                ui.separator();
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::hover());
+                                crate::dash_ui::chart_icon(ui.painter(), egui::Rect::from_center_size(r.center(), egui::vec2(12.0, 10.0)), crate::dash::Chart::Bars, ui.visuals().selection.stroke.color);
+                                resp.on_hover_text(format!("{} {}", t("Источник данных дашборда:", "A data source of the dashboard:"), pinned.iter().map(|n| format!("«{n}»")).collect::<Vec<_>>().join(", ")));
+                            }
                             ui.separator();
                             if let Some(conn) = conn.as_deref() {
                                 let own = app.cell_seat(&tab, &cell, conn);
@@ -1077,6 +1085,16 @@ fn apply(app: &mut App, ctx: &egui::Context, op: Op) {
     if let Op::Format(i) = op {
         app.format_cell(i);
         return;
+    }
+    // A cell a dashboard takes its query from: asked first.
+    if let Op::Delete(i) = op {
+        let tab = app.tab();
+        if let Some(c) = tab.notebook.as_ref().and_then(|n| n.cells.get(i)) {
+            if !app.dashes.used_by(&tab.id, Some(&c.id)).is_empty() {
+                app.close_ask = Some(crate::dash_ui::CloseAsk::Cell { tab: tab.id.clone(), cell: c.id.clone() });
+                return;
+            }
+        }
     }
     let Some(nb) = app.tab_mut().notebook.as_mut() else { return };
     let mut focus = None;
