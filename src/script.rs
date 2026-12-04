@@ -75,6 +75,13 @@ impl QueryVal {
         Ok(self.got.get_or_init(|| t))
     }
 
+    /// One already run: its rows kept with its text.
+    pub fn read_as(sql: String, t: Table) -> Self {
+        let got = std::sync::OnceLock::new();
+        let _ = got.set(t);
+        QueryVal { sql, got }
+    }
+
     /// Its rows were read already.
     pub fn read(&self) -> bool {
         self.got.get().is_some()
@@ -2259,6 +2266,13 @@ impl Run<'_> {
             }
             Node::Set { line, name, op, value } => {
                 let v = match value {
+                    // A one-line `(select …)` as it is: run now, its text
+                    // kept beside the rows (`x | sql text`).
+                    Some(Expr::Query(q)) if *op == "=" => {
+                        let sql = put(q, vars, self.d).map_err(|msg| Mistake { line: *line, msg })?;
+                        let t = self.host.query(&sql).map_err(|msg| Mistake { line: *line, msg })?;
+                        Value::Query(std::sync::Arc::new(QueryVal::read_as(sql, t)))
+                    }
                     Some(e) => self.eval(e, vars, *line)?,
                     None => Value::Int(1),
                 };
@@ -2839,7 +2853,7 @@ fn sql_of(x: &Expr, mode: Option<bool>, vars: &Vars, d: Dialect, host: &mut dyn 
             return Ok(Value::Str(q.sql.trim().trim_end_matches(';').trim_end().to_string()));
         }
     } else if mode == Some(true) {
-        return Err("| sql text: only a query's own value (@var x = query) has its text".into());
+        return Err("| sql text: only a query's own value (@var x = query, @set x = (select …)) has its text".into());
     }
     // Columns and rows of values.
     let (cols, rows): (Vec<String>, Vec<Vec<Value>>) = match &q {
@@ -3516,6 +3530,12 @@ select * from x;
         let src = "-- @var names = query | map it.name | join '-'\nselect id, name from t\n-- @end query\n-- @var q = query as text\nselect 1\n-- @end query\n-- @print(names, ' ', q)";
         assert_eq!(go(src, &mut h), Ok(End::Done));
         assert_eq!(h.log, ["? select id, name from t", "> a-b select 1"]);
+        // A one-line (select …): rows now, its text kept too.
+        let mut h = Fake::default();
+        h.answers.insert("select id, name from t where n = 7".into(), table(&["id", "name"], &[&["1", "a"], &["2", "b"]]));
+        let src = "-- @set n = 7\n-- @set top = (select id, name from t where n = &n)\n-- @print(top | sql text)\n-- @print(len(top), ' ', top[1].name)\nselect &{top | sql text};";
+        assert_eq!(go(src, &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["? select id, name from t where n = 7", "> select id, name from t where n = 7", "> 2 b", "select select id, name from t where n = 7"]);
         // In a loop: each pass its own &i.
         let mut h = Fake::default();
         let src = "-- @for i in 1..2\n-- @var q = query\nselect &i\n-- @end query\n-- @print(q | sql)\n-- @end for";

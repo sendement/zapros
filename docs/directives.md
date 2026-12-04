@@ -103,6 +103,11 @@ session as the script (so it sees the script's uncommitted changes):
 | several columns | a list of rows; a row is a dictionary by column name (`t.name`, `t["name"]`) |
 | no rows | `null` for the first case, an empty list otherwise |
 
+Its text is kept too: `@set top = (select …)` then `@print(top | sql text)`
+prints the SQL that ran (its `&x` put in), and `&{top | sql text}` puts it
+into another query (`&{top | sql}` puts the rows read). Only for the query
+alone after `=` (`(select …) | list` keeps the values only).
+
 `| list` makes a one-row, one-column answer a list anyway.
 
 Column types come through: numbers as numbers, dates as dates, the rest as
@@ -150,7 +155,7 @@ select c.name, t.s from customers c join top t on t.customer_id = c.id;
 | a query whose rows were read (by a `@for` over it…) | those rows as a table: what the loop saw goes in |
 | a list of rows, a list, a value | a table of them (`select 1 as id, 'a' as name union all select …`; Oracle `from dual`) |
 
-`| sql text` always puts the query's text in, `| sql rows` always its rows
+`| sql text` always puts the query's text in (a one-line `(select …)` too), `| sql rows` always its rows
 (read then if they weren't). Past 1000 rows as values a note in Output
 says so: with no snapshot needed `| sql text` is lighter. An empty answer
 is a table with its columns and no rows. Hints know the query's columns
