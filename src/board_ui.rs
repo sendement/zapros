@@ -154,6 +154,10 @@ pub struct State {
     filled: Option<(std::time::Instant, (String, usize))>,
     /// A board whose view changed: saved at that time.
     view_save: Option<(String, std::time::Instant)>,
+    /// Fields' dots (with the key colours they were made with).
+    dots: (std::collections::BTreeMap<String, Rgb>, Dots),
+    /// A table's field clicked: its links lit (item, field).
+    pub hl: Option<(u64, usize)>,
 }
 
 /// Links' ways kept: each with where things stood when it was found.
@@ -262,7 +266,7 @@ pub enum Win {
 
 impl Default for State {
     fn default() -> Self {
-        Self { tool: Tool::Select, color: crate::config::COLORS[0], width: 3.0, line: LineStyle::default(), sel: Vec::new(), sel_link: None, sub: None, edit: None, edit_fresh: 0, gesture: Gesture::None, focus_prop: 0, find: String::new(), lib: true, win: None, menu: None, menu_auto: None, menu_field: None, auto: (0, Vec::new()), ways: Ways::default(), filled: None, view_save: None }
+        Self { tool: Tool::Select, color: crate::config::COLORS[0], width: 3.0, line: LineStyle::default(), sel: Vec::new(), sel_link: None, sub: None, edit: None, edit_fresh: 0, gesture: Gesture::None, focus_prop: 0, find: String::new(), lib: true, win: None, menu: None, menu_auto: None, menu_field: None, auto: (0, Vec::new()), ways: Ways::default(), filled: None, view_save: None, dots: Default::default(), hl: None }
     }
 }
 
@@ -1611,6 +1615,9 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                         Gesture::End(id, which)
                     } else if let Some(id) = resize {
                         Gesture::Resize(id)
+                    } else if let Some((id, f)) = on.and_then(|id| b.item(id)).and_then(|it| it.dot_at(w).filter(|f| has_dot(st, it, *f)).map(|f| (it.id, f))) {
+                        // From a field's dot: a link drawn from it (as with the arrow).
+                        Gesture::Link(id, At::default(), Some(f), w)
                     } else if let Some(id) = on {
                         if !st.sel.contains(&id) {
                             if !shift {
@@ -1751,6 +1758,25 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                             }
                             st.sel = vec![id];
                             st.sel_link = None;
+                            // A field's dot: its links shown or not; the field
+                            // itself: its links lit (again: not).
+                            if let Some(it) = b.item_mut(id) {
+                                let dot = it.dot_at(w).filter(|f| st.dots.1.contains_key(&(id, *f)));
+                                let name = |it: &Item, f: usize| it.field_names().and_then(|n| n.get(f).map(|s| s.to_string()));
+                                if let Some(n) = dot.and_then(|f| name(it, f)) {
+                                    if let Some(k) = it.fold.no_links.iter().position(|x| *x == n) {
+                                        it.fold.no_links.remove(k);
+                                    } else {
+                                        it.fold.no_links.push(n);
+                                    }
+                                } else {
+                                    let f = it.field_at(w.y).filter(|f| st.dots.1.contains_key(&(id, *f)));
+                                    st.hl = match f {
+                                        Some(f) if st.hl != Some((id, f)) => Some((id, f)),
+                                        _ => None,
+                                    };
+                                }
+                            }
                             // A statement inside: picked; a block's fold
                             // button: folds it.
                             if let Some(it) = b.item_mut(id) {
@@ -1771,6 +1797,7 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                         }
                         None => {
                             // A link near the pointer, or nothing.
+                            st.hl = None;
                             st.sel.clear();
                             st.sub = None;
                             let geo = b.geo_sig();
@@ -1822,7 +1849,7 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                     st.sel.clear();
                     st.sel_link = l;
                     if l.is_none() {
-                        st.menu_auto = st.auto.1.iter().find(|a| st.ways.dist(b, &a.key, &a.link([0, 0, 0]), geo, w) <= slack + 3.0 / view.zoom).map(|a| a.key.clone());
+                        st.menu_auto = st.auto.1.iter().filter(|a| !a.off).find(|a| st.ways.dist(b, &a.key, &a.link([0, 0, 0]), geo, w) <= slack + 3.0 / view.zoom).map(|a| a.key.clone());
                     }
                     l.map(Win::Link)
                 }
@@ -1837,6 +1864,8 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                     st.edit = Some(id);
                     st.edit_fresh = 3;
                 }
+                // (A field's dot: clicked twice, on and off — no window.)
+                Some((id, _, _)) if b.item(id).is_some_and(|it| it.dot_at(w).is_some_and(|f| has_dot(st, it, f))) => {}
                 // The rest: its window (the statement clicked in it shown).
                 Some((id, _, _)) => {
                     st.win = Some(Win::Item(id));
@@ -1885,14 +1914,44 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     let colors = Colors { text: ui.visuals().text_color(), strong: ui.visuals().strong_text_color(), weak: ui.visuals().weak_text_color(), card: crate::ui::card(ui.visuals()) };
     let accent = ui.visuals().selection.stroke.color;
     let b = &mut open.board;
+    // The tables' own links (from their keys, by names): known first,
+    // their fields' dots drawn with the cards.
+    let sig = b.auto_sig();
+    if st.auto.0 != sig {
+        st.auto = (sig, b.auto_links());
+        let keys: std::collections::HashSet<String> = st.auto.1.iter().map(|a| a.key.clone()).chain(b.links.iter().map(link_key)).collect();
+        st.ways.keep(&keys);
+        let mut dots = Dots::new();
+        for al in &st.auto.1 {
+            let c = b.key_color(&al.key_name);
+            for end in [al.from_field.map(|f| (al.from, f)), al.to_field.map(|f| (al.to, f))].into_iter().flatten() {
+                let e = dots.entry(end).or_insert((c, false));
+                e.1 |= !al.off;
+            }
+        }
+        st.dots = (b.key_colors.clone(), dots);
+    }
+    // (A key recoloured: its dots too.)
+    if st.dots.0 != b.key_colors {
+        for al in &st.auto.1 {
+            let c = b.key_color(&al.key_name);
+            for end in [al.from_field.map(|f| (al.from, f)), al.to_field.map(|f| (al.to, f))].into_iter().flatten() {
+                if let Some(e) = st.dots.1.get_mut(&end) {
+                    e.0 = c;
+                }
+            }
+        }
+        st.dots.0 = b.key_colors.clone();
+    }
     let zones = b.items.iter().take_while(|i| matches!(i.kind, Kind::Zone { .. })).count();
     let editing = st.edit;
+    let hl = st.hl;
     for it in b.items[..zones].iter_mut() {
-        draw_item(&painter, ui, it, view, &colors, editing == Some(it.id), None);
+        draw_item(&painter, ui, it, view, &colors, editing == Some(it.id), None, &st.dots.1, hl);
     }
     for it in b.items[zones..].iter_mut() {
         let sub = if st.sel == [it.id] { st.sub } else { None };
-        draw_item(&painter, ui, it, view, &colors, editing == Some(it.id), sub);
+        draw_item(&painter, ui, it, view, &colors, editing == Some(it.id), sub, &st.dots.1, hl);
     }
     // Links over everything (backgrounds, frames, tables): never hidden
     // behind what they join or pass.
@@ -1922,15 +1981,13 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
         }
     }
     // The tables' own links: from their keys (solid), by names (dashed).
-    let sig = b.auto_sig();
-    if st.auto.0 != sig {
-        st.auto = (sig, b.auto_links());
-        let keys: std::collections::HashSet<String> = st.auto.1.iter().map(|a| a.key.clone()).chain(b.links.iter().map(link_key)).collect();
-        st.ways.keep(&keys);
-    }
     let mut auto_paths: Vec<(usize, Vec<Pos2>)> = Vec::new();
+    let lit = |al: &AutoLink| hl.is_some_and(|h| Some(h) == al.from_field.map(|f| (al.from, f)) || Some(h) == al.to_field.map(|f| (al.to, f)));
     for (k, al) in st.auto.1.iter().enumerate() {
-        let color = b.item(al.from).map_or([128, 128, 128], |i| i.color);
+        if al.off {
+            continue;
+        }
+        let color = b.key_color(&al.key_name);
         let l = al.link(color);
         if !seen(&st.ways, b, &al.key, &l) {
             continue;
@@ -1943,8 +2000,14 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
         if st.menu_auto.as_deref() == Some(al.key.as_str()) {
             painter.add(egui::Shape::line(pts.clone(), Stroke::new(6.0, accent.gamma_multiply(0.35))));
         }
-        let c = rgb(color).gamma_multiply(if al.fk { 0.9 } else { 0.65 });
-        styled_line(&painter, &pts, Stroke::new((l.style.width * view.zoom).clamp(1.0, 4.0), c), &l.style, view.zoom);
+        // (A field clicked: its links lit, the rest faint.)
+        let on = lit(al);
+        let c = rgb(color).gamma_multiply(if on { 1.0 } else if hl.is_some() { 0.25 } else if al.fk { 0.9 } else { 0.65 });
+        let wdt = (l.style.width * view.zoom).clamp(1.0, 4.0) * if on { 2.0 } else { 1.0 };
+        if on {
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(wdt + 5.0, rgb(color).gamma_multiply(0.25))));
+        }
+        styled_line(&painter, &pts, Stroke::new(wdt, c), &l.style, view.zoom);
         auto_paths.push((k, path));
     }
     // Time left: the ways off the screen too (to point at them later).
@@ -1958,6 +2021,26 @@ fn canvas(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
     }
     if st.ways.behind {
         ui.ctx().request_repaint();
+    }
+    // A field's dot under the pointer: what it does.
+    if matches!(st.gesture, Gesture::None) && resp.hovered() && st.tool == Tool::Select {
+        if let Some(w) = wp {
+            let on_dot = b.hit(w, slack).and_then(|id| b.item(id)).and_then(|it| it.dot_at(w).filter(|f| has_dot(st, it, *f)).map(|f| (it.id, f)));
+            if let Some(end) = on_dot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                let off = st.dots.1.get(&end).is_some_and(|d| !d.1);
+                let what = if !st.dots.1.contains_key(&end) {
+                    t("Потяните — новая связь от этого поля", "Drag: a new link from this field")
+                } else if off {
+                    t("Щелчок — показать связи поля; потяните — новая связь", "Click: show the field's links; drag: a new link")
+                } else {
+                    t("Щелчок — скрыть связи поля; потяните — новая связь", "Click: hide the field's links; drag: a new link")
+                };
+                egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::new("board-dot-tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                    ui.label(what);
+                });
+            }
+        }
     }
     // What one under the pointer is.
     if matches!(st.gesture, Gesture::None) && resp.hovered() {
@@ -2103,6 +2186,10 @@ fn canvas_menu(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
         };
         ui.label(RichText::new(auto_tip(b, &al)).small().weak());
         ui.separator();
+        if key_color_menu(ui, b, &al.key_name) {
+            ui.close();
+        }
+        ui.separator();
         if ui.button(t("Скрыть эту связь", "Hide this link")).clicked() {
             b.hidden_auto.push(key.clone());
             st.menu_auto = None;
@@ -2156,6 +2243,29 @@ fn canvas_menu(app: &mut App, ui: &mut egui::Ui, open: &mut board::Open) {
                         }
                         ui.close();
                     }
+                }
+            }
+            // The field's key: its links' colour; its links on or off.
+            if let (Some(f), false) = (st.menu_field, multi) {
+                let key = st.auto.1.iter().find(|a| a.from_field.map(|x| (a.from, x)) == Some((id, f)) || a.to_field.map(|x| (a.to, x)) == Some((id, f))).map(|a| a.key_name.clone());
+                if let Some(key) = key {
+                    ui.separator();
+                    if key_color_menu(ui, b, &key) {
+                        ui.close();
+                    }
+                    if let Some(it) = b.item_mut(id) {
+                        let name = it.field_names().and_then(|n| n.get(f).map(|s| s.to_string())).unwrap_or_default();
+                        let off = it.fold.no_links.contains(&name);
+                        if ui.button(if off { t("Показать связи поля", "Show the field's links") } else { t("Скрыть связи поля", "Hide the field's links") }).clicked() {
+                            if off {
+                                it.fold.no_links.retain(|x| *x != name);
+                            } else {
+                                it.fold.no_links.push(name);
+                            }
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                 }
             }
             if !tables.is_empty() {
@@ -2402,7 +2512,49 @@ fn label_on(p: &egui::Painter, a: Pos2, z: Pos2, text: &str, zoom: f32, col: &Co
     p.galley(r.min + Vec2::new(4.0, 2.0), g, col.text);
 }
 
-fn draw_item(p: &egui::Painter, ui: &egui::Ui, it: &mut Item, view: View, col: &Colors, editing: bool, sub: Option<(usize, usize)>) {
+/// A key's links' colour picked: the usual ones, any other, its own
+/// again. True: one was picked.
+fn key_color_menu(ui: &mut egui::Ui, b: &mut Board, key: &str) -> bool {
+    ui.label(RichText::new(format!("{} {key}", t("Цвет связей ключа", "The links' colour of the key"))).small());
+    let now = b.key_color(key);
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for c in board::KEY_COLORS {
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+            ui.painter().circle_filled(r.center(), if now == *c { 8.0 } else { 6.5 }, rgb(*c));
+            if now == *c {
+                ui.painter().circle_stroke(r.center(), 8.5, Stroke::new(1.5, ui.visuals().strong_text_color()));
+            }
+            if resp.clicked() {
+                picked = Some(*c);
+            }
+        }
+        let mut own = now;
+        if ui.color_edit_button_srgb(&mut own).on_hover_text(t("Свой цвет", "Your own colour")).changed() {
+            picked = Some(own);
+        }
+    });
+    if let Some(c) = picked {
+        b.key_colors.insert(key.to_string(), c);
+    }
+    let reset = b.key_colors.contains_key(key) && ui.button(t("Цвет ключа по умолчанию", "The key's own colour")).clicked();
+    if reset {
+        b.key_colors.remove(key);
+    }
+    picked.is_some() && !ui.input(|i| i.pointer.any_down()) || reset
+}
+
+/// A field with a dot to press: a key's, or one with links by themselves.
+fn has_dot(st: &State, it: &Item, f: usize) -> bool {
+    st.dots.1.contains_key(&(it.id, f)) || it.pk_fields().contains(&f) || it.fk_fields().contains(&f)
+}
+
+/// Fields with links by themselves: their key's colour, and whether
+/// their links are shown.
+type Dots = std::collections::HashMap<(u64, usize), (Rgb, bool)>;
+
+fn draw_item(p: &egui::Painter, ui: &egui::Ui, it: &mut Item, view: View, col: &Colors, editing: bool, sub: Option<(usize, usize)>, dots: &Dots, hl: Option<(u64, usize)>) {
     let z = view.zoom;
     let r = view.rect(it.rect());
     if !r.intersects(p.clip_rect()) && !matches!(it.kind, Kind::Text { .. }) {
@@ -2456,10 +2608,10 @@ fn draw_item(p: &egui::Painter, ui: &egui::Ui, it: &mut Item, view: View, col: &
             }
         }
         Kind::Entity { name, note, .. } => {
-            table_card(p, r, z, c, name, None, &table_rows(it), note, col);
+            table_card(p, r, z, c, name, None, &table_rows(it, dots, hl), note, col);
         }
         Kind::Object { name, obj, cols, note, .. } => {
-            let rows = if cols.is_empty() { vec![CardRow::plain(t("колонки — после подключения", "columns: once connected"), "")] } else { table_rows(it) };
+            let rows = if cols.is_empty() { vec![CardRow::plain(t("колонки — после подключения", "columns: once connected"), "")] } else { table_rows(it, dots, hl) };
             table_card(p, r, z, c, name, Some(*obj), &rows, note, col);
         }
         Kind::Notebook { snap, note } => {
@@ -2537,6 +2689,10 @@ struct CardRow {
     dim: bool,
     /// The tail itself.
     tail: bool,
+    /// Its links' key colour, and whether they're shown (its dot).
+    link: Option<(Color32, bool)>,
+    /// Its links lit (the field clicked).
+    lit: bool,
 }
 
 impl CardRow {
@@ -2556,7 +2712,7 @@ fn rows_of(cols: &[(String, String)]) -> Vec<CardRow> {
 
 /// A table item's rows as its fold says: keys marked, the hidden ones
 /// under the tail.
-fn table_rows(it: &Item) -> Vec<CardRow> {
+fn table_rows(it: &Item, dots: &Dots, hl: Option<(u64, usize)>) -> Vec<CardRow> {
     let (pk, fk) = (it.pk_fields(), it.fk_fields());
     let fields: Vec<(String, String)> = match &it.kind {
         Kind::Entity { fields, .. } => fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect(),
@@ -2569,7 +2725,8 @@ fn table_rows(it: &Item) -> Vec<CardRow> {
             Row::Field(f) => {
                 let (n, ty) = fields.get(f).cloned().unwrap_or_default();
                 let dim = it.fold.hidden.contains(&n);
-                CardRow { name: n, ty, key: pk.contains(&f), fk: fk.contains(&f), dim, tail: false }
+                let link = dots.get(&(it.id, f)).map(|(c, on)| (rgb(*c), *on));
+                CardRow { name: n, ty, key: pk.contains(&f), fk: fk.contains(&f), dim, tail: false, link, lit: hl == Some((it.id, f)) }
             }
             Row::Tail(n) => {
                 let what = if it.fold.open { format!("▾ {}", t("свернуть", "fold")) } else { if crate::i18n::is_ru() { format!("▸ ещё {n} {}", fields_word(n)) } else { format!("▸ {n} more {}", fields_word(n)) } };
@@ -2788,10 +2945,20 @@ fn table_card(p: &egui::Painter, r: Rect, z: f32, c: Color32, name: &str, obj: O
             continue;
         }
         let dot = Pos2::new(r.left() + 10.0 * z, y);
-        if row.key {
-            clip.circle_filled(dot, 3.5 * z, c);
-        } else if row.fk {
-            clip.circle_stroke(dot, 3.2 * z, Stroke::new((1.3 * z).clamp(0.8, 2.0), c));
+        let (dc, on) = row.link.unwrap_or((c, true));
+        if row.lit {
+            let band = Rect::from_center_size(Pos2::new(r.center().x, y), Vec2::new(r.width() - 4.0 * z, ROW_H * z - 2.0));
+            clip.rect_filled(band, 3.0 * z, dc.gamma_multiply(0.22));
+        }
+        if !on {
+            // (Its links turned off: a hollow grey dot, struck through.)
+            let g = col.weak;
+            clip.circle_stroke(dot, 3.4 * z, Stroke::new((1.2 * z).clamp(0.8, 2.0), g));
+            clip.line_segment([dot + Vec2::new(-4.0, 4.0) * z, dot + Vec2::new(4.0, -4.0) * z], Stroke::new((1.2 * z).clamp(0.8, 2.0), g));
+        } else if row.key {
+            clip.circle_filled(dot, 3.5 * z, dc);
+        } else if row.fk || row.link.is_some() {
+            clip.circle_stroke(dot, 3.2 * z, Stroke::new((1.3 * z).clamp(0.8, 2.0), dc));
         }
         let text_c = if row.dim { col.weak } else { col.text };
         let tw = if row.ty.is_empty() { 0.0 } else { clip.layout_no_wrap(row.ty.clone(), FontId::monospace(11.0 * z), col.weak).size().x + 12.0 * z };

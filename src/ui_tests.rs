@@ -4858,3 +4858,83 @@ fn board_thousands_of_tables() {
     assert!(h.state().boards.open[&id].board.items.is_empty());
     assert!(del < limit * 2, "{del:?}");
 }
+
+/// A table's key dots: each key its own colour (one chosen too); a dot
+/// clicked turns its links off and on; a field clicked lights its links;
+/// a dot dragged to another table draws a link.
+#[test]
+fn board_key_dots() {
+    use crate::board::{Field, Kind as B};
+    let (mut h, _g) = harness("board-dots", "select 1;\n", false);
+    let id = h.state_mut().new_board();
+    settle(&mut h);
+    let (subs, pay, clnt) = {
+        let b = &mut h.state_mut().boards.open.get_mut(&id).unwrap().board;
+        let f = |n: &str, key: bool| Field { name: n.into(), key, ..Default::default() };
+        let mut add = |x: f32, y: f32, name: &str, fields: Vec<Field>| b.add(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(220.0, 10.0)), [92, 140, 230], B::Entity { name: name.into(), fields, note: String::new() });
+        let subs = add(0.0, 0.0, "subs", vec![f("subs_id", true), f("name", false)]);
+        let clnt = add(0.0, 220.0, "clnt", vec![f("clnt_id", true), f("name", false)]);
+        let pay = add(420.0, 0.0, "pay", vec![f("pay_id", true), f("main_subs_id", false), f("clnt_id", false), f("amount", false)]);
+        b.fit_heights();
+        b.pan = [-40.0, -40.0];
+        b.zoom = 1.0;
+        (subs, pay, clnt)
+    };
+    for _ in 0..5 {
+        h.step();
+    }
+    let board = |h: &Harness<'static, App>| h.state().boards.open[&id].board.clone();
+    let auto = h.state().board_ui.auto.1.clone();
+    let by = |k: &str| auto.iter().find(|a| a.key_name == k).cloned().unwrap_or_else(|| panic!("{k}: {auto:?}"));
+    let (ls, lc) = (by("subs_id"), by("clnt_id"));
+    assert_eq!((ls.from, ls.to, lc.from, lc.to), (pay, subs, pay, clnt));
+    let b = board(&h);
+    assert_ne!(b.key_color("subs_id"), b.key_color("clnt_id"), "each key its colour");
+    assert_eq!(crate::board::key_color_of("subs_id"), crate::board::key_color_of("subs_id"));
+    let canvas: egui::Rect = h.ctx.data(|d| d.get_temp(egui::Id::new("board-canvas"))).unwrap();
+    let at = |h: &Harness<'static, App>, w: egui::Pos2| {
+        let b = &h.state().boards.open[&id].board;
+        canvas.min + (w.to_vec2() - egui::vec2(b.pan[0], b.pan[1])) * b.zoom
+    };
+    let p = board(&h).item(pay).cloned().unwrap();
+    // pay.main_subs_id's dot: its link off, then on again.
+    let dot = at(&h, egui::pos2(p.rect[0] + 10.0, p.row_y(1)));
+    click_at(&mut h, dot, egui::PointerButton::Primary);
+    h.step();
+    assert_eq!(board(&h).item(pay).unwrap().fold.no_links, vec!["main_subs_id".to_string()]);
+    assert!(h.state().board_ui.auto.1.iter().find(|a| a.key_name == "subs_id").unwrap().off);
+    assert!(!h.state().board_ui.auto.1.iter().find(|a| a.key_name == "clnt_id").unwrap().off);
+    shot(&mut h, "board-dots-off");
+    click_at(&mut h, dot, egui::PointerButton::Primary);
+    h.step();
+    assert!(board(&h).item(pay).unwrap().fold.no_links.is_empty());
+    // The field clka: its links lit; again: not.
+    let field = at(&h, egui::pos2(p.rect[0] + 80.0, p.row_y(2)));
+    assert!(h.state().board_ui.win.is_none(), "a dot clicked twice: no window");
+    click_at(&mut h, field, egui::PointerButton::Primary);
+    h.step();
+    assert_eq!(h.state().board_ui.hl, Some((pay, 2)));
+    shot(&mut h, "board-dots-lit");
+    for _ in 0..40 {
+        h.step();
+    }
+    click_at(&mut h, field, egui::PointerButton::Primary);
+    h.step();
+    assert_eq!(h.state().board_ui.hl, None);
+    // A chosen colour for a key.
+    h.state_mut().boards.open.get_mut(&id).unwrap().board.key_colors.insert("clnt_id".into(), [1, 2, 3]);
+    h.step();
+    assert_eq!(board(&h).key_color("clnt_id"), [1, 2, 3]);
+    // Dragged from pay.amount's place… (no dot there: moves the table); from
+    // clnt's key dot to pay's amount: a link.
+    let c = board(&h).item(clnt).cloned().unwrap();
+    let from = at(&h, egui::pos2(c.rect[0] + 10.0, c.row_y(0)));
+    let to = at(&h, egui::pos2(p.rect[0] + 80.0, p.row_y(3)));
+    drag_to(&mut h, from, to, 10);
+    let b = board(&h);
+    assert_eq!(b.links.len(), 1, "{:?}", b.links);
+    let l = &b.links[0];
+    assert_eq!((l.from, l.from_field, l.to, l.to_field), (clnt, Some(0), pay, Some(3)));
+    assert_eq!(b.item(clnt).unwrap().rect, c.rect, "the table stayed");
+    assert_eq!(h.state().board_ui.tool, crate::board_ui::Tool::Select);
+}

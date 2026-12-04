@@ -36,6 +36,9 @@ pub struct Board {
     pub name_links: bool,
     /// Those of them hidden one by one (`AutoLink::key`).
     pub hidden_auto: Vec<String>,
+    /// Colours chosen for keys' links (by `AutoLink::key_name`); the rest
+    /// get one by their name.
+    pub key_colors: std::collections::BTreeMap<String, Rgb>,
     /// Where each item is in `items` (by id): a board of thousands looks
     /// them up many times a frame.
     #[serde(skip)]
@@ -62,7 +65,7 @@ impl PartialEq for Index {
 
 impl Default for Board {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), name: String::new(), items: Vec::new(), links: Vec::new(), pan: [0.0, 0.0], zoom: 1.0, next: 1, backdrop: Backdrop::Dots, snap: false, fk_links: true, name_links: true, hidden_auto: Vec::new(), index: Index::default() }
+        Self { id: crate::db::new_id(), name: String::new(), items: Vec::new(), links: Vec::new(), pan: [0.0, 0.0], zoom: 1.0, next: 1, backdrop: Backdrop::Dots, snap: false, fk_links: true, name_links: true, hidden_auto: Vec::new(), key_colors: Default::default(), index: Index::default() }
     }
 }
 
@@ -89,6 +92,8 @@ pub struct Fold {
     pub open: bool,
     /// No links by fields' names to or from it.
     pub no_auto: bool,
+    /// Fields whose links aren't drawn (turned off by their key's dot).
+    pub no_links: Vec<String>,
 }
 
 impl Fold {
@@ -598,6 +603,15 @@ impl Item {
         Some(Rect::from_center_size(Pos2::new(self.rect().center().x, self.row_y(k)), Vec2::new(self.rect[2], ROW_H)))
     }
 
+    /// A field's key dot under a point (its row's left end).
+    pub fn dot_at(&self, p: Pos2) -> Option<usize> {
+        self.field_names()?;
+        if (p.x - (self.rect[0] + 10.0)).abs() > 8.0 {
+            return None;
+        }
+        self.field_at(p.y)
+    }
+
     /// The field at a height (None: the head, the tail, the note).
     pub fn field_at(&self, y: f32) -> Option<usize> {
         let k = ((y - self.rect[1] - HEAD_H) / ROW_H).floor();
@@ -935,6 +949,11 @@ pub struct AutoLink {
     pub fk: bool,
     /// The foreign key's name.
     pub name: String,
+    /// The key it goes by (its colour's name): the field it points to
+    /// (`subs_id`); a key named just `id`, with its table (`customers.id`).
+    pub key_name: String,
+    /// Turned off at one of its fields (still known: its dots show it).
+    pub off: bool,
 }
 
 impl AutoLink {
@@ -948,6 +967,24 @@ impl AutoLink {
 /// Words for "the same table": names equal, schemas too when both said.
 fn same_table(a: &(String, String), b: &(String, String)) -> bool {
     a.1.eq_ignore_ascii_case(&b.1) && (a.0.is_empty() || b.0.is_empty() || a.0.eq_ignore_ascii_case(&b.0))
+}
+
+/// A key's name for its colour: the field; one named just `id`, with
+/// its table (else every such key would share one).
+fn key_name(table: &str, field: &str) -> String {
+    let f = field.to_lowercase();
+    if f == "id" || f.is_empty() { format!("{}.{f}", table.to_lowercase()) } else { f }
+}
+
+/// Colours keys get by themselves: apart from each other, seen on dark
+/// and light boards.
+pub const KEY_COLORS: &[Rgb] = &[[92, 140, 230], [76, 175, 80], [239, 108, 0], [229, 57, 53], [171, 71, 188], [0, 172, 193], [214, 180, 30], [141, 110, 99], [236, 64, 122], [124, 179, 66], [255, 138, 101], [63, 81, 181], [0, 150, 136], [186, 104, 200]];
+
+/// A key's own colour, by its name (the same name: the same colour).
+pub fn key_color_of(name: &str) -> Rgb {
+    // (FNV-1a: steady across runs, unlike the std hasher.)
+    let h = name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    KEY_COLORS[(h % KEY_COLORS.len() as u64) as usize]
 }
 
 /// Most items a link's way goes round; past that, straight across.
@@ -1252,7 +1289,7 @@ impl Board {
                         if let Some(f) = from_field {
                             found.insert((a.id, b.id, f));
                         }
-                        out.push(AutoLink { key: format!("fk:{}:{}:{}", a.id, c.name, b.id), from: a.id, from_field, to: b.id, to_field, fk: true, name: c.name.clone() });
+                        out.push(AutoLink { key: format!("fk:{}:{}:{}", a.id, c.name, b.id), from: a.id, from_field, to: b.id, to_field, fk: true, name: c.name.clone(), key_name: key_name(&bn.1, to_field.and_then(|k| bf.get(k)).map(|s| s.as_str()).unwrap_or(&c.ref_table)), off: false });
                         let _ = an;
                     }
                 }
@@ -1306,14 +1343,27 @@ impl Board {
                             if joined.contains(&(a.id, bid, i)) || !found.insert((a.id, bid, i)) {
                                 continue;
                             }
-                            out.push(AutoLink { key: format!("name:{}:{f}:{bid}", a.id), from: a.id, from_field: Some(i), to: bid, to_field: Some(j), fk: false, name: String::new() });
+                            out.push(AutoLink { key: format!("name:{}:{f}:{bid}", a.id), from: a.id, from_field: Some(i), to: bid, to_field: Some(j), fk: false, name: String::new(), key_name: n.to_string(), off: false });
                         }
                     }
                 }
             }
         }
         out.retain(|l| !self.hidden_auto.contains(&l.key));
+        // (Off at a field: its dot was clicked.)
+        let off_at = |id: u64, f: Option<usize>| {
+            let (Some(it), Some(f)) = (self.item(id), f) else { return false };
+            !it.fold.no_links.is_empty() && it.field_names().and_then(|n| n.get(f).map(|x| x.to_string())).is_some_and(|n| it.fold.no_links.contains(&n))
+        };
+        for l in &mut out {
+            l.off = off_at(l.from, l.from_field) || off_at(l.to, l.to_field);
+        }
         out
+    }
+
+    /// The colour of a key's links: chosen, else its own by its name.
+    pub fn key_color(&self, name: &str) -> Rgb {
+        self.key_colors.get(name).copied().unwrap_or_else(|| key_color_of(name))
     }
 
     /// What `auto_links` depends on, hashed (to keep them till it changes).
@@ -1323,7 +1373,7 @@ impl Board {
         (self.fk_links, self.name_links, &self.hidden_auto).hash(&mut h);
         for it in &self.items {
             if let (Some(n), Some(f)) = (it.table_name(), it.field_names()) {
-                (it.id, n, f, it.fold.no_auto, it.pk_fields()).hash(&mut h);
+                (it.id, n, f, it.fold.no_auto, &it.fold.no_links, it.pk_fields()).hash(&mut h);
                 if let Kind::Object { keys, conn, .. } = &it.kind {
                     (keys, conn).hash(&mut h);
                 }
