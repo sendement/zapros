@@ -446,8 +446,11 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   as lines,
   areas, bars, stacked bars, horizontal bars, points, pie, donut, a big
   number (with the change from a second row), a gauge, a heatmap or a
-  table; X and value columns guessed or picked, a colour per series or
-  slice. The source is picked from cards with each query's first lines
+  table; each kind with its own column settings (X and values for
+  lines and bars; labels and a size for pies and horizontal bars, or a
+  pie by columns — one row's values compared, several rows' sums; one
+  value for numbers and gauges; X, Y and a value for heatmaps), a colour
+  per series or slice. The source is picked from cards with each query's first lines
   coloured; tabs and cells a dashboard uses are marked, and closing or
   deleting them asks first.
 - **Boards** (Side panel → Boards): a canvas beside the scripts, each

@@ -110,11 +110,25 @@ pub struct Tile {
     pub color: Option<Rgb>,
     /// Colours of its own by series (a column's name) or slice (a label).
     pub colors: std::collections::BTreeMap<String, Rgb>,
+    /// A pie's slices: by rows (labels and a value column) or by columns
+    /// (each ticked column one slice, its values summed).
+    pub slices: Slices,
+    /// A heatmap's rows' column (empty: guessed).
+    pub y_col: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Slices {
+    /// By columns when there's one row, else by rows.
+    #[default]
+    Auto,
+    Rows,
+    Columns,
 }
 
 impl Default for Tile {
     fn default() -> Self {
-        Self { id: 0, x: 0, y: 0, w: 4, h: 3, title: String::new(), source: Source::default(), chart: Chart::default(), every: 0, x_col: String::new(), y_cols: Vec::new(), min: None, max: None, color: None, colors: Default::default() }
+        Self { id: 0, x: 0, y: 0, w: 4, h: 3, title: String::new(), source: Source::default(), chart: Chart::default(), every: 0, x_col: String::new(), y_cols: Vec::new(), min: None, max: None, color: None, colors: Default::default(), slices: Slices::Auto, y_col: String::new() }
     }
 }
 

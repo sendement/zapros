@@ -502,11 +502,16 @@ fn settings_window(app: &mut App, ctx: &egui::Context, d: &mut Dash) {
     let mut run_now = false;
     let mut remove = false;
     let cols: Vec<String> = app.rt.get(&key).and_then(|r| r.results.last()).map(|v| v.table.cols.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
+    let rows_n = app.rt.get(&key).and_then(|r| r.results.last()).map_or(0, |v| v.table.rows.len());
     // (What its colours are set for: its series, or a pie's slices.)
     let view = app.rt.get(&key).and_then(|r| r.results.last()).map(|v| {
-        let f = frame(&tile, v);
-        let names: Vec<String> = if slices(tile.chart) { f.labels.iter().take(9).cloned().collect() } else { f.series.iter().map(|s| s.name.clone()).collect() };
-        names
+        if slices(tile.chart) {
+            pie_parts(&tile, v).into_iter().map(|p| p.0).collect::<Vec<String>>()
+        } else if matches!(tile.chart, Chart::Number | Chart::Gauge | Chart::HBars | Chart::Heatmap) {
+            frame(&tile, v).series.into_iter().take(1).map(|s| s.name).collect()
+        } else {
+            frame(&tile, v).series.into_iter().map(|s| s.name).collect()
+        }
     });
     egui::Window::new(t("Элемент дашборда", "A dashboard tile")).id(egui::Id::new("dash-tile-win")).open(&mut open).collapsible(false).resizable(false).default_width(380.0).show(ctx, |ui| {
         egui::Grid::new("dash-tile-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
@@ -553,36 +558,7 @@ fn settings_window(app: &mut App, ctx: &egui::Context, d: &mut Dash) {
         if cols.is_empty() {
             ui.label(RichText::new(t("Колонки — после первого запуска", "Columns: after the first run")).weak().small());
         } else {
-            egui::Grid::new("dash-cols").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label(t("По оси X", "Along X"));
-                egui::ComboBox::from_id_salt("dash-x").width(200.0).selected_text(if tile.x_col.is_empty() { t("сама", "guessed").to_string() } else { tile.x_col.clone() }).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut tile.x_col, String::new(), t("сама", "guessed"));
-                    for c in &cols {
-                        ui.selectable_value(&mut tile.x_col, c.clone(), c);
-                    }
-                });
-                ui.end_row();
-                ui.label(t("Значения", "Values"));
-                ui.horizontal_wrapped(|ui| {
-                    ui.set_max_width(260.0);
-                    for c in &cols {
-                        let mut on = tile.y_cols.contains(c);
-                        if ui.checkbox(&mut on, c).changed() {
-                            if on {
-                                tile.y_cols.push(c.clone());
-                            } else {
-                                tile.y_cols.retain(|x| x != c);
-                            }
-                        }
-                    }
-                });
-                ui.end_row();
-                if tile.y_cols.is_empty() {
-                    ui.label("");
-                    ui.label(RichText::new(t("Ничего не отмечено — все числовые колонки", "None ticked: every numeric column")).weak().small());
-                    ui.end_row();
-                }
-            });
+            columns_ui(ui, &mut tile, &cols, rows_n);
         }
         if tile.chart == Chart::Gauge {
             ui.horizontal(|ui| {
@@ -643,6 +619,157 @@ fn settings_window(app: &mut App, ctx: &egui::Context, d: &mut Dash) {
         app.dash_ui.win = None;
         app.dash_ui.pick = false;
     }
+}
+
+/// One column of `cols` picked ("guessed" first: empty).
+fn one_col(ui: &mut egui::Ui, salt: &str, v: &mut String, cols: &[String]) {
+    egui::ComboBox::from_id_salt(salt).width(200.0).selected_text(if v.is_empty() { t("сама", "guessed").to_string() } else { v.clone() }).show_ui(ui, |ui| {
+        ui.selectable_value(v, String::new(), t("сама", "guessed"));
+        for c in cols {
+            ui.selectable_value(v, c.clone(), c);
+        }
+    });
+}
+
+/// Columns ticked (none: every numeric one).
+fn many_cols(ui: &mut egui::Ui, tile: &mut Tile, cols: &[String]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.set_max_width(260.0);
+        for c in cols {
+            let mut on = tile.y_cols.contains(c);
+            if ui.checkbox(&mut on, c).changed() {
+                if on {
+                    tile.y_cols.push(c.clone());
+                } else {
+                    tile.y_cols.retain(|x| x != c);
+                }
+            }
+        }
+    });
+}
+
+/// The single value column (kept as `y_cols`' only one).
+fn value_col(ui: &mut egui::Ui, salt: &str, tile: &mut Tile, cols: &[String]) {
+    let mut v = tile.y_cols.first().cloned().unwrap_or_default();
+    let before = v.clone();
+    one_col(ui, salt, &mut v, cols);
+    if v != before || tile.y_cols.len() > 1 {
+        tile.y_cols = if v.is_empty() { Vec::new() } else { vec![v] };
+    }
+}
+
+/// The columns' settings, as the chart takes them.
+fn columns_ui(ui: &mut egui::Ui, tile: &mut Tile, cols: &[String], rows: usize) {
+    let hint = |ui: &mut egui::Ui, s: &str| {
+        ui.label("");
+        ui.label(RichText::new(s).weak().small());
+        ui.end_row();
+    };
+    egui::Grid::new("dash-cols").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| match tile.chart {
+        Chart::Table => {
+            ui.label(RichText::new(t("Таблица показывает все колонки как есть", "The table shows every column as it is")).weak().small());
+            ui.end_row();
+        }
+        Chart::Pie | Chart::Donut => {
+            ui.label(t("Доли", "Slices"));
+            ui.horizontal(|ui| {
+                use crate::dash::Slices;
+                ui.selectable_value(&mut tile.slices, Slices::Auto, t("сами", "guessed")).on_hover_text(t("Одна строка — доли по колонкам, несколько — по строкам", "One row: slices by columns; more: by rows"));
+                ui.selectable_value(&mut tile.slices, Slices::Rows, t("по строкам", "by rows")).on_hover_text(t("Каждая строка — доля: подпись из одной колонки, величина из другой", "Each row a slice: its label from one column, its size from another"));
+                ui.selectable_value(&mut tile.slices, Slices::Columns, t("по колонкам", "by columns")).on_hover_text(t("Каждая отмеченная колонка — доля: соотношение величин в строке (несколько строк — суммы)", "Each ticked column a slice: how the row's values compare (more rows: their sums)"));
+            });
+            ui.end_row();
+            if by_columns(tile, rows) {
+                ui.label(t("Колонки-доли", "Slice columns"));
+                many_cols(ui, tile, cols);
+                ui.end_row();
+                if tile.y_cols.is_empty() {
+                    hint(ui, t("Ничего не отмечено — все числовые колонки", "None ticked: every numeric column"));
+                }
+                if rows > 1 {
+                    hint(ui, t("Строк несколько — доли из сумм колонок", "Several rows: slices from the columns' sums"));
+                }
+            } else {
+                ui.label(t("Подписи", "Labels"));
+                one_col(ui, "dash-x", &mut tile.x_col, cols);
+                ui.end_row();
+                ui.label(t("Величина", "Size"));
+                value_col(ui, "dash-y", tile, cols);
+                ui.end_row();
+            }
+        }
+        Chart::HBars => {
+            ui.label(t("Подписи", "Labels"));
+            one_col(ui, "dash-x", &mut tile.x_col, cols);
+            ui.end_row();
+            ui.label(t("Длина полосы", "Bar length"));
+            value_col(ui, "dash-y", tile, cols);
+            ui.end_row();
+        }
+        Chart::Number | Chart::Gauge => {
+            ui.label(t("Значение", "Value"));
+            value_col(ui, "dash-y", tile, cols);
+            ui.end_row();
+            if tile.chart == Chart::Number {
+                hint(ui, t("Из первой строки; вторая строка — для изменения ▲▼", "From the first row; a second row gives the change ▲▼"));
+            }
+        }
+        Chart::Heatmap => {
+            ui.label(t("Столбцы (X)", "Across (X)"));
+            one_col(ui, "dash-x", &mut tile.x_col, cols);
+            ui.end_row();
+            ui.label(t("Строки (Y)", "Down (Y)"));
+            one_col(ui, "dash-hy", &mut tile.y_col, cols);
+            ui.end_row();
+            ui.label(t("Значение", "Value"));
+            value_col(ui, "dash-y", tile, cols);
+            ui.end_row();
+        }
+        _ => {
+            ui.label(t("По оси X", "Along X"));
+            one_col(ui, "dash-x", &mut tile.x_col, cols);
+            ui.end_row();
+            ui.label(t("Значения", "Values"));
+            many_cols(ui, tile, cols);
+            ui.end_row();
+            if tile.y_cols.is_empty() {
+                hint(ui, t("Ничего не отмечено — все числовые колонки", "None ticked: every numeric column"));
+            }
+        }
+    });
+}
+
+/// A pie's slices taken by columns (else by rows).
+fn by_columns(tile: &Tile, rows: usize) -> bool {
+    match tile.slices {
+        crate::dash::Slices::Columns => true,
+        crate::dash::Slices::Rows => false,
+        crate::dash::Slices::Auto => rows == 1,
+    }
+}
+
+/// A pie's slices: (label, size), biggest first, the small ones as "the
+/// rest" past 9.
+pub(crate) fn pie_parts(tile: &Tile, v: &ResultView) -> Vec<(String, f64)> {
+    let mut parts: Vec<(String, f64)> = if by_columns(tile, v.table.rows.len()) {
+        let names: Vec<&str> = v.table.cols.iter().map(|c| c.name.as_str()).collect();
+        let mut cs: Vec<usize> = tile.y_cols.iter().filter_map(|c| names.iter().position(|n| n == c)).collect();
+        if cs.is_empty() {
+            cs = chart::numeric_cols(v);
+        }
+        cs.into_iter().map(|c| (names[c].to_string(), v.table.rows.iter().filter_map(|r| r.get(c).and_then(|x| x.as_deref()).and_then(chart::number)).sum::<f64>())).filter(|p| p.1 > 0.0).collect()
+    } else {
+        let f = frame(tile, v);
+        let Some(s) = f.series.first() else { return Vec::new() };
+        (0..f.labels.len()).filter_map(|k| s.vals[k].filter(|x| *x > 0.0).map(|x| (f.labels[k].clone(), x))).collect()
+    };
+    parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if parts.len() > 9 {
+        let rest: f64 = parts[8..].iter().map(|x| x.1).sum();
+        parts.truncate(8);
+        parts.push((t("остальное", "the rest").to_string(), rest));
+    }
+    parts
 }
 
 fn slices(c: Chart) -> bool {
@@ -1288,20 +1415,13 @@ fn hbars(ui: &mut egui::Ui, r: Rect, tile: &Tile, v: &ResultView) {
 /// Slices of the first series by X's labels (the small ones together
 /// as "the rest").
 fn pie(ui: &mut egui::Ui, r: Rect, tile: &Tile, v: &ResultView) {
-    let f = frame(tile, v);
     let vis = ui.visuals().clone();
     let p = ui.painter().clone();
-    let Some(s) = f.series.first() else { return };
-    let mut parts: Vec<(String, f64)> = (0..f.labels.len()).filter_map(|k| s.vals[k].filter(|x| *x > 0.0).map(|x| (f.labels[k].clone(), x))).collect();
+    let parts = pie_parts(tile, v);
     let total: f64 = parts.iter().map(|x| x.1).sum();
     if total <= 0.0 {
+        p.text(r.center(), Align2::CENTER_CENTER, t("Нет положительных значений", "No positive values"), FontId::proportional(12.0), vis.weak_text_color());
         return;
-    }
-    parts.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if parts.len() > 9 {
-        let rest: f64 = parts[8..].iter().map(|x| x.1).sum();
-        parts.truncate(8);
-        parts.push((t("остальное", "the rest").to_string(), rest));
     }
     let legend_w = if r.width() > r.height() * 1.5 { (r.width() * 0.42).min(220.0) } else { 0.0 };
     let pr = Rect::from_min_max(r.min, Pos2::new(r.right() - legend_w, r.bottom()));
@@ -1386,7 +1506,7 @@ fn heatmap(ui: &mut egui::Ui, r: Rect, tile: &Tile, v: &ResultView) {
     let names: Vec<&str> = v.table.cols.iter().map(|c| c.name.as_str()).collect();
     let nums = chart::numeric_cols(v);
     let xname = names.iter().position(|n| *n == tile.x_col).unwrap_or_else(|| chart::guess(v).0);
-    let ycol = (0..names.len()).find(|c| *c != xname && !nums.contains(c)).or_else(|| (0..names.len()).find(|c| *c != xname && names[*c] != s.name));
+    let ycol = names.iter().position(|n| !tile.y_col.is_empty() && *n == tile.y_col).or_else(|| (0..names.len()).find(|c| *c != xname && !nums.contains(c))).or_else(|| (0..names.len()).find(|c| *c != xname && names[*c] != s.name));
     let Some(ycol) = ycol else {
         p.text(r.center(), Align2::CENTER_CENTER, t("Нужны две колонки подписей и число", "Needs two label columns and a number"), FontId::proportional(11.0), vis.weak_text_color());
         return;

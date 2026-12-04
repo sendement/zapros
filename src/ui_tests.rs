@@ -5068,9 +5068,38 @@ fn dashboard_tiles() {
     let free = h.state().tab().id.clone();
     h.state_mut().ask_close_tabs(0, vec![free.clone()]);
     assert!(h.state().close_ask.is_none() && h.state().find_tab(&free).is_none());
+    // A pie of one row: its columns compared.
+    h.state_mut().new_tab(Some("shares".into()), "select 10 as web, 30 as shop, 60 as phone, 'x' as note".into(), Some("lite".into()));
+    let shares = h.state().tab().id.clone();
+    h.state_mut().open_dash(&dash);
+    let pie = h.state_mut().dashes.get(&dash).unwrap().add(Tile { w: 4, h: 4, chart: Chart::Pie, source: Source { tab: shares, cell: None }, ..Default::default() });
+    let _ = crate::dash::save(&h.state().dashes.open[&dash]);
+    let pk = crate::dash::key(&dash, pie);
+    for _ in 0..200 {
+        h.step();
+        if h.state().rt.get(&pk).is_some_and(|r| r.run.is_none() && !r.results.is_empty()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let st = h.state();
+        let v = st.rt[&pk].results.last().unwrap();
+        let t = st.dashes.open[&dash].tile(pie).unwrap();
+        let parts = crate::dash_ui::pie_parts(t, v);
+        assert_eq!(parts, vec![("phone".to_string(), 60.0), ("shop".to_string(), 30.0), ("web".to_string(), 10.0)]);
+    }
+    // Its settings: slices and their columns.
+    h.state_mut().dash_ui.win = Some(pie);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_label("по колонкам").is_some() && h.query_by_label("Колонки-доли").is_some());
+    shot(&mut h, "dash-pie-columns");
+    h.state_mut().dash_ui.win = None;
     // Saved and loaded again.
     h.step();
     let back = crate::dash::load(&dash).unwrap();
-    assert_eq!(back.tiles.len(), 8);
+    assert_eq!(back.tiles.len(), 9);
     assert_eq!(back.tile(tiles[1]).unwrap().chart, Chart::Donut);
 }
