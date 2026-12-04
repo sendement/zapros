@@ -433,6 +433,45 @@ non-zero number, a non-empty string / list / dictionary; `null` is false.
   goes on with the next pass; `stop` ends the run there. It holds from where
   it's written to the end of the script (or the next `@on error`).
 
+### Functions: `@fun`
+
+A function of the script's own, made of directives:
+
+```sql
+-- @fun part(t, n = 1)                 -- parameters; a default from the first one with it on
+--   @if n < 10
+--     @return t + '_0' + n
+--   @end if
+--   @return t + '_' + n                -- @ret is the same; a bare @return gives null
+-- @end fun                             -- @end function, a bare @end too
+
+-- @print(part('calls', 7))             -- calls_07
+-- @print(part('calls'))                -- calls_01: n's default
+-- @for i in 1..3
+select count(*) from &{part('events', i)};
+-- @end for
+```
+
+- **In a pipe.** `x | f` is `f(x)`, `x | f(b)` is `f(x, b)`: any name
+  after `|` that isn't a pipe of its own is a function (`ls | map
+  twice(it)`, `@s |= tidy`).
+- **Directives only.** Its body holds directives: `@set`, `@if`, `@for`,
+  `@print`… and queries as values (`(select …)`, `= query … @end query`);
+  a SQL statement in it is a mistake shown before the run.
+- **Its variables.** Its parameters and what it sets are its own and gone
+  after the call; the script's variables are seen as they are at the call
+  (setting one inside sets the function's own copy).
+- **Where.** On the top level only (not inside a loop or another `@fun`),
+  one per name; known from the run's start, so called above where it
+  stands. A notebook's cells share their functions as they share
+  variables.
+- **Names.** Not a built-in function's (`len`, `upper`…), a pipe's (`map`,
+  `join`, `add`…) or a directive's word.
+- **Calling itself** goes up to 100 calls deep; past that it's taken for
+  endless and stopped.
+- A mistake inside says where: `part(), line 4: "x" has no value`, at the
+  calling line.
+
 ## 9. Running it
 
 - **Read through first.** The whole script's directives are parsed before
@@ -460,7 +499,7 @@ non-zero number, a non-empty string / list / dictionary; `null` is false.
 ```
 directive  = "@" ( set | assign | for | while | if | elif | "else" | match
                  | case | "default" | end | "break" | "continue"
-                 | print | pause | onerror ) [ "--" comment ]
+                 | print | pause | onerror | fun | return ) [ "--" comment ]
 if         = "if" expr
 elif       = ("elif" | "else" "if") expr
 match      = "match" expr
@@ -473,10 +512,13 @@ source     = range | expr
 range      = expr ".." expr [ pipe ] [ "step" [ number ] [ unit ] ]
 unit       = "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year"
 while      = "while" expr
-end        = "end" [ "for" | "while" | "if" | "match" ]
+end        = "end" [ "for" | "while" | "if" | "match" | "query" | "fun" ]
 print      = "print" "(" [ expr { "," expr } ] ")"
 pause      = "pause" duration                 (10s, 500ms, 2m)
 onerror    = "on" "error" ( "stop" | "continue" )
+fun        = ("fun" | "function") name [ "(" [ param { "," param } ] ")" ]   (then directives, then "@end" [ "fun" ])
+param      = name [ "=" expr ]
+return     = ("return" | "ret") [ expr ]
 
 expr       = or
 or         = and { "or" and }
@@ -492,6 +534,7 @@ conv       = "number" | "string" [ format ] | "list" | "date" [ format ]
            | "map" fn | "filter" fn | "sort" [ "by" fn ] [ "desc" | "asc" ]
            | "reverse" | "unique" | "join" [ arg ] | "range" [ number ] unit
            | "sql" [ "text" | "rows" ]
+           | name [ "(" args ")" ]              (a @fun, the value first)
 arg        = expr                              (a "|" ends it, unless in brackets)
 fn         = [ name "=>" ] arg                 (without a name: "it")
 post       = atom { "." name | "[" expr "]" | "(" args ")" }
@@ -523,7 +566,8 @@ In SQL text:
 - **Colours**: the `--` before a directive faint, its words by kind —
   loops (`@for`, `@while`, `@break`, `@continue`), conditions (`@if`,
   `@elif`, `@else`, `@match`, `@case`, `@default`), variables (`@set`,
-  `x = …`), the rest (`@print`, `@pause`, `@on error`); a bare `@end` in
+  `x = …`), the rest (`@print`, `@pause`, `@on error`); functions
+  (`@fun`, `@return`, the calls) in the functions' colour; a bare `@end` in
   its block's colour. Variables as parameters, strings, numbers and a
   query's SQL as usual; `&x`, `&{…}`, `:{…}` in the SQL as parameters (in
   strings too). Each colour is set in Settings → Colours.

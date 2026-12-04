@@ -1012,7 +1012,11 @@ fn follow_links(ui: &mut egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str
         return;
     }
     let has_col = |t: &str, c: &str| cx.rels.iter().any(|r| r.name.eq_ignore_ascii_case(t) && r.cols.iter().any(|(n, _)| n.eq_ignore_ascii_case(c)));
+    // A call of the script's own @fun (f(…), x | f): where it's made.
+    let called = text[word.end..].trim_start().starts_with('(') || text[..word.start].trim_end().ends_with('|');
+    let own_fun = if called && text.contains('@') { crate::script::fun_at(text, &text[word.clone()], cx.dialect).filter(|r| !r.contains(&word.start)) } else { None };
     let target = match &resolved {
+        _ if own_fun.is_some() => own_fun.map(crate::sql::follow::Target::Here),
         Some((t, map, a)) => crate::sql::follow::follow(t, *a, cx.dialect, &has_col).map(|x| match x.1 {
             crate::sql::follow::Target::Here(r) => crate::sql::follow::Target::Here(crate::sql::complete::back(map, r.start, false)..crate::sql::complete::back(map, r.end, true)),
             o => o,

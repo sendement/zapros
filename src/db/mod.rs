@@ -761,6 +761,9 @@ impl Worker {
         let w = Worker { tx, generation, cancel: cancel.clone(), busy: busy.clone(), stop: stop.clone(), server: server.clone(), gone: gone.clone(), current: current.clone(), dropped: dropped.clone(), queue: rx.clone() };
         std::thread::Builder::new()
             .name(format!("zapros-db-{}", spec.kind.name()))
+            // (A script's @fun may call itself: room for it, taken only
+            // as it's used.)
+            .stack_size(crate::script::STACK)
             .spawn(move || work(spec, password, rx, events, ctx, generation, Shared { cancel, busy, stop, server, gone, current, dropped, scopes }))
             .expect("thread");
         w

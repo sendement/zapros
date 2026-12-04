@@ -482,7 +482,13 @@ pub enum Conv {
     /// As SQL to put in with &: a query's own text (`text`), or a table of
     /// the rows (`rows`); by itself, the text unless the rows were read.
     Sql(Option<bool>),
+    /// A script's own function (@fun), the value its first argument:
+    /// `x | f` is `f(x)`, `x | f(b)` is `f(x, b)`.
+    Fun(String, Vec<Expr>),
 }
+
+/// The pipes of their own (`x | name`): any other name is a @fun.
+pub const PIPES: [&str; 23] = ["number", "num", "int", "string", "str", "text", "list", "date", "push", "append", "add", "pop", "remove", "map", "filter", "where", "sort", "reverse", "unique", "distinct", "join", "range", "sql"];
 
 impl Conv {
     /// One that reads a collection (not a value's kind).
@@ -917,7 +923,8 @@ impl P {
                 self.i += 1;
                 Conv::Range(n, u)
             }
-            other => return Err(format!("no \"| {other}\" (number, string, list, date, push, pop, remove, map, filter, sort, reverse, unique, join, range)")),
+            // A script's own function: x | f, x | f(b).
+            other => Conv::Fun(other.to_string(), if self.eat_op("(") { self.items(")")? } else { Vec::new() }),
         })
     }
 
@@ -1165,6 +1172,19 @@ pub enum Node {
     Print { line: usize, args: Vec<Expr> },
     Pause(usize, Duration),
     OnError(bool),
+    /// `@fun name(a, b = 1)` … `@end fun`: known from the run's start.
+    Fun(std::sync::Arc<Fun>),
+    Return { line: usize, value: Option<Expr> },
+}
+
+/// A script's own function: its parameters (with their defaults) and
+/// directives.
+#[derive(Debug, PartialEq)]
+pub struct Fun {
+    pub line: usize,
+    pub name: String,
+    pub params: Vec<(String, Option<Expr>)>,
+    pub body: Vec<Node>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1186,10 +1206,18 @@ enum Line {
     Match(Expr),
     Case(Case),
     Default,
+    Fun(String, Vec<(String, Option<Expr>)>),
     End(Option<&'static str>),
 }
 
-const WORDS: [&str; 18] = ["set", "var", "for", "while", "if", "elif", "else", "match", "case", "default", "end", "break", "continue", "print", "pause", "on", "echo", "endfor"];
+const WORDS: [&str; 22] = ["set", "var", "for", "while", "if", "elif", "else", "match", "case", "default", "end", "break", "continue", "print", "pause", "on", "echo", "endfor", "fun", "function", "return", "ret"];
+
+/// After a directive's first word: an assignment (`@fun = 1` is a
+/// variable named so, not a function).
+fn assigns(after: &str) -> bool {
+    let a = after.trim_start();
+    ["=", "+=", "-=", "*=", "/=", "|=", "++", "--"].iter().any(|o| a.starts_with(o)) && !a.starts_with("==")
+}
 
 /// The directive in a comment's text (`-- @…`), if it is one: its text
 /// after the "@" (the trailing " -- comment" cut).
@@ -1326,6 +1354,7 @@ fn kind_of(word: &str) -> Paint {
         "if" | "elif" | "else" | "match" | "case" | "default" => Paint::Cond,
         "set" | "var" => Paint::Var,
         "print" | "echo" | "pause" | "on" => Paint::Misc,
+        "fun" | "function" | "return" | "ret" => Paint::Func,
         _ => Paint::Var,
     }
 }
@@ -1361,9 +1390,10 @@ pub fn paint(comment: &str, open: &mut Vec<Paint>) -> Option<Vec<(Range<usize>, 
                 "for" | "while" => Paint::Loop,
                 "if" | "match" => Paint::Cond,
                 "query" => Paint::Var,
+                "fun" | "function" => Paint::Func,
                 _ => top.unwrap_or(Paint::Misc),
             };
-            if matches!(next.as_str(), "for" | "while" | "if" | "match" | "query") {
+            if matches!(next.as_str(), "for" | "while" | "if" | "match" | "query" | "fun" | "function") {
                 take_next(&mut head_end);
             }
         }
@@ -1374,6 +1404,7 @@ pub fn paint(comment: &str, open: &mut Vec<Paint>) -> Option<Vec<(Range<usize>, 
         "on" if next == "error" => take_next(&mut head_end),
         "for" | "while" => open.push(Paint::Loop),
         "if" | "match" => open.push(Paint::Cond),
+        "fun" | "function" if !assigns(&body[word.len()..]) => open.push(Paint::Func),
         _ if opens_query(body) => open.push(Paint::Var),
         _ => {}
     }
@@ -1427,8 +1458,8 @@ pub fn paint(comment: &str, open: &mut Vec<Paint>) -> Option<Vec<(Range<usize>, 
             let call = s[i..rest_end].trim_start().starts_with('(');
             let p = if prev_pipe {
                 fmt_next = matches!(w.as_str(), "date" | "string" | "str" | "text");
-                kind
-            } else if call && FUNCTIONS.contains(&w.as_str()) {
+                if PIPES.contains(&w.as_str()) { kind } else { Paint::Func }
+            } else if call && (FUNCTIONS.contains(&w.as_str()) || !matches!(w.as_str(), "in" | "step" | "and" | "or" | "not" | "true" | "false" | "null" | "at" | "by" | "desc" | "asc" | "query" | "as" | "text")) {
                 Paint::Func
             } else if matches!(w.as_str(), "query" | "as" | "text") && opens_query(body) {
                 // (`= query [as text]`: the directive's words.)
@@ -1510,6 +1541,7 @@ pub fn shape(comment: &str) -> Option<Shape> {
     let word: String = body.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>().to_ascii_lowercase();
     Some(match word.as_str() {
         "for" | "while" | "if" | "match" => Shape::Open,
+        "fun" | "function" if !assigns(&body[word.len()..]) => Shape::Open,
         _ if opens_query(body) => Shape::Open,
         "elif" | "else" | "case" | "default" => Shape::Mid,
         "end" | "endfor" => Shape::Close,
@@ -1544,6 +1576,11 @@ pub fn var_names(text: &str, d: Dialect) -> Vec<String> {
         let low = first.to_ascii_lowercase();
         let names: Vec<&str> = match low.as_str() {
             "set" | "var" => words.get(1).into_iter().copied().collect(),
+            // A function's parameters (before their defaults).
+            "fun" | "function" => s.find('(').map_or(Vec::new(), |k| {
+                let inner = &s[k + 1..s.rfind(')').filter(|&e| e > k).unwrap_or(s.len())];
+                inner.split(',').filter_map(|p| p.split('=').next().map(str::trim)).filter(|w| !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_')).collect()
+            }),
             "for" => {
                 let low = s.to_ascii_lowercase();
                 let before_in = [low.find(" in "), low.find(" as ")].into_iter().flatten().min().unwrap_or(s.len());
@@ -1559,6 +1596,35 @@ pub fn var_names(text: &str, d: Dialect) -> Vec<String> {
         }
     }
     out
+}
+
+/// The script's own functions (@fun): (name, its parameters as written),
+/// for hints.
+pub fn fun_names(text: &str, d: Dialect) -> Vec<(String, String)> {
+    directives(text, d)
+        .into_iter()
+        .filter_map(|(_, s)| match read_line(&s, 0) {
+            Ok(Line::Fun(name, _)) => {
+                let params = s.find('(').map_or(String::new(), |k| s[k..].trim().to_string());
+                Some((name, params))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where the script's @fun `name` is named (its name on its line).
+pub fn fun_at(text: &str, name: &str, d: Dialect) -> Option<Range<usize>> {
+    directives(text, d).into_iter().find_map(|(r, s)| match read_line(&s, 0) {
+        Ok(Line::Fun(n, _)) if n.eq_ignore_ascii_case(name) => {
+            let c = &text[r.clone()];
+            let at = c.find('@')?;
+            let after = at + 1 + c[at + 1..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))?;
+            let k = after + c[after..].to_ascii_lowercase().find(&name.to_ascii_lowercase())?;
+            Some(r.start + k..r.start + k + name.len())
+        }
+        _ => None,
+    })
 }
 
 /// Where `&x`, `&{…}` and `:{…}` stand in a script's SQL (not in
@@ -1761,6 +1827,35 @@ fn read_line(src: &str, line: usize) -> Result<Line, String> {
             }
         }
         "default" => Line::Default,
+        "fun" | "function" if !assigns(&src.trim_start()[word.len()..]) => {
+            let name = p.name()?.to_ascii_lowercase();
+            if FUNCTIONS.contains(&name.as_str()) || WORDS.contains(&name.as_str()) || PIPES.contains(&name.as_str()) || ["it", "true", "false", "null"].contains(&name.as_str()) {
+                return Err(format!("\"{name}\" is taken (a built-in function, pipe or word): another name"));
+            }
+            let mut params: Vec<(String, Option<Expr>)> = Vec::new();
+            if p.eat_op("(") && !p.eat_op(")") {
+                loop {
+                    let n = p.name()?.to_ascii_lowercase();
+                    if params.iter().any(|(o, _)| *o == n) {
+                        return Err(format!("\"{n}\" twice among the parameters"));
+                    }
+                    let def = if p.eat_op("=") { Some(p.expr()?) } else { None };
+                    if def.is_none() && params.last().is_some_and(|(_, d)| d.is_some()) {
+                        return Err(format!("\"{n}\" without a default after one with it"));
+                    }
+                    params.push((n, def));
+                    if p.eat_op(")") {
+                        break;
+                    }
+                    p.want_op(",")?;
+                }
+            }
+            Line::Fun(name, params)
+        }
+        "return" | "ret" if !assigns(&src.trim_start()[word.len()..]) => {
+            let value = if p.peek().is_none() { None } else { Some(p.list_or_expr()?) };
+            Line::Node(Node::Return { line, value })
+        }
         "end" | "endfor" => {
             let what = if low == "endfor" {
                 Some("for")
@@ -1768,7 +1863,8 @@ fn read_line(src: &str, line: usize) -> Result<Line, String> {
                 match p.peek() {
                     Some(T::Name(w)) => {
                         let w = w.to_ascii_lowercase();
-                        let k = ["for", "while", "if", "match", "query"].into_iter().find(|k| *k == w).ok_or(format!("\"@end {w}\": for, while, if, match or query"))?;
+                        let w = if w == "function" { "fun".to_string() } else { w };
+                        let k = ["for", "while", "if", "match", "query", "fun"].into_iter().find(|k| *k == w).ok_or(format!("\"@end {w}\": for, while, if, match, query or fun"))?;
                         p.i += 1;
                         Some(k)
                     }
@@ -1872,6 +1968,7 @@ enum Open {
     If { line: usize, arms: Vec<(Expr, Vec<Node>)>, cond: Option<Expr> },
     Match { line: usize, subject: Expr, cases: Vec<(Case, Vec<Node>)>, case: Option<Case>, default: bool },
     Query { line: usize, name: String, op: &'static str, rest: Option<Expr>, text: bool },
+    Fun { line: usize, name: String, params: Vec<(String, Option<Expr>)> },
 }
 
 impl Open {
@@ -1882,12 +1979,13 @@ impl Open {
             Open::If { .. } => "if",
             Open::Match { .. } => "match",
             Open::Query { .. } => "query",
+            Open::Fun { .. } => "fun",
         }
     }
 
     fn line(&self) -> usize {
         match self {
-            Open::For { line, .. } | Open::While { line, .. } | Open::If { line, .. } | Open::Match { line, .. } | Open::Query { line, .. } => *line,
+            Open::For { line, .. } | Open::While { line, .. } | Open::If { line, .. } | Open::Match { line, .. } | Open::Query { line, .. } | Open::Fun { line, .. } => *line,
         }
     }
 }
@@ -1903,6 +2001,8 @@ pub struct Mistake {
 /// `base`: where `text` starts in the editor's text (`full`).
 pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool) -> Result<Program, Mistake> {
     let found = directives(text, d);
+    // The functions so far: (name, line).
+    let mut funs: Vec<(String, usize)> = Vec::new();
     // Each level: (the open block, nodes so far).
     let mut stack: Vec<(Option<Open>, Vec<Node>)> = vec![(None, Vec::new())];
     let mut from = 0;
@@ -1928,7 +2028,18 @@ pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool)
             return Err(wrong(format!("@{src}: only SQL goes between \"= query\" (line {ql}) and its @end query")));
         }
         match read {
+            Line::Node(Node::Return { .. }) if !stack.iter().any(|(o, _)| matches!(o, Some(Open::Fun { .. }))) => {
+                return Err(wrong("@return outside @fun".into()));
+            }
             Line::Node(n) => stack.last_mut().unwrap().1.push(n),
+            Line::Fun(..) if stack.len() > 1 => return Err(wrong("@fun goes on the top level (not inside a block or another @fun)".into())),
+            Line::Fun(name, params) => {
+                if let Some((_, l)) = funs.iter().find(|(n, _)| *n == name) {
+                    return Err(wrong(format!("a second @fun {name} (the first on line {l})")));
+                }
+                funs.push((name.clone(), line));
+                stack.push((Some(Open::Fun { line, name, params }), Vec::new()));
+            }
             Line::Query { name, op, rest, text } => stack.push((Some(Open::Query { line, name, op, rest, text }), Vec::new())),
             Line::For(names, source) => stack.push((Some(Open::For { line, names, source }), Vec::new())),
             Line::While(cond) => stack.push((Some(Open::While { line, cond }), Vec::new())),
@@ -2016,6 +2127,12 @@ pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool)
                         };
                         Node::Query { line, name, op, sql, rest, text }
                     }
+                    Open::Fun { line, name, params } => {
+                        if let Some(st) = first_sql(&body) {
+                            return Err(Mistake { line: line_of(full, st.at), msg: format!("only directives go inside @fun {name} (line {line}): SQL here — a query as a value, (select …), goes") });
+                        }
+                        Node::Fun(std::sync::Arc::new(Fun { line, name, params, body }))
+                    }
                 };
                 stack.last_mut().unwrap().1.push(node);
             }
@@ -2028,6 +2145,17 @@ pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool)
         return Err(Mistake { line: open.line(), msg: format!("@{} isn't closed with @end", open.word()) });
     }
     Ok(Program { nodes: stack.pop().unwrap().1 })
+}
+
+/// The first SQL statement among the nodes (not a query's own block).
+fn first_sql(nodes: &[Node]) -> Option<&Stmt> {
+    nodes.iter().find_map(|n| match n {
+        Node::Sql(st) => Some(st),
+        Node::For { body, .. } | Node::While { body, .. } => first_sql(body),
+        Node::If { arms, other, .. } => arms.iter().find_map(|(_, b)| first_sql(b)).or_else(|| first_sql(other)),
+        Node::Match { cases, other, .. } => cases.iter().find_map(|(_, b)| first_sql(b)).or_else(|| first_sql(other)),
+        _ => None,
+    })
 }
 
 impl Program {
@@ -2049,6 +2177,10 @@ impl Program {
                     Node::Match { cases, other, .. } => {
                         cases.iter().for_each(|(_, b)| walk(b, out));
                         walk(other, out);
+                    }
+                    Node::Fun(f) => {
+                        out.extend(f.params.iter().map(|(n, _)| n.clone()));
+                        walk(&f.body, out);
                     }
                     _ => {}
                 }
@@ -2079,6 +2211,11 @@ impl Program {
                             walk(b, out);
                         }
                         walk(other, out);
+                    }
+                    Node::Fun(f) => {
+                        if let Some(f) = std::sync::Arc::get_mut(f) {
+                            walk(&mut f.body, out);
+                        }
                     }
                     _ => {}
                 }
@@ -2122,6 +2259,10 @@ pub trait Host {
 pub struct Vars {
     pub globals: HashMap<String, Value>,
     loops: Vec<(String, Value)>,
+    /// The script's own functions (a notebook's cells share them).
+    pub funs: HashMap<String, std::sync::Arc<Fun>>,
+    /// Calls of them gone into (each other, itself).
+    depth: usize,
 }
 
 impl Vars {
@@ -2153,6 +2294,57 @@ enum Flow {
     Break,
     Continue,
     Stop(End),
+    /// @return: a function's value.
+    Return(Value),
+}
+
+/// Calls of @fun inside each other past which it's taken for endless.
+const DEEPEST: usize = 100;
+
+/// The stack of a thread that runs scripts (DEEPEST calls fit in it).
+pub const STACK: usize = 64 << 20;
+
+/// A @fun called: its parameters given (or their defaults), its
+/// directives run with them. Its own variables stay its own; the
+/// script's are seen (as they were at the call).
+fn call_fun(f: &Fun, args: Vec<Value>, vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value, String> {
+    let name = &f.name;
+    if vars.depth >= DEEPEST {
+        return Err(format!("{name}(): calls {DEEPEST} deep — endless?"));
+    }
+    if args.len() > f.params.len() {
+        return Err(format!("{name}() takes {} arguments, given {}", f.params.len(), args.len()));
+    }
+    let mut local = Vars { globals: vars.globals.clone(), loops: Vec::new(), funs: vars.funs.clone(), depth: vars.depth + 1 };
+    let mut args = args.into_iter();
+    for (p, def) in &f.params {
+        let v = match (args.next(), def) {
+            (Some(v), _) => v,
+            (None, Some(e)) => eval(e, &local, d, host)?,
+            (None, None) => return Err(format!("{name}(): no value for \"{p}\"")),
+        };
+        local.loops.push((p.clone(), v));
+    }
+    let mut r = Run { host, d, go_on: false, idle: 0, last: Vec::new() };
+    match r.block(&f.body, &mut local) {
+        Ok(Flow::Return(v)) => Ok(v),
+        Ok(Flow::Next) => Ok(Value::Null),
+        Ok(Flow::Break | Flow::Continue) => Err(format!("{name}(): @break / @continue outside a loop")),
+        Ok(Flow::Stop(_)) => Err("stopped".into()),
+        Err(m) => Err(format!("{name}(), line {}: {}", m.line, m.msg)),
+    }
+}
+
+/// `x | f`, `x | f(b)`: the @fun with `x` first.
+fn pipe_fun(name: &str, x: Value, rest: &[Expr], vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value, String> {
+    let Some(f) = vars.funs.get(name).cloned() else {
+        return Err(format!("no \"| {name}\": neither a pipe (number, string, list, date, push, pop, remove, map, filter, sort, reverse, unique, join, range, sql) nor a @fun"));
+    };
+    let mut args = vec![x];
+    for e in rest {
+        args.push(eval(e, vars, d, host)?);
+    }
+    call_fun(&f, args, vars, d, host)
 }
 
 /// Passes without any SQL before a loop's taken for runaway.
@@ -2170,6 +2362,12 @@ struct Run<'h> {
 pub fn run(prog: &Program, vars: &mut Vars, d: Dialect, go_on: bool, host: &mut dyn Host) -> Result<End, Mistake> {
     let mut last = Vec::new();
     last_steps(&prog.nodes, &mut last);
+    // Its functions known from the start (called above where they stand).
+    for n in &prog.nodes {
+        if let Node::Fun(f) = n {
+            vars.funs.insert(f.name.clone(), f.clone());
+        }
+    }
     let mut r = Run { host, d, go_on, idle: 0, last };
     match r.block(&prog.nodes, vars)? {
         Flow::Stop(e) => Ok(e),
@@ -2278,6 +2476,14 @@ impl Run<'_> {
                 };
                 self.assign(vars, name, op, v, *line)?;
             }
+            Node::Fun(_) => {}
+            Node::Return { line, value } => {
+                let v = match value {
+                    Some(e) => self.eval(e, vars, *line)?,
+                    None => Value::Null,
+                };
+                return Ok(Flow::Return(v));
+            }
             Node::Print { line, args } => {
                 let mut s = String::new();
                 for a in args {
@@ -2382,7 +2588,7 @@ impl Run<'_> {
         match self.block(body, vars)? {
             Flow::Next | Flow::Continue => Ok(None),
             Flow::Break => Ok(Some(Flow::Next)),
-            f @ Flow::Stop(_) => Ok(Some(f)),
+            f @ (Flow::Stop(_) | Flow::Return(_)) => Ok(Some(f)),
         }
     }
 
@@ -2772,6 +2978,9 @@ fn eval(e: &Expr, vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value,
         }
         Expr::Call(f, args) => {
             let a: Vec<Value> = args.iter().map(|x| eval(x, vars, d, host)).collect::<Result<_, _>>()?;
+            if let Some(fun) = vars.funs.get(f).cloned() {
+                return call_fun(&fun, a, vars, d, host);
+            }
             match (f.as_str(), a.as_slice()) {
                 ("len", [v]) => Value::Int(match v {
                     Value::List(l) => l.len(),
@@ -2783,7 +2992,7 @@ fn eval(e: &Expr, vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value,
                 ("lower", [v]) => Value::Str(v.text()?.to_lowercase()),
                 ("keys", [Value::Dict(x)]) => Value::List(x.iter().map(|(k, _)| Value::Str(k.clone())).collect()),
                 ("values", [Value::Dict(x)]) => Value::List(x.iter().map(|(_, v)| v.clone()).collect()),
-                _ => return Err(format!("no function {f}({} arguments): len, upper, lower, keys, values", a.len())),
+                _ => return Err(format!("no function {f}({} arguments): len, upper, lower, keys, values, or a @fun", a.len())),
             }
         }
         Expr::Unary(op, x) => {
@@ -2805,6 +3014,7 @@ fn eval(e: &Expr, vars: &Vars, d: Dialect, host: &mut dyn Host) -> Result<Value,
             op => binary(op, eval(a, vars, d, host)?, eval(b, vars, d, host)?)?,
         },
         Expr::Pipe(x, Conv::Sql(mode)) => sql_of(x, *mode, vars, d, host)?,
+        Expr::Pipe(x, Conv::Fun(n, rest)) => pipe_fun(n, eval(x, vars, d, host)?, rest, vars, d, host)?,
         Expr::Pipe(x, c) if c.on_items() => on_items(eval(x, vars, d, host)?, c, vars, d, host)?,
         Expr::Pipe(x, c) => convert(eval(x, vars, d, host)?, c)?,
         Expr::Range(s) => {
@@ -2924,6 +3134,7 @@ fn on_items(v: Value, c: &Conv, vars: &Vars, d: Dialect, host: &mut dyn Host) ->
         if k < 0 || k > n || (!end && k == n) { Err(format!("no place {i}: {n} items")) } else { Ok(k as usize) }
     };
     Ok(match (v, c) {
+        (v, Conv::Fun(n, rest)) => pipe_fun(n, v, rest, vars, d, host)?,
         (v, c) if !c.on_items() => convert(v, c)?,
         (Value::Null, Conv::Push(..)) => return on_items(Value::List(Vec::new()), c, vars, d, host),
         (Value::Null, _) => Value::Null,
@@ -3147,11 +3358,21 @@ impl Host for NoHost {
 pub fn static_vars(text: &str, upto: usize, d: Dialect) -> Vars {
     let mut vars = Vars::default();
     let found = directives(text, d);
+    // Inside a @fun: its blocks open (its own variables aren't the script's).
+    let mut in_fun = 0usize;
     for (i, (r, src)) in found.iter().enumerate() {
         if r.start >= upto {
             break;
         }
         let Ok(line) = read_line(src, 0) else { continue };
+        if in_fun > 0 || matches!(line, Line::Fun(..)) {
+            match line {
+                Line::End(_) => in_fun -= 1,
+                Line::Fun(..) | Line::For(..) | Line::While(_) | Line::If(_) | Line::Match(_) | Line::Query { .. } => in_fun += 1,
+                _ => {}
+            }
+            continue;
+        }
         let ev = |e: &Expr, vars: &Vars| eval(e, vars, d, &mut NoHost).ok();
         match line {
             // A query's block: its text (not run here), so `&{x | sql}`
@@ -3499,6 +3720,95 @@ mod tests {
     fn go(src: &str, host: &mut Fake) -> Result<End, Mistake> {
         let p = prog(src)?;
         run(&p, &mut Vars::default(), Dialect::ClickHouse, false, host)
+    }
+
+    #[test]
+    fn functions() {
+        // Called above where it stands; defaults; locals stay its own;
+        // the script's variables seen; in pipes; recursion; in SQL.
+        let mut h = Fake::default();
+        let src = "-- @set base = 100
+-- @print(part('calls', 7), ' ', part('calls'))
+-- @set ls = [1, 2, 3] | map twice(it)
+-- @print(ls, ' ', 5 | twice, ' ', 5 | plus(base), ' ', fact(5))
+-- @print(tmp)
+select * from &{part('t', 2)};
+-- @fun part(t, n = 1)
+--   @set tmp = 'local'
+--   @if n < 10
+--     @return t + '_0' + n
+--   @end if
+--   @return t + '_' + n
+-- @end fun
+-- @fun twice(x)
+--   @ret x * 2
+-- @end fun
+-- @fun plus(a, b)
+--   @return a + b + base
+-- @end function
+-- @fun fact(n)
+--   @if n <= 1
+--     @return 1
+--   @end if
+--   @return n * fact(n - 1)
+-- @end fun";
+        let e = go(src, &mut h);
+        assert!(matches!(&e, Err(m) if m.msg.contains("tmp")), "{e:?}");
+        assert_eq!(h.log, ["> calls_07 calls_01", "> [2, 4, 6] 10 205 120"]);
+        let src2 = src.replace("-- @print(tmp)\n", "");
+        let mut h = Fake::default();
+        assert_eq!(go(&src2, &mut h), Ok(End::Done));
+        assert_eq!(h.log.last().unwrap(), "select * from t_02");
+        // No @return: null. |= with a function.
+        let mut h = Fake::default();
+        let src = "-- @fun nothing()\n-- @end fun\n-- @fun up(s)\n-- @return upper(s)\n-- @end fun\n-- @set s = 'ab'\n-- @s |= up\n-- @print(nothing(), ' ', s)";
+        assert_eq!(go(src, &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["> null AB"]);
+        // Mistakes: where they are and what.
+        let bad = |src: &str| go(src, &mut Fake::default()).unwrap_err();
+        assert!(bad("-- @fun f(a)\nselect 1;\n-- @end fun").msg.contains("only directives"));
+        assert_eq!(bad("-- @fun f(a)\nselect 1;\n-- @end fun").line, 2);
+        assert!(bad("-- @return 1").msg.contains("outside @fun"));
+        assert!(bad("-- @for i in 1..2\n-- @fun f()\n-- @end fun\n-- @end for").msg.contains("top level"));
+        assert!(bad("-- @fun f()\n-- @end fun\n-- @fun f()\n-- @end fun").msg.contains("second @fun f"));
+        assert!(bad("-- @fun len(x)\n-- @end fun").msg.contains("taken"));
+        assert!(bad("-- @fun f(a = 1, b)\n-- @end fun").msg.contains("default"));
+        let m = bad("-- @fun f(a, b)\n-- @return a + b\n-- @end fun\n-- @print(f(1))");
+        assert!(m.msg.contains("no value for \"b\""), "{m:?}");
+        let m = bad("-- @fun f(a)\n-- @return a + nope\n-- @end fun\n-- @print(1 | f)");
+        assert!(m.msg.contains("f(), line 2") && m.line == 4, "{m:?}");
+        // (On a thread like the sessions', as deep as it lets go.)
+        let deep = std::thread::Builder::new().stack_size(STACK).spawn(|| {
+            let mut h = Fake::default();
+            let ok = go("-- @fun f(n)\n-- @if n >= 99\n-- @return n\n-- @end if\n-- @return f(n + 1)\n-- @end fun\n-- @print(f(0))", &mut h);
+            let endless = go("-- @fun f(n)\n-- @return f(n + 1)\n-- @end fun\n-- @print(f(1))", &mut Fake::default()).unwrap_err();
+            (ok, h.log, endless.msg)
+        });
+        let (ok, log, endless) = deep.unwrap().join().unwrap();
+        assert_eq!((ok, log), (Ok(End::Done), vec!["> 99".to_string()]));
+        assert!(endless.contains("deep"), "{endless}");
+        assert!(bad("-- @print(1 | nofun)").msg.contains("nor a @fun"));
+        // A variable named so stays one.
+        let mut h = Fake::default();
+        assert_eq!(go("-- @fun = 3\n-- @ret = fun + 1\n-- @print(ret)", &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["> 4"]);
+        // Shapes, colours, names for hints.
+        let show = |c: &str, open: &mut Vec<Paint>| paint(c, open).unwrap().into_iter().map(|(r, p)| format!("{}:{p:?}", &c[r])).collect::<Vec<_>>().join(" ");
+        assert_eq!(shape("-- @fun f(a)"), Some(Shape::Open));
+        assert_eq!(shape("-- @fun = 1"), Some(Shape::Plain));
+        assert_eq!(shape("-- @end fun"), Some(Shape::Close));
+        let mut open = Vec::new();
+        assert_eq!(show("-- @fun f(a, b = 1)", &mut open), "--:Mark @fun:Func f:Func (:Op a:Name ,:Op b:Name =:Op 1:Num ):Op");
+        assert_eq!(show("-- @return x | twice", &mut open), "--:Mark @return:Func x:Name |:Op twice:Func");
+        assert_eq!(show("-- @end", &mut open), "--:Mark @end:Func");
+        let text = "-- @fun part(t, n = 1)\n-- @set tmp = 1\n-- @end fun\n-- @set z = 2\nselect 1";
+        assert_eq!(fun_names(text, Dialect::ClickHouse), [("part".to_string(), "(t, n = 1)".to_string())]);
+        let names = var_names(text, Dialect::ClickHouse);
+        assert!(names.contains(&"t".to_string()) && names.contains(&"n".to_string()), "{names:?}");
+        assert_eq!(fun_at(text, "PART", Dialect::ClickHouse).map(|r| &text[r]), Some("part"));
+        assert_eq!(fun_at(text, "tmp", Dialect::ClickHouse), None);
+        let sv = static_vars(text, text.len(), Dialect::ClickHouse);
+        assert!(sv.get("tmp").is_none() && sv.get("z").is_some());
     }
 
     #[test]

@@ -1099,7 +1099,7 @@ fn join_guesses<'a>(look: impl Fn(&Ref) -> Option<&'a Relation>, refs: &[Ref], d
 /// A directive's words (docs/directives.md): (what's typed, the line
 /// laid in; "$0" the caret, "\n" a line of the block's own, `{i}` the
 /// line's indent), what it does.
-const DIRECTIVES: [(&str, &str, &str, &str); 19] = [
+const DIRECTIVES: [(&str, &str, &str, &str); 21] = [
     ("for", "for i in $0\n{i}-- @end for", "цикл: for i in 1..10 / список / (select …)", "loop: for i in 1..10 / a list / (select …)"),
     ("while", "while $0\n{i}-- @end while", "цикл, пока условие верно", "loop while the condition holds"),
     ("if", "if $0\n{i}-- @end if", "условие", "a condition"),
@@ -1119,6 +1119,8 @@ const DIRECTIVES: [(&str, &str, &str, &str); 19] = [
     ("on error stop", "on error stop", "ошибка запроса — стоп", "a statement's error: stop"),
     ("endfor", "endfor", "конец @for", "the end of @for"),
     ("echo", "echo $0", "то же, что @print", "the same as @print"),
+    ("fun", "fun $0()\n{i}-- @return \n{i}-- @end fun", "функция: @fun имя(a, b = 1) … @return … @end fun", "a function: @fun name(a, b = 1) … @return … @end fun"),
+    ("return", "return $0", "вернуть значение из @fun", "give a value back from @fun"),
 ];
 
 /// Hints in a script's directive (-- @…), or for its variables after & or
@@ -1162,6 +1164,7 @@ fn directive_hints(src: &str, at: usize, d: Dialect, forced: bool) -> Option<Hin
                         "while" => "while",
                         "if" => "if",
                         "match" => "match",
+                        "fun" | "function" => "fun",
                         _ => "query",
                     });
                 }
@@ -1209,8 +1212,12 @@ fn directive_hints(src: &str, at: usize, d: Dialect, forced: bool) -> Option<Hin
             op("join", "join $0", "в текст через ', ' или join '-'", "to text with ', ' or join '-'"),
             op("range", "range $0", "период даты по частям: 2026 | range month", "a date's period in parts: 2026 | range month"),
         ]);
+        // The script's own functions: x | f is f(x).
+        for (f, params) in crate::script::fun_names(src, d) {
+            items.push(Item { label: f.clone(), insert: f.clone(), kind: Kind::Function, detail: format!("@fun {f}{params}") });
+        }
     } else if first == "end" && words.len() == 1 {
-        items.extend(["for", "while", "if", "match"].map(|w| word(w, "", "")));
+        items.extend(["for", "while", "if", "match", "fun"].map(|w| word(w, "", "")));
     } else if first == "on" {
         if last == "on" {
             items.push(word("error", "", ""));
@@ -1238,6 +1245,9 @@ fn directive_hints(src: &str, at: usize, d: Dialect, forced: bool) -> Option<Hin
         }
         for f in crate::script::FUNCTIONS {
             items.push(Item { label: f.to_string(), insert: format!("{f}($0)"), kind: Kind::Function, detail: String::new() });
+        }
+        for (f, params) in crate::script::fun_names(src, d) {
+            items.push(Item { label: f.clone(), insert: format!("{f}($0)"), kind: Kind::Function, detail: format!("@fun {f}{params}") });
         }
         if words.iter().any(|w| w == "in") || matches!(first, "if" | "elif" | "while" | "case") {
             items.extend([word("step", "шаг диапазона: 1..10 step 2", "a range's step: 1..10 step 2"), word("and", "", ""), word("or", "", ""), word("not", "", ""), word("true", "", ""), word("false", "", ""), word("null", "", "")]);

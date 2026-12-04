@@ -1586,6 +1586,17 @@ ex: -- @set tables = (select name from system.tables where database = 'logs')
 ex: select * from logs.&tables[0] where d = :day;
 ex: -- @tables |= filter it != 'tmp' | sort
 
+@ @fun, @function, @return, @ret | * | k | directive
+title: @fun … @return … @end fun | @fun … @return … @end fun
+sig: -- @fun имя(a, b = 1) … -- @return значение … -- @end fun
+ru: Своя функция скрипта из директив (без SQL-инструкций; запросы как значения можно). Параметры и переменные внутри — свои, переменные скрипта видны. Вызов: имя(1, 2); в пайпе x | имя — то же, что имя(x), x | имя(b) — имя(x, b). Без @return даёт null.
+en: A function of the script's own, of directives (no SQL statements; queries as values are fine). Its parameters and variables are its own, the script's are seen. A call: name(1, 2); in a pipe x | name is name(x), x | name(b) is name(x, b). Without @return it gives null.
+ex: -- @fun part(t, n = 1)
+ex: --   @return t + '_' + n
+ex: -- @end fun
+ex: select count(*) from &{part('events', 7)};
+ex: -- @set parts = [1, 2] | map part('t', it)
+
 @ @print, @echo | * | k | directive
 title: @print | @print
 sig: -- @print(значение, …)

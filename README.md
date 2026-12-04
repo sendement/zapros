@@ -306,6 +306,10 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   `| join`, in place `@ls |= pop`);
   `@while` (a query in its condition: waiting for mutations), `@if` /
   `@elif` / `@else`, `@match` / `@case`, `@print`, `@pause`, `@on error`;
+  functions of the script's own, `@fun part(t, n = 1)` … `@return …` …
+  `@end fun` (directives only, their variables their own, defaults,
+  calling themselves), called `part('t', 7)` or in a pipe — `x | f` is
+  `f(x)`, `x | f(b)` is `f(x, b)`;
   a long query as plain SQL lines under `@var top = query` up to `@end
   query` (read only when its rows are wanted), put into a later query by
   `&{top | sql}` — its own text, or the rows a loop over it saw.

@@ -1821,6 +1821,23 @@ fn ctrl_click_in_the_code() {
 }
 
 #[test]
+fn ctrl_click_goes_to_a_scripts_function() {
+    let src = "-- @fun part(t)\n-- @return t + '_1'\n-- @end fun\nselect * from &{part('t')};\n";
+    let (mut h, _g) = harness("follow-fun", src, false);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    settle(&mut h);
+    focus_editor(&mut h, src.len() - 1);
+    // The call in the SQL → the @fun's name picked.
+    ctrl_click_text(&mut h, 3, 17);
+    h.step();
+    let id = h.state().tab().id.clone();
+    let cur = h.state().rt[&id].ed.cursor.unwrap();
+    let (a, b) = (cur.0.min(cur.1), cur.0.max(cur.1));
+    assert_eq!((a, &src[a..b]), (8, "part"));
+}
+
+#[test]
 fn ctrl_click_opens_a_function() {
     if std::env::var("ZAPROS_TEST_PG").is_err() {
         return;
