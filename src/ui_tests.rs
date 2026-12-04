@@ -1821,6 +1821,28 @@ fn ctrl_click_in_the_code() {
 }
 
 #[test]
+fn at_sign_starts_a_directive() {
+    let src = "-- @set x = 1\n    \nselect @x;\n";
+    let (mut h, _g) = harness("at-directive", src, false);
+    settle(&mut h);
+    // "@" on the empty (indented) line: "-- @" there.
+    focus_editor(&mut h, src.find("\nselect").unwrap());
+    for c in ["@", "p", "r", "i", "n", "t", " ", "x"] {
+        h.input_mut().events.push(egui::Event::Text(c.into()));
+        h.step();
+    }
+    settle(&mut h);
+    assert_eq!(h.state().tab().text, "-- @set x = 1\n    -- @print x\nselect @x;\n");
+    // Inside a line it's itself.
+    let at = h.state().tab().text.find("@x;").unwrap();
+    focus_editor(&mut h, at);
+    h.input_mut().events.push(egui::Event::Text("@".into()));
+    h.step();
+    settle(&mut h);
+    assert!(h.state().tab().text.ends_with("select @@x;\n"), "{:?}", h.state().tab().text);
+}
+
+#[test]
 fn ctrl_click_goes_to_a_scripts_function() {
     let src = "-- @fun part(t)\n-- @return t + '_1'\n-- @end fun\nselect * from &{part('t')};\n";
     let (mut h, _g) = harness("follow-fun", src, false);

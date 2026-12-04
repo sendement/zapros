@@ -1544,6 +1544,17 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                 if let egui::Event::Text(ev) = &i.events[k] {
                     let ev = ev.clone();
                     typed = Some(ev.clone());
+                    // "@" first on an empty line of a script: a directive, its
+                    // "-- " put before it (hidden off the caret's line, it's
+                    // easily left out).
+                    let (p0, s0) = new_sel.unwrap_or((p, s));
+                    if ev == "@" && p0 == s0 && text[line_start(text, p0)..p0].trim().is_empty() && text[p0..line_end(text, p0)].trim().is_empty() && crate::script::has_directives(text, cx.dialect) {
+                        text.insert_str(p0, "-- @");
+                        i.events.remove(k);
+                        new_sel = Some((p0 + 4, p0 + 4));
+                        out.changed = true;
+                        continue;
+                    }
                     if cx.settings.auto_pairs && ev.chars().count() == 1 {
                         let ch = ev.chars().next().unwrap();
                         let (p0, s0) = new_sel.unwrap_or((p, s));

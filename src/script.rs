@@ -2006,6 +2006,21 @@ pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool)
     // Each level: (the open block, nodes so far).
     let mut stack: Vec<(Option<Open>, Vec<Node>)> = vec![(None, Vec::new())];
     let mut from = 0;
+    // A line "@return x" left without its "--": where (it'd go to the database).
+    let bare = |a: usize, b: usize| -> Option<Mistake> {
+        let mut at = a;
+        for l in text[a..b].split_inclusive('\n') {
+            let t = l.trim();
+            if let Some(rest) = t.strip_prefix('@') {
+                let w: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>().to_ascii_lowercase();
+                if WORDS.contains(&w.as_str()) {
+                    return Some(Mistake { line: line_of(full, base + at), msg: format!("\"{t}\" without \"--\" before it isn't a directive (the database would get it): -- {t}") });
+                }
+            }
+            at += l.len();
+        }
+        None
+    };
     let sql_part = |stack: &mut Vec<(Option<Open>, Vec<Node>)>, a: usize, b: usize| {
         let part = &text[a..b];
         for r in crate::sql::split(part, d, blank_lines) {
@@ -2016,6 +2031,9 @@ pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool)
         }
     };
     for (r, src) in found {
+        if let Some(m) = bare(from, r.start) {
+            return Err(m);
+        }
         sql_part(&mut stack, from, r.start);
         from = r.end;
         let line = line_of(full, base + r.start);
@@ -2137,6 +2155,9 @@ pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool)
                 stack.last_mut().unwrap().1.push(node);
             }
         }
+    }
+    if let Some(m) = bare(from, text.len()) {
+        return Err(m);
     }
     sql_part(&mut stack, from, text.len());
     if stack.len() > 1 {
@@ -3720,6 +3741,22 @@ mod tests {
     fn go(src: &str, host: &mut Fake) -> Result<End, Mistake> {
         let p = prog(src)?;
         run(&p, &mut Vars::default(), Dialect::ClickHouse, false, host)
+    }
+
+    #[test]
+    fn a_directive_without_its_dashes() {
+        // (A notebook's cell as it was written: "@return" left bare.)
+        let src = "--@fun getOrder(p_id) \n    --@var order = 'SELECT * from SHOP.ORDERS o where o.ID = &p_id'\n    --@print(order)\n    @return order\n--@end fun\n\n-- @print(getOrder(0))\n\n";
+        let m = go(src, &mut Fake::default()).unwrap_err();
+        assert_eq!(m.line, 4);
+        assert!(m.msg.contains("\"@return order\" without \"--\"") && m.msg.contains("-- @return order"), "{m:?}");
+        let mut h = Fake::default();
+        assert_eq!(go(&src.replace("    @return order", "    --@return order"), &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["> SELECT * from SHOP.ORDERS o where o.ID = 0", "> SELECT * from SHOP.ORDERS o where o.ID = 0"]);
+        // Outside a @fun too; "@" in SQL otherwise is left be.
+        assert_eq!(go("-- @set x = 1\n@print(x)", &mut Fake::default()).unwrap_err().line, 2);
+        let mut h = Fake::default();
+        assert_eq!(go("-- @set x = 1\nselect a\n  from t\n where b @> c;", &mut h), Ok(End::Done));
     }
 
     #[test]

@@ -563,6 +563,11 @@ In SQL text:
 
 ## 12. In the editor
 
+- **`@` on an empty line** of a script that has directives becomes `-- @`
+  (the `-- ` is hidden off the caret's line, so it's easily left out). A
+  line `@return x` left without `--` is a mistake shown before the run: it
+  would go to the database as SQL.
+
 - **Colours**: the `--` before a directive faint, its words by kind —
   loops (`@for`, `@while`, `@break`, `@continue`), conditions (`@if`,
   `@elif`, `@else`, `@match`, `@case`, `@default`), variables (`@set`,
