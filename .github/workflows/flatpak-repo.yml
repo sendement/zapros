@@ -43,9 +43,18 @@ jobs:
       - name: Runtime and SDK
         run: |
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user -y --noninteractive flathub \
-            org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08 \
-            org.freedesktop.Sdk.Extension.rust-stable//25.08
+          # (Flathub's CDN has answered 503 to these runners for hours:
+          # tried again, after the first time without static deltas.)
+          for i in 1 2 3 4 5; do
+            extra=""
+            [ "$i" -gt 1 ] && extra="--no-static-deltas"
+            flatpak install --user -y --noninteractive $extra flathub \
+              org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08 \
+              org.freedesktop.Sdk.Extension.rust-stable//25.08 && break
+            [ "$i" -eq 5 ] && exit 1
+            echo "attempt $i failed; again in $((i * 30)) s"
+            sleep $((i * 30))
+          done
 
       - name: Signing key
         env:
