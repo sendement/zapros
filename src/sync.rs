@@ -48,7 +48,7 @@ pub struct Sync {
     /// The session as last written or read: what both sides started from.
     base: Session,
     rev: u64,
-    seen: Option<SystemTime>,
+    seen: Option<Stamp>,
     /// Every window's holds, as the file has them (ours put in on write).
     pub leases: BTreeMap<String, Lease>,
     /// Ours: tab → until.
@@ -65,6 +65,20 @@ pub struct Sync {
     pub conflicts: Vec<String>,
 }
 
+/// What tells one write of the file from another without reading it: its
+/// time, size and (Unix) inode, as every write puts a new file in place. (Its
+/// time alone: two writes in one tick of a coarse clock looked the same.)
+type Stamp = (SystemTime, u64, u64);
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(p).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((m.modified().ok()?, m.len(), ino))
+}
+
 fn same<T: Serialize>(a: &T, b: &T) -> bool {
     serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
 }
@@ -78,7 +92,7 @@ impl Sync {
     pub fn open(path: &Path) -> (Session, Sync) {
         let disk: OnDisk = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let session = if disk.session.workspaces.is_empty() { Session::default() } else { disk.session };
-        let seen = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let seen = stamp(path);
         let me = crate::db::new_id();
         let s = Sync {
             me,
@@ -111,7 +125,7 @@ impl Sync {
     /// Another window wrote since: true when the file's changed (cheap: its
     /// time only).
     pub fn changed(&self) -> bool {
-        std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() != self.seen
+        stamp(&self.path) != self.seen
     }
 
     /// Takes in what the other windows wrote since (if anything): merged
@@ -120,7 +134,7 @@ impl Sync {
         if !self.changed() {
             return false;
         }
-        self.seen = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        self.seen = stamp(&self.path);
         let Some(disk) = self.read() else { return false };
         self.leases = disk.leases;
         self.yield_taken();
@@ -163,7 +177,7 @@ impl Sync {
         self.rev = out.rev;
         self.base = ours.clone();
         self.leases = leases;
-        self.seen = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        self.seen = stamp(&self.path);
         Ok(())
     }
 
