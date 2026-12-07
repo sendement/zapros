@@ -163,7 +163,7 @@ Documents are written to {docs}.",
         title = tab.title,
         conns = if conns.is_empty() { "none".into() } else { conns.join("; ") },
         notes = tools::notes_index(),
-        index = if app.settings.ai_rag && embedder(&app.settings).is_some() { "There's an index to search by meaning (search_knowledge): the databases' tables, all tabs' and notebooks' code, files the user gave, your notes. Look there first when you don't know where something is.\n" } else { "" },
+        index = if app.settings.ai_rag && embedder(&app.settings).is_some() { "There's an index to search by meaning (search_knowledge): the databases' tables, all tabs' and notebooks' code, files and documents the user gave (rules, specs, instructions), your notes. When asked about anything of the user's — their rules or documents, where a query or table is, how they do something — call search_knowledge first; never say you don't know or have no notes without having searched.\n" } else { "" },
         // (Its database's tables as the hints know them, when not too many;
         // else the tools.)
         schema = match conn.as_deref().and_then(|c| tools::schema_brief(app, c, SCHEMA_BRIEF)) {

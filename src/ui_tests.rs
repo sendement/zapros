@@ -5785,3 +5785,102 @@ fn ai_index_gathered_searched_and_parts_taken_out() {
     crate::ai::rag::remove("file/регламент.txt");
     wait_index(&mut h, &|st| !st.parts.contains_key("file/регламент.txt"));
 }
+
+/// With a real embedding model (ZAPROS_TEST_EMBED=model) and, if given, a
+/// real chat model (ZAPROS_TEST_OLLAMA): the index searched in Russian by
+/// meaning, then the model asked where things are.
+#[test]
+fn ai_live_rag() {
+    use crate::ai::tools;
+    let Ok(embed) = std::env::var("ZAPROS_TEST_EMBED") else { return };
+    let chat = std::env::var("ZAPROS_TEST_OLLAMA").unwrap_or_else(|_| "none".into());
+    let (mut h, _g) = harness("ai-live-rag", "select 1;\n", false);
+    let docs = std::env::temp_dir().join(format!("zapros-ai-live-rag-{}", std::process::id()));
+    {
+        let app = h.state_mut();
+        app.settings.ai_providers = vec![crate::ai::Provider { id: "o".into(), name: "Ollama".into(), api: crate::ai::Api::Ollama, url: String::new(), model: chat.clone() }];
+        app.settings.ai_provider = "o".into();
+        app.settings.ai_embed_model = embed.clone();
+        app.settings.ai_rag = true;
+        app.settings.ai_docs = Some(docs.clone());
+        let conn = app.ws().conn.clone();
+        for (title, sql) in [
+            ("Отток", "-- клиенты, которые перестали покупать за последние 90 дней\nselect c.id, c.name, max(o.created) last_order\nfrom customers c join orders o on o.customer_id = c.id\ngroup by c.id, c.name\nhaving max(o.created) < date('now', '-90 day');"),
+            ("Выручка", "-- выручка по месяцам\nselect strftime('%Y-%m', created) month, sum(total) revenue from orders group by 1 order by 1;"),
+            ("Склад", "-- остатки товаров на складе ниже минимума\nselect sku, qty, min_qty from stock where qty < min_qty;"),
+            ("Миграция", "alter table customers add column phone text;\ncreate index customers_phone on customers(phone);"),
+        ] {
+            app.new_tab(Some(title.into()), sql.into(), conn.clone());
+        }
+    }
+    let d = dir("ai-live-rag-files");
+    let f = d.join("регламент закрытия месяца.md");
+    std::fs::write(&f, "# Регламент закрытия месяца\n\nДо 5 числа бухгалтерия сверяет платежи из банка с таблицей orders. Расхождения больше 100 рублей заносятся в журнал расхождений и передаются финансовому директору. Отчёт о выручке отправляется до 7 числа.").unwrap();
+    let f2 = d.join("отпуск.txt");
+    std::fs::write(&f2, "Заявление на отпуск подаётся за две недели руководителю отдела через кадровую службу.").unwrap();
+    crate::ai_ui::index_file(h.state(), &f);
+    crate::ai_ui::index_file(h.state(), &f2);
+    let t0 = std::time::Instant::now();
+    loop {
+        h.step();
+        let st = crate::ai::rag::status();
+        if st.left == 0 && st.parts.keys().filter(|k| k.starts_with("tab/")).count() >= 4 && st.parts.contains_key("file/отпуск.txt") && st.parts.keys().any(|k| k.starts_with("db/")) {
+            eprintln!("indexed {} pieces in {:.1}s", st.total, t0.elapsed().as_secs_f32());
+            break;
+        }
+        assert!(st.error.is_none(), "{st:?}");
+        assert!(t0.elapsed().as_secs() < 300, "{st:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let search = |h: &mut Harness<'static, App>, q: &str| -> String {
+        let ex = tools::run(h.state_mut(), &crate::ai::Call { id: "c".into(), name: "search_knowledge".into(), args: serde_json::json!({"text": q, "k": 3}) });
+        let tools::Exec::Wait(w) = ex else { panic!() };
+        loop {
+            if let Some(s) = tools::waited(h.state(), &w) {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let titles = |s: &str| s.lines().filter(|l| l.starts_with("--- ")).map(|l| l.to_string()).collect::<Vec<_>>();
+    let mut good = 0;
+    for (q, want) in [
+        ("какие покупатели ушли и больше не заказывают", "Отток"),
+        ("сколько денег заработали за каждый месяц", "Выручка"),
+        ("чего не хватает на складе", "Склад"),
+        ("когда сверять платежи с банком", "регламент"),
+        ("как оформить отпуск", "отпуск"),
+        ("добавить телефон клиенту", "Миграция"),
+        ("где хранятся покупатели", "customers"),
+    ] {
+        let got = search(&mut h, q);
+        let first = titles(&got).first().cloned().unwrap_or_default();
+        let ok = first.contains(want);
+        good += ok as usize;
+        eprintln!("{} {q} → {:?}", if ok { "✔" } else { "✘" }, titles(&got));
+    }
+    eprintln!("first right: {good}/7");
+    assert!(good >= 5, "{good}/7");
+    if chat == "none" {
+        return;
+    }
+    // The model: asked where something is.
+    let mut asked = 0;
+    for q in ["Где у нас запрос, который находит ушедших клиентов? Назови вкладку.", "До какого числа нужно сверить платежи по нашему регламенту?"] {
+        crate::ai_ui::send(h.state_mut(), q.into());
+        let t0 = std::time::Instant::now();
+        while h.state().ai.busy() && t0.elapsed().as_secs() < 300 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let hist = &h.state().ai.history;
+        let used = hist.iter().rev().take_while(|m| m.role != crate::ai::Role::User || m.text != q).any(|m| m.calls.iter().any(|c| c.name == "search_knowledge"));
+        let answer = hist.last().map(|m| m.text.clone()).unwrap_or_default();
+        eprintln!("Q: {q}\n  searched: {used} in {:.1}s\n  A: {answer}", t0.elapsed().as_secs_f32());
+        asked += used as usize;
+    }
+    h.run();
+    shot(&mut h, "ai-live-rag");
+    std::fs::remove_dir_all(&docs).ok();
+    eprintln!("searched in {asked}/2");
+}

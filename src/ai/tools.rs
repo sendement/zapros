@@ -121,7 +121,7 @@ pub fn defs(run: bool, rag: bool) -> Vec<ToolDef> {
     if rag {
         v.push(ToolDef {
             name: "search_knowledge",
-            about: "Searches the user's index by meaning: the databases' tables and functions, the code of the tabs and notebooks, files and documents the user gave, your notes. Gives the nearest pieces with where they're from. Use it to find where something is (\"where are payments kept\", \"the query that counts churn\") when names don't tell.",
+            about: "Searches the user's index by meaning: the databases' tables and functions, the code of the tabs and notebooks, files and documents the user gave, your notes. Gives the nearest pieces with where they're from. Call it for any question about the user's own things before answering: their documents and rules (\"by our rules, when…\"), where something is (\"where are payments kept\", \"the query that counts churn\"), how they do something.",
             params: s(json!({"type": "object", "properties": {"text": {"type": "string", "description": "what to look for, in words"}, "k": {"type": "integer", "description": "how many pieces, default 8"}}, "required": ["text"]})),
         });
     }
