@@ -5213,14 +5213,19 @@ fn fake_model(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<
     let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let g = got.clone();
     std::thread::spawn(move || {
-        for (k, s) in l.incoming().enumerate() {
+        let mut k = 0;
+        for s in l.incoming() {
             let Ok(mut s) = s else { break };
             let mut r = std::io::BufReader::new(s.try_clone().unwrap());
             let mut len = 0;
+            let mut first = String::new();
             loop {
                 let mut line = String::new();
                 if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                     break;
+                }
+                if first.is_empty() {
+                    first = line.clone();
                 }
                 if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     len = v.trim().parse().unwrap_or(0);
@@ -5228,7 +5233,15 @@ fn fake_model(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<
             }
             let mut body = vec![0; len];
             r.read_exact(&mut body).ok();
+            // (What the model is: a window and tools.)
+            if first.contains("/api/show") {
+                let b = r#"{"model_info":{"x.context_length":32768},"capabilities":["completion","tools"]}"#;
+                write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len()).ok();
+                continue;
+            }
             g.lock().unwrap().push(String::from_utf8_lossy(&body).to_string());
+            k += 1;
+            let k = k - 1;
             let reply = replies.get(k).cloned().unwrap_or_else(|| "{\"message\":{\"content\":\"?\"},\"done\":true}\n".into());
             write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).ok();
         }
@@ -5267,6 +5280,24 @@ fn ai_chat_reads_edits_and_runs() {
     h.state_mut().settings.ai_provider = "p".into();
     crate::ai_ui::send(h.state_mut(), "почини".into());
     ai_wait(&mut h);
+    assert!(got.lock().unwrap()[0].contains(r#""num_ctx":16384"#), "a bigger window asked of Ollama");
+    // A whole new text asked together with the read (written unseen): refused.
+    let both = "{\"message\":{\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"read_tab\",\"arguments\":{}}},{\"function\":{\"name\":\"edit_tab\",\"arguments\":{\"text\":\"junk\"}}}]},\"done\":true}\n";
+    let (url2, _) = fake_model(vec![both.into(), "{\"message\":{\"content\":\"ok\"},\"done\":true}\n".into()]);
+    {
+        let before = h.state().tab().text.clone();
+        // (A new talk: nothing seen yet.)
+        h.state_mut().ai.seen.clear();
+        let hist = h.state().ai.history.len();
+        let url0 = std::mem::replace(&mut h.state_mut().settings.ai_providers[0].url, url2);
+        crate::ai_ui::send(h.state_mut(), "ещё".into());
+        ai_wait(&mut h);
+        let st = h.state();
+        assert_eq!(st.tab().text, before, "not replaced unseen");
+        assert!(st.ai.history[hist..].iter().any(|m| m.text.starts_with("Error: read_tab first")));
+        h.state_mut().settings.ai_providers[0].url = url0;
+        h.state_mut().ai.history.truncate(hist);
+    }
     let id = h.state().tab().id.clone();
     {
         let st = h.state();
@@ -5314,4 +5345,63 @@ fn ai_chat_reads_edits_and_runs() {
     h.run();
     assert!(h.query_by_label("Разрешить модели выполнять запросы и изменять базу").is_some());
     shot(&mut h, "ai-settings");
+}
+
+/// With a real model (ZAPROS_TEST_OLLAMA=model): the talk written out to
+/// look at; checks only that it ends and the typo is fixed.
+#[test]
+fn ai_live_ollama() {
+    let Ok(model) = std::env::var("ZAPROS_TEST_OLLAMA") else { return };
+    let src = "select 1;\nselect * from orderz;\n";
+    let (mut h, _g) = harness("ai-live", src, false);
+    h.state_mut().settings.ai_providers = vec![crate::ai::Provider { id: "o".into(), name: "Ollama".into(), api: crate::ai::Api::Ollama, url: String::new(), model }];
+    h.state_mut().settings.ai_provider = "o".into();
+    let docs = std::env::temp_dir().join(format!("zapros-ai-live-{}", std::process::id()));
+    h.state_mut().settings.ai_docs = Some(docs.clone());
+    let wait = |h: &mut Harness<'static, App>| {
+        let t0 = std::time::Instant::now();
+        while h.state().ai.busy() && t0.elapsed().as_secs() < 300 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.run();
+        t0.elapsed().as_secs_f32()
+    };
+    let dump = |h: &Harness<'static, App>, name: &str| {
+        let mut out = String::new();
+        for m in &h.state().ai.history {
+            out.push_str(&format!("=== {:?} {}\n{}\n", m.role, m.name, m.text));
+            for c in &m.calls {
+                out.push_str(&format!("  CALL {} {}\n", c.name, c.args));
+            }
+        }
+        for (k, n) in &h.state().ai.notes {
+            out.push_str(&format!("!!! after {k}: {n}\n"));
+        }
+        if let Some(d) = std::env::var_os("ZAPROS_SHOT_DIR") {
+            std::fs::write(std::path::Path::new(&d).join(format!("{name}.txt")), &out).ok();
+        }
+        out
+    };
+    crate::ai_ui::send(h.state_mut(), "В текущей вкладке в имени таблицы опечатка. Посмотри таблицы базы и исправь код во вкладке.".into());
+    let s1 = wait(&mut h);
+    let t1 = dump(&h, "ai-live-1");
+    shot(&mut h, "ai-live-1");
+    eprintln!("turn 1: {s1:.1}s\n{t1}");
+    let after = h.state().tab().text.to_lowercase();
+    let fixed = after.contains("orders") && !after.contains("orderz") && after.contains("select 1");
+    // Running allowed: a question about the data.
+    h.state_mut().settings.ai_run = true;
+    crate::ai_ui::send(h.state_mut(), "Сколько строк в таблице orders? Выполни запрос.".into());
+    let s2 = wait(&mut h);
+    let t2 = dump(&h, "ai-live-2");
+    eprintln!("turn 2: {s2:.1}s\n{t2}");
+    // A document.
+    crate::ai_ui::send(h.state_mut(), "Сделай PDF-документ с описанием таблиц этой базы (колонки и ключи).".into());
+    let s3 = wait(&mut h);
+    let t3 = dump(&h, "ai-live-3");
+    shot(&mut h, "ai-live-3");
+    eprintln!("turn 3: {s3:.1}s\n{t3}\nfiles: {:?}", h.state().ai.files);
+    std::fs::remove_dir_all(&docs).ok();
+    assert!(fixed, "the typo not fixed (or the rest lost)");
 }

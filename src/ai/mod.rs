@@ -138,6 +138,8 @@ pub enum Ev {
     /// send their answers back; none: the turn is over).
     Said(Msg),
     Failed(String),
+    /// What came so far isn't kept: asked again.
+    Again,
     /// The turn is over.
     Done,
 }
@@ -160,6 +162,7 @@ pub fn start(turn: Turn, tx: Sender<Ev>, back: Receiver<Vec<Msg>>, stop: Arc<Ato
         .name("ai".into())
         .spawn(move || {
             let mut history = turn.history.clone();
+            let mut asked_again = false;
             for _ in 0..ROUNDS {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -171,6 +174,31 @@ pub fn start(turn: Turn, tx: Sender<Ev>, back: Receiver<Vec<Msg>>, stop: Arc<Ato
                         break;
                     }
                 };
+                let mut said = said;
+                // (Small models write a tool's answer themselves, "file made",
+                // having called nothing: asked once more, told so; then shown
+                // without it.)
+                if said.calls.is_empty() {
+                    if let Some(clean) = made_up(&said.text) {
+                        if !asked_again {
+                            asked_again = true;
+                            tx.send(Ev::Again).ok();
+                            let mut h = history.clone();
+                            h.push(Msg { text: clean, ..said.clone() });
+                            h.push(Msg::user(NOT_CALLED));
+                            match ask(&turn, &h, &tx, &stop, &ctx) {
+                                Ok(m) if !m.calls.is_empty() || made_up(&m.text).is_none() => said = m,
+                                Ok(_) => said.text = format!("{}\n\n_{}_", made_up(&said.text).unwrap_or_default(), crate::i18n::t("(модель написала, что сделала это, но ничего не вызывала — ничего не сделано)", "(the model wrote it had done so, but called nothing: nothing was done)")),
+                                Err(e) => {
+                                    tx.send(Ev::Failed(e)).ok();
+                                    break;
+                                }
+                            }
+                        } else {
+                            said.text = clean;
+                        }
+                    }
+                }
                 let calls = !said.calls.is_empty();
                 history.push(said.clone());
                 tx.send(Ev::Said(said)).ok();
@@ -248,7 +276,7 @@ fn ask(turn: &Turn, history: &[Msg], tx: &Sender<Ev>, stop: &AtomicBool, ctx: &e
         return Err(crate::i18n::t("Не выбрана модель — выберите её в настройках ИИ", "No model chosen: pick one in the AI settings").into());
     }
     let (url, body) = match p.api {
-        Api::Ollama => (format!("{}/api/chat", p.base()), ollama_body(turn, history)),
+        Api::Ollama => (format!("{}/api/chat", p.base()), ollama_body(turn, history, &ollama_show(p))),
         Api::OpenAi => (format!("{}/chat/completions", p.base()), openai_body(turn, history)),
         Api::Anthropic => (format!("{}/v1/messages", p.base()), anthropic_body(turn, history)),
     };
@@ -308,7 +336,122 @@ fn ask(turn: &Turn, history: &[Msg], tx: &Sender<Ev>, stop: &AtomicBool, ctx: &e
             break;
         }
     }
-    Ok(acc.finish())
+    let mut m = acc.finish();
+    // (Models that write their calls as text: taken from it.)
+    if m.calls.is_empty() {
+        let names: Vec<&str> = turn.tools.iter().map(|t| t.name).collect();
+        if let Some((rest, calls)) = calls_in_text(&m.text, &names) {
+            m.text = rest;
+            m.calls = calls;
+        }
+    }
+    Ok(m)
+}
+
+const NOT_CALLED: &str = "You wrote a tool's answer yourself, but called no tool: nothing was done. Call the tool now (through the API, not as text).";
+
+/// An answer holding a tool's answer the model wrote itself
+/// (`<tool_response>…</tool_response>`, or a `<tool_call>` not taken):
+/// the text without them.
+pub fn made_up(text: &str) -> Option<String> {
+    let mut s = text.to_string();
+    let mut found = false;
+    for (a, b) in [("<tool_response>", "</tool_response>"), ("<tool_call>", "</tool_call>")] {
+        while let Some(i) = s.find(a) {
+            found = true;
+            let e = s[i..].find(b).map_or(s.len(), |k| i + k + b.len());
+            s.replace_range(i..e, "");
+        }
+    }
+    found.then(|| s.trim().to_string())
+}
+
+/// Tools asked for in the text itself (some local models do so instead of
+/// the API's own field): `<tool_call>{…}</tool_call>`, a ```json block, or
+/// the whole answer (or a line of it) being `{"name": …, "arguments": {…}}`.
+/// Only of tools there are. The text without them, and the calls.
+pub fn calls_in_text(text: &str, names: &[&str]) -> Option<(String, Vec<Call>)> {
+    fn as_calls(v: &Value, names: &[&str], out: &mut Vec<Call>) -> bool {
+        match v {
+            Value::Array(a) => !a.is_empty() && a.iter().all(|x| as_calls(x, names, out)),
+            Value::Object(o) => {
+                let f = o.get("function").filter(|f| f.is_object()).unwrap_or(v);
+                let Some(name) = f.get("name").and_then(Value::as_str).filter(|n| names.contains(n)) else { return false };
+                let mut args = f.get("arguments").or(f.get("parameters")).or(f.get("args")).cloned().unwrap_or(json!({}));
+                // (Arguments as a JSON string.)
+                if let Some(s) = args.as_str() {
+                    args = serde_json::from_str(s).unwrap_or(json!({}));
+                }
+                out.push(Call { id: format!("call_{}", out.len() + 1), name: name.to_string(), args });
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut calls = Vec::new();
+    let mut rest = text.to_string();
+    // Tagged.
+    while let Some(a) = rest.find("<tool_call>") {
+        let Some(e) = rest[a..].find("</tool_call>").map(|e| a + e) else { break };
+        let body = rest[a + 11..e].trim().to_string();
+        match serde_json::from_str::<Value>(&body) {
+            Ok(v) if as_calls(&v, names, &mut calls) => rest.replace_range(a..e + 12, ""),
+            _ => break,
+        }
+    }
+    // In code blocks.
+    let mut from = 0;
+    while let Some(a) = rest[from..].find("```").map(|k| from + k) {
+        let body_at = rest[a + 3..].find('\n').map_or(rest.len(), |k| a + 4 + k);
+        let Some(e) = rest[body_at.min(rest.len())..].find("```").map(|k| body_at + k) else { break };
+        let body = rest[body_at..e].trim().to_string();
+        let mut got = Vec::new();
+        match serde_json::from_str::<Value>(&body).ok().or_else(|| named(&body, names)) {
+            Some(v) if as_calls(&v, names, &mut got) => {
+                calls.extend(got);
+                rest.replace_range(a..e + 3, "");
+                from = a;
+            }
+            _ => from = e + 3,
+        }
+    }
+    // The whole answer, or lines of it.
+    let t = rest.trim().to_string();
+    let mut got = Vec::new();
+    if (t.starts_with('{') || t.starts_with('[')) && serde_json::from_str::<Value>(&t).is_ok_and(|v| as_calls(&v, names, &mut got)) {
+        calls.extend(got);
+        rest.clear();
+    } else if named(&t, names).is_some_and(|v| as_calls(&v, names, &mut got)) {
+        calls.extend(got);
+        rest.clear();
+    } else {
+        let mut kept = Vec::new();
+        for line in rest.lines() {
+            let l = line.trim();
+            let mut got = Vec::new();
+            if l.starts_with('{') && serde_json::from_str::<Value>(l).is_ok_and(|v| as_calls(&v, names, &mut got)) {
+                calls.extend(got);
+            } else {
+                kept.push(line);
+            }
+        }
+        rest = kept.join("\n");
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    /// `edit_tab {…}` or `edit_tab({…})`: as `{"name": …, "arguments": …}`.
+    fn named(t: &str, names: &[&str]) -> Option<Value> {
+        let n = names.iter().find(|n| t.strip_prefix(**n).is_some_and(|r| r.trim_start().starts_with(['{', '('])))?;
+        let r = t[n.len()..].trim();
+        let r = r.strip_prefix('(').and_then(|r| r.trim_end().strip_suffix(')')).unwrap_or(r);
+        let args: Value = serde_json::from_str(r.trim()).ok()?;
+        args.is_object().then(|| json!({"name": n, "arguments": args}))
+    }
+    for (k, c) in calls.iter_mut().enumerate() {
+        c.id = format!("call_{}", k + 1);
+    }
+    Some((rest.trim().to_string(), calls))
 }
 
 /// The answer as it streams in.
@@ -415,7 +558,45 @@ impl Acc {
     }
 }
 
-fn ollama_body(turn: &Turn, history: &[Msg]) -> Value {
+/// What Ollama tells of a model: its context window, whether it takes tools.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub ctx: Option<u64>,
+    pub tools: Option<bool>,
+}
+
+/// The window asked of Ollama (its own default, 4096 tokens, is soon
+/// outgrown by the tools and a tab read): the model's, up to this.
+const OLLAMA_CTX: u64 = 16384;
+
+/// Asked once a model (`/api/show`); nothing when it fails.
+fn ollama_show(p: &Provider) -> Shown {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, Shown>>> = std::sync::Mutex::new(None);
+    let key = format!("{}\t{}", p.base(), p.model);
+    if let Some(s) = SEEN.lock().unwrap().get_or_insert_default().get(&key) {
+        return s.clone();
+    }
+    let got = agent()
+        .post(&format!("{}/api/show", p.base()))
+        .header("content-type", "application/json")
+        .send(json!({"model": p.model}).to_string())
+        .ok()
+        .filter(|r| r.status().as_u16() < 400)
+        .and_then(|mut r| r.body_mut().read_to_string().ok())
+        .and_then(|b| serde_json::from_str::<Value>(&b).ok());
+    let Some(j) = got else { return Shown::default() };
+    let s = shown(&j);
+    SEEN.lock().unwrap().get_or_insert_default().insert(key, s.clone());
+    s
+}
+
+fn shown(j: &Value) -> Shown {
+    let ctx = j.get("model_info").and_then(Value::as_object).and_then(|m| m.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64()));
+    let tools = j.get("capabilities").and_then(Value::as_array).map(|c| c.iter().any(|x| x == "tools"));
+    Shown { ctx, tools }
+}
+
+fn ollama_body(turn: &Turn, history: &[Msg], shown: &Shown) -> Value {
     let mut msgs = vec![json!({"role": "system", "content": turn.system})];
     for m in history {
         msgs.push(match m.role {
@@ -432,7 +613,15 @@ fn ollama_body(turn: &Turn, history: &[Msg]) -> Value {
         });
     }
     let tools: Vec<Value> = turn.tools.iter().map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.about, "parameters": t.params}})).collect();
-    json!({"model": turn.provider.model, "messages": msgs, "tools": tools, "stream": true})
+    let mut body = json!({"model": turn.provider.model, "messages": msgs, "stream": true});
+    // (A model without tools would be refused them: it only talks then.)
+    if shown.tools != Some(false) && !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
+    }
+    if let Some(n) = shown.ctx {
+        body["options"] = json!({"num_ctx": n.min(OLLAMA_CTX)});
+    }
+    body
 }
 
 fn openai_body(turn: &Turn, history: &[Msg]) -> Value {
@@ -525,6 +714,49 @@ mod tests {
 
     fn a_done(m: &Msg) -> bool {
         m.text == "Ok"
+    }
+
+    #[test]
+    fn made_up_answers() {
+        assert_eq!(made_up("Создаю PDF.\n\n<tool_response>\nPDF создан\n</tool_response>").as_deref(), Some("Создаю PDF."));
+        assert_eq!(made_up("x <tool_response> обрыв").as_deref(), Some("x"));
+        assert!(made_up("Таблица содержит 3000 строк.").is_none());
+    }
+
+    #[test]
+    fn ollama_window_and_tools() {
+        let j = json!({"model_info": {"qwen2.context_length": 32768, "qwen2.block_count": 28}, "capabilities": ["completion", "tools"]});
+        let sh = shown(&j);
+        assert_eq!(sh, Shown { ctx: Some(32768), tools: Some(true) });
+        let turn = Turn { provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: vec![ToolDef { name: "read_tab", about: "x", params: json!({}) }] };
+        let b = ollama_body(&turn, &[], &sh);
+        assert_eq!((b["options"]["num_ctx"].as_u64(), b["tools"].as_array().map(Vec::len)), (Some(16384), Some(1)));
+        let b = ollama_body(&turn, &[], &Shown { ctx: Some(8192), tools: Some(false) });
+        assert_eq!((b["options"]["num_ctx"].as_u64(), b.get("tools")), (Some(8192), None));
+        let b = ollama_body(&turn, &[], &Shown::default());
+        assert!(b.get("options").is_none() && b.get("tools").is_some());
+    }
+
+    #[test]
+    fn calls_written_as_text() {
+        let names = ["read_tab", "edit_tab"];
+        let (rest, c) = calls_in_text(r#"{"name": "read_tab", "arguments": {"tab_id": "x"}}"#, &names).unwrap();
+        assert_eq!((rest.as_str(), c[0].name.as_str(), c[0].args.clone()), ("", "read_tab", json!({"tab_id": "x"})));
+        let (rest, c) = calls_in_text("Сейчас посмотрю.\n<tool_call>\n{\"name\": \"read_tab\", \"arguments\": {}}\n</tool_call>", &names).unwrap();
+        assert_eq!((rest.as_str(), c.len()), ("Сейчас посмотрю.", 1));
+        let (rest, c) = calls_in_text("Исправлю:\n```json\n{\"name\": \"edit_tab\", \"arguments\": \"{\\\"text\\\": \\\"a\\\"}\"}\n```\nготово", &names).unwrap();
+        assert_eq!((rest.as_str(), c[0].args.clone()), ("Исправлю:\n\nготово", json!({"text": "a"})));
+        let (_, c) = calls_in_text("{\"name\": \"read_tab\", \"arguments\": {}}\n{\"name\": \"edit_tab\", \"arguments\": {}}", &names).unwrap();
+        assert_eq!(c.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["call_1", "call_2"]);
+        let (rest, c) = calls_in_text("```sql\nedit_tab {\n  \"edits\": [{\"find\": \"a\", \"replace\": \"b\"}]\n}\n```", &names).unwrap();
+        assert_eq!((rest.as_str(), c[0].name.as_str()), ("", "edit_tab"));
+        let (_, c) = calls_in_text("read_tab({\"tab_id\": \"x\"})", &names).unwrap();
+        assert_eq!(c[0].args, json!({"tab_id": "x"}));
+        assert!(calls_in_text("```sql\nselect read_tab from t\n```", &names).is_none());
+        // Not a tool there is, or plain JSON in an answer: left as text.
+        assert!(calls_in_text(r#"{"name": "drop_db", "arguments": {}}"#, &names).is_none());
+        assert!(calls_in_text("```json\n{\"id\": 1}\n```", &names).is_none());
+        assert!(calls_in_text("Просто ответ.", &names).is_none());
     }
 
     #[test]

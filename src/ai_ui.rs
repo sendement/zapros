@@ -36,6 +36,12 @@ pub struct AiState {
     pub files: Vec<PathBuf>,
     /// The input takes the keys next frame.
     pub focus: bool,
+    /// What the model last read of a tab (or "tab#cell"): a whole new text
+    /// only over what it has seen.
+    pub seen: std::collections::HashMap<String, String>,
+    /// Read by calls of the answer being run: counted from its next one
+    /// (calls asked together were written before any was answered).
+    pub seen_new: std::collections::HashMap<String, String>,
 }
 
 /// A turn going on.
@@ -125,7 +131,8 @@ fn system(app: &App) -> String {
     format!(
         "You are the assistant inside zapros, a SQL IDE (PostgreSQL, MySQL/MariaDB, ClickHouse, Oracle, SQLite). Answer in {lang}, short and to the point.\n\
 You see the app through tools: tabs (scripts and notebooks), their results and errors, the databases' tables and keys, boards (diagrams), dashboards; you can edit the code (edit_tab: the user sees the changed places and may take them back), open tabs, make boards, dashboards and documents (PDF, DOCX, XLSX, Markdown), and keep notes of your own between talks.\n\
-Read before you change: read_tab first; edits with `find` texts copied exactly. Don't guess tables or columns: list_tables, describe_table. Code in answers: in ```sql blocks. Scripts may hold zapros' directives in comments (-- @set x = …, -- @if, -- @fun …): keep them.\n\
+To do something, call the tool: never write a call out as text or code, and don't only show a query the user asked you to run or a file they asked you to make.\n\
+Read before you change: read_tab first; edits with `find` texts copied exactly. Don't guess tables or columns: list_tables, then describe_table for each one you write about or query. Code in answers: in ```sql blocks. Scripts may hold zapros' own directives in comments (-- @set x = …, -- @if, -- @fun …): keep them; they're for scripts, not a way to call tools.\n\
 Running queries: {run}.\n\
 The current tab: {tid} \"{title}\" on {conn_s}.\n\
 Connections: {conns}.\n\
@@ -175,6 +182,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
             Ev::Delta(d) => app.ai.streaming.push_str(&d),
             Ev::Said(m) => said.push(m),
             Ev::Failed(e) => failed = Some(e),
+            Ev::Again => app.ai.streaming.clear(),
             Ev::Done => done = true,
         }
     }
@@ -182,6 +190,8 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     for m in said {
+        let fresh = std::mem::take(&mut app.ai.seen_new);
+        app.ai.seen.extend(fresh);
         app.ai.streaming.clear();
         let calls = m.calls.clone();
         app.ai.history.push(m);
@@ -287,6 +297,8 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
                 app.ai.history.clear();
                 app.ai.notes.clear();
                 app.ai.files.clear();
+                app.ai.seen.clear();
+                app.ai.seen_new.clear();
                 app.ai.save();
             }
             if ui.add(egui::Button::new("⚙").frame(false)).on_hover_text(t("Настройки ИИ", "AI settings")).clicked() {

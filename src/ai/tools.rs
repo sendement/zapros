@@ -202,8 +202,16 @@ fn find(app: &App, id: Option<&str>) -> Option<(usize, usize)> {
     }
 }
 
-fn read_tab(app: &App, id: Option<&str>) -> Exec {
+fn read_tab(app: &mut App, id: Option<&str>) -> Exec {
     let Some((w, k)) = find(app, id) else { return err("no such tab") };
+    {
+        let tb = &app.session.workspaces[w].tabs[k];
+        let mut seen = vec![(tb.id.clone(), tb.text.clone())];
+        if let Some(nb) = &tb.notebook {
+            seen.extend(nb.cells.iter().enumerate().map(|(n, x)| (format!("{}#{}", tb.id, n + 1), x.text.clone())));
+        }
+        app.ai.seen_new.extend(seen);
+    }
     let ws = &app.session.workspaces[w];
     let tb = &ws.tabs[k];
     let conn = app.tab_conn(ws, tb);
@@ -277,7 +285,15 @@ fn edit_tab(app: &mut App, c: &Call) -> Exec {
         (Some(_), None) => return err("a notebook: say which cell"),
         (None, _) => tb.text.clone(),
     };
+    let seen_key = match cell {
+        Some(n) => format!("{id}#{n}"),
+        None => id.clone(),
+    };
     let after = if let Some(t) = c.args.get("text").and_then(Value::as_str) {
+        // (Small models write a whole new text unread, losing the rest.)
+        if app.ai.seen.get(&seen_key) != Some(&before) {
+            return err("read_tab first: `text` replaces all of it, and you haven't seen it as it is now (nothing changed). Or give `edits` with exact `find` texts");
+        }
         t.to_string()
     } else {
         let mut s = before.clone();
@@ -296,6 +312,7 @@ fn edit_tab(app: &mut App, c: &Call) -> Exec {
     if after == before {
         return Exec::Done("Nothing changed.".into());
     }
+    app.ai.seen_new.insert(seen_key, after.clone());
     let tb = &mut app.session.workspaces[w].tabs[k];
     let cell_id = match (&mut tb.notebook, cell) {
         (Some(nb), Some(n)) => {
