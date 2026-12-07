@@ -5142,3 +5142,24 @@ fn dashboard_tiles() {
     assert_eq!(back.tiles.len(), 9);
     assert_eq!(back.tile(tiles[1]).unwrap().chart, Chart::Donut);
 }
+
+/// Dimmed words in the code: a lower UNION side's names, a call's
+/// parameters; an optimizer hint's "/*" "*/" hidden off the caret's line.
+#[test]
+fn inlays_and_hidden_hint_marks() {
+    let src = "select /*+ full(o) */ o.id, o.total as amount, substr(o.note, 2, 10) as part\n  from orders o\nunion all\nselect a.id, a.sum, substr(a.note, 1, 5)\n  from archive a;\n\nselect 1;\n";
+    let (mut h, _g) = harness("inlays", src, false);
+    focus_editor(&mut h, src.len() - 2);
+    h.run();
+    let id = h.state().tab().id.clone();
+    let shown: Vec<(String, String)> = h.state().rt[&id].ed.inlays_shown.iter().map(|i| (src[i.at..].chars().take(6).collect(), i.label.clone())).collect();
+    for want in [(", subs", "amount"), ("\n  fro", "part"), ("2, 10)", "from:"), ("10) as", "count:"), ("1, 5)\n", "from:")] {
+        assert!(shown.iter().any(|(at, l)| at == want.0 && l == want.1), "{want:?} in {shown:?}");
+    }
+    shot(&mut h, "inlays");
+    // Turned off: none.
+    h.state_mut().settings.inlay_union = false;
+    h.state_mut().settings.inlay_params = false;
+    h.run();
+    assert!(h.state().rt[&id].ed.inlays_shown.is_empty());
+}

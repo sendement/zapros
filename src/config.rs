@@ -203,6 +203,12 @@ pub struct Settings {
     pub embedded_sql: bool,
     /// The "-- " before a script's directive hidden (shown on the caret's line).
     pub hide_directive_dashes: bool,
+    /// An optimizer hint's "/*" and "*/" hidden (shown on the caret's line).
+    pub hide_hint_marks: bool,
+    /// Dimmed words in the code: a lower UNION side's column names (the
+    /// first side's), a call's parameter names before its arguments.
+    pub inlay_union: bool,
+    pub inlay_params: bool,
     pub format: FmtOptions,
     /// Keys set instead of the usual ones (by command).
     pub keys: crate::keys::Keymap,
@@ -292,6 +298,9 @@ impl Default for Settings {
             autosave_secs: 3,
             embedded_sql: true,
             hide_directive_dashes: true,
+            hide_hint_marks: true,
+            inlay_union: true,
+            inlay_params: true,
             close_always: false,
             scheme: String::new(),
             backdrop: crate::themes::Backdrop::default(),

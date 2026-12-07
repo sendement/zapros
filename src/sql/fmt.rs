@@ -886,9 +886,10 @@ impl Default for Options {
 /// Lays out a script statement by statement; PL/SQL units and bodies in
 /// $$ are left as written. Comments between statements stay.
 pub fn format(src: &str, d: Dialect, o: Options) -> String {
-    // A script's &x, &{…}, :{…}: kept from the formatter as words.
+    // &x, &{…}, :{…} (a script's, or SQL*Plus's &x pasted in): kept from
+    // the formatter as words, so "&" and the name stay together.
     let scripted = crate::script::has_directives(src, d);
-    let (src, marks) = if scripted { protect_marks(src, d) } else { (src.to_string(), Vec::new()) };
+    let (src, marks) = if src.contains(['&', '{']) { protect_marks(src, d) } else { (src.to_string(), Vec::new()) };
     let laid = format_plain(&src, d, o, scripted);
     restore_marks(laid, &marks)
 }
@@ -1553,7 +1554,11 @@ SELECT u.name
         let q = "create table if not exists t (\n  id int, -- the key\n  -- values\n  v text, w int -- last\n)";
         assert_eq!(fmt_pg(q), "CREATE TABLE IF NOT EXISTS t (\n  id int -- the key\n  -- values\n, v text\n, w int -- last\n)");
         assert_eq!(fmt_pg(&fmt_pg(q)), fmt_pg(q));
-        // UNION on its own line between the two.
+        // &x (SQL*Plus's, a script's) and @@x stay whole, without directives too.
+        assert_eq!(format("select * from orders_&m where id = &id and x = &&y and z=&{a.b}", Dialect::Oracle, Options::default()), "SELECT *\n  FROM orders_&m\n WHERE id = &id\n   AND x = &&y\n   AND z = &{a.b}");
+        assert_eq!(format("select @@version, a$b, c#d from t$x", Dialect::Oracle, Options::default()).replace('\n', " "), "SELECT @ @version      , a$b      , c#d   FROM t$x");
+        assert_eq!(format("select @@version, a$b from t", Dialect::MySql, Options::default()), "SELECT @@version\n     , a$b\n  FROM t");
+                // UNION on its own line between the two.
         assert_eq!(fmt_pg("select a from x union all select a from y"), "SELECT a\n  FROM x\n UNION ALL\nSELECT a\n  FROM y");
     }
 }

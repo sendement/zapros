@@ -1513,6 +1513,8 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.add_enabled(s.hints, egui::Checkbox::new(&mut s.hints_typed_first, t("Первая строка подсказок — набранное слово: Enter просто переносит строку (подсказка — стрелкой ↓ и Enter / Tab)", "The hints' first row is the word as typed: Enter just starts a new line (a hint: ↓, then Enter / Tab)")));
                 ui.add_enabled(s.hints, egui::Checkbox::new(&mut s.ghost_hints, t("Подсказывать продолжение блёклым текстом после курсора (Tab — принять): GROUP BY из SELECT, условие ON, параметры функции…", "Show the likely continuation dimmed after the cursor (Tab takes it): GROUP BY from SELECT, the ON condition, a function's parameters…")));
+                ui.checkbox(&mut s.inlay_union, t("Имена колонок у нижних частей UNION — блёкло после поля (берутся из первого SELECT)", "Column names in a UNION's lower sides, dimmed after the field (the first SELECT's)"));
+                ui.checkbox(&mut s.inlay_params, t("Имена параметров перед аргументами вызова — блёкло: f(p_id => 42)", "Parameter names before a call's arguments, dimmed: f(p_id => 42)"));
                 ui.add_enabled(s.hints, egui::Checkbox::new(&mut s.hint_quote_schemas, t("Схемы в кавычках (\"sales\".orders; в ClickHouse — `sales`.orders)", "Schemas in quotes (\"sales\".orders; in ClickHouse `sales`.orders)")));
             }
             3 => {
@@ -1594,6 +1596,7 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                 ui.checkbox(&mut s.embedded_sql, t("SQL внутри строк подсвечивать как SQL (динамический SQL, тела $$)", "Colour SQL inside strings as SQL (dynamic SQL, $$ bodies)"));
                 ui.checkbox(&mut s.hide_directive_dashes, t("Прятать «-- » перед директивами (-- @for → @for; видно на строке с кареткой)", "Hide the \"-- \" before directives (-- @for → @for; shown on the caret's line)"));
                 code_styles(ui, s, dark);
+                ui.checkbox(&mut s.hide_hint_marks, t("Прятать «/*» и «*/» у хинтов оптимизатора (/*+ full(t) */ → + full(t); видно на строке с кареткой)", "Hide an optimizer hint's \"/*\" and \"*/\" (/*+ full(t) */ → + full(t); shown on the caret's line)"));
                 ui.separator();
                 let p = if dark { &mut s.dark } else { &mut s.light };
                 palette_ui(ui, p);

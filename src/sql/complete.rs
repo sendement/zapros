@@ -99,7 +99,7 @@ pub fn schema_name(name: &str, d: Dialect, always: bool) -> String {
     }
 }
 
-fn ident_text(src: &str, t: &Tok) -> Option<String> {
+pub(crate) fn ident_text(src: &str, t: &Tok) -> Option<String> {
     match t.kind {
         Tk::Word | Tk::Keyword => Some(t.text(src).to_string()),
         Tk::Quoted => Some(super::unquote(t.text(src)).to_string()),
@@ -1419,6 +1419,15 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
     let before: Vec<Tok> = lex::lex(&src[stmt.start..start], d).into_iter().filter(|t| !t.trivia()).collect();
     let prev = before.last().map(|t| t.text(&src[stmt.start..start]).to_ascii_uppercase()).unwrap_or_default();
     let mut items: Vec<Item> = params;
+    // A lower UNION side's alias: the first side's name for that column.
+    if qualifier.is_none() {
+        if let Some(n) = super::inlay::union_name_at(&src[stmt.start..stmt.end.max(at)], d, start - stmt.start) {
+            if n.to_lowercase().starts_with(&prefix.to_lowercase()) && !n.eq_ignore_ascii_case(prefix) {
+                let bare = n.chars().all(|c| c.is_alphanumeric() || c == '_') && !n.starts_with(|c: char| c.is_ascii_digit());
+                items.push(Item { label: n.clone(), insert: if bare { n.clone() } else { quote(&n, d) }, kind: Kind::Expr, detail: crate::i18n::t("имя колонки из первого SELECT", "the column's name in the first SELECT").into() });
+            }
+        }
+    }
     // GROUP BY, ORDER BY: the query's own SELECT first; HAVING: aggregates.
     let (clause, select) = clause_here(&src[stmt.start..start], &before);
     if qualifier.is_none() {
@@ -1547,6 +1556,15 @@ mod tests {
     fn items_at(src: &str, at: &str, routines: &[Routine], forced: bool) -> Vec<Item> {
         let at = src.find(at).unwrap() + at.len();
         hints(src, at, Dialect::Postgres, &rels(), &[], routines, Case::Upper, forced, false).map(|h| h.items).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_union_sides_alias_from_the_first() {
+        let src = "select u.id, u.name as who from users u union all select o.id, o.status as w from orders o";
+        let h = items_at(src, "o.status as w", &[], false);
+        assert_eq!(h.first().map(|i| i.label.as_str()), Some("who"), "{h:?}");
+        let h = items_at(src, "o.status as ", &[], true);
+        assert_eq!(h.first().map(|i| i.label.as_str()), Some("who"), "{h:?}");
     }
 
     #[test]

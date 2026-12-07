@@ -187,17 +187,22 @@ pub fn lex(src: &str, d: Dialect) -> Vec<Tok> {
             }
             kind = Tk::Number;
         } else if is_word_start(src, i) {
-            i = word_end(src, i);
+            i = word_end(src, i, d);
             // Right by a dot it's a name, keyword or not (default.orders, t.date).
             let dotted = b.get(i) == Some(&b'.') || (start > 0 && b[start - 1] == b'.');
             kind = if !dotted && super::is_keyword(&src[start..i], d) { Tk::Keyword } else { Tk::Word };
         } else if (c == b':' && b.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_' || x.is_ascii_digit() && d != Dialect::Postgres) && !(i > 0 && b[i - 1] == b':'))
             || (c == b'$' && b.get(i + 1).is_some_and(u8::is_ascii_digit))
             || (c == b'@' && b.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic()))
+            // MySQL's @@version, @@session.sql_mode.
+            || (c == b'@' && b.get(i + 1) == Some(&b'@') && b.get(i + 2).is_some_and(|x| x.is_ascii_alphabetic()) && matches!(d, Dialect::MySql | Dialect::Generic))
             || c == b'?'
         {
             i += 1;
-            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            if b.get(i) == Some(&b'@') {
+                i += 1;
+            }
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' && c == b'@') {
                 i += 1;
             }
             kind = Tk::Param;
@@ -308,9 +313,13 @@ pub fn is_word_start(src: &str, i: usize) -> bool {
     src[i..].chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
 }
 
-pub fn word_end(src: &str, mut i: usize) -> usize {
+/// Where a name ends: letters, digits, "_" and "$" (Oracle's sys$x, PG's
+/// a$b); "#" only where names take it (Oracle's x#) — MySQL's "#" starts a
+/// comment, PostgreSQL's is an operator.
+pub fn word_end(src: &str, mut i: usize, d: Dialect) -> usize {
+    let hash = matches!(d, Dialect::Oracle | Dialect::Generic);
     for c in src[i..].chars() {
-        if c.is_alphanumeric() || c == '_' || c == '$' || c == '#' {
+        if c.is_alphanumeric() || c == '_' || c == '$' || c == '#' && hash {
             i += c.len_utf8();
         } else {
             break;

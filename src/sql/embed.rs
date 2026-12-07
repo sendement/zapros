@@ -525,6 +525,9 @@ pub fn hint_pieces(text: &str) -> Vec<(Range<usize>, Class)> {
     let mut out = Vec::new();
     let b = text.as_bytes();
     let (from, to) = if text.starts_with("/*+") { (3, text.len() - if text.ends_with("*/") && text.len() >= 5 { 2 } else { 0 }) } else { (3, text.len()) };
+    // "/*" and "*/" (or "--") faint, as a directive's "--"; the "+" an operator.
+    out.push((0..2, Class::DirMark));
+    out.push((2..3, Class::Op));
     let mut depth = 0u8;
     let mut i = from;
     while i < to {
@@ -564,6 +567,37 @@ pub fn hint_pieces(text: &str) -> Vec<(Range<usize>, Class)> {
             while !text.is_char_boundary(i) {
                 i += 1;
             }
+        }
+    }
+    if to < text.len() {
+        out.push((to..text.len(), Class::DirMark));
+    }
+    out
+}
+
+/// Where an optimizer hint's "/*" and "*/" (or "--") stand, with the blanks
+/// next to them — hidden (as set) but on the caret's line; the "+" stays.
+pub fn hint_marks(src: &str, d: Dialect, caret: Option<usize>) -> Vec<Range<usize>> {
+    if !(src.contains("/*+") || src.contains("--+")) {
+        return Vec::new();
+    }
+    let line = |i: usize| (src[..i].rfind('\n').map_or(0, |k| k + 1), src[i..].find('\n').map_or(src.len(), |k| i + k));
+    let caret_line = caret.filter(|c| src.is_char_boundary(*c)).map(line);
+    let mut out = Vec::new();
+    for t in lex::lex(src, d) {
+        let text = t.text(src);
+        if !(t.kind == Tk::BlockComment && text.starts_with("/*+") || t.kind == Tk::LineComment && text.starts_with("--+")) {
+            continue;
+        }
+        let (a, z) = (line(t.start).0, line(t.end.saturating_sub(1)).1);
+        if caret_line.is_some_and(|(ca, cz)| ca <= z && a <= cz) {
+            continue;
+        }
+        out.push(t.start..t.start + 2);
+        if t.kind == Tk::BlockComment && text.len() >= 5 && text.ends_with("*/") {
+            let inner = &text[..text.len() - 2];
+            let blanks = inner.len() - inner.trim_end_matches([' ', '\t']).len();
+            out.push(t.end - 2 - blanks..t.end);
         }
     }
     out
@@ -1107,7 +1141,9 @@ mod directive_colour_tests {
         assert_eq!(class_of(src, "(o ", d), Class::Bracket(0));
         assert_eq!(class_of(src, "orders_idx", d), Class::HintArg);
         assert_eq!(class_of(src, "leading", d), Class::Hint);
-        assert_eq!(class_of(src, "/*+", d), Class::Comment);
+        // Its "/*" faint, as a directive's "--"; the "+" an operator.
+        assert_eq!(class_of(src, "/*+", d), Class::DirMark);
+        assert_eq!(class_of(src, "+ index", d), Class::Op);
         // No directives: & stays an operator.
         assert_eq!(class_of("select a &b from t", "&b", Dialect::Postgres), Class::Op);
     }

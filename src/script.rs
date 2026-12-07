@@ -1645,8 +1645,9 @@ pub fn marks(sql: &str, in_comment: &dyn Fn(usize) -> bool) -> Vec<Range<usize>>
                         continue;
                     }
                 }
-            } else if c == b'&' && b.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_') {
-                let mut j = i + 1;
+            } else if c == b'&' && (b.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_') || b.get(i + 1) == Some(&b'&') && b.get(i + 2).is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_')) {
+                // (&&x: SQL*Plus's, kept whole.)
+                let mut j = if b[i + 1] == b'&' { i + 2 } else { i + 1 };
                 loop {
                     while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
                         j += 1;

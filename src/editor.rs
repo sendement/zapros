@@ -78,6 +78,11 @@ pub struct EditorState {
     /// What's likely typed next (shown dimmed at this place; Tab takes it).
     pub ghost: Option<(usize, String)>,
     job: Option<(u64, LayoutJob)>,
+    /// Dimmed words between the text's (UNION sides' names, parameters'),
+    /// as of the text with this hash.
+    inlays: Option<(u64, Vec<crate::sql::inlay::Inlay>)>,
+    /// Those given room in the last layout (not folded away).
+    pub(crate) inlays_shown: Vec<crate::sql::inlay::Inlay>,
     /// The text's brackets, CASEs and blocks, as of `job`.
     blocks: Vec<crate::sql::bands::Block>,
     /// The rainbow bands as of `job` (painted under the text).
@@ -485,11 +490,18 @@ pub fn directive_dashes(text: &str, caret: Option<usize>) -> Vec<Range<usize>> {
 }
 
 fn layout_blocks(text: &str, cx: &Ctx, pair: Option<(usize, usize)>, font: f32, mono_bold: bool, hidden: &[Range<usize>], own_bands: bool) -> (LayoutJob, Found) {
-    layout_veiled(text, cx, pair, font, mono_bold, hidden, &[], own_bands)
+    layout_veiled(text, cx, pair, font, mono_bold, hidden, &[], &[], own_bands)
 }
 
+/// An inlay's room: its label in the smaller font and its frame.
+fn inlay_width(label: &str, char_w: f32) -> f32 {
+    label.chars().count() as f32 * char_w * INLAY_SCALE + 14.0
+}
+
+const INLAY_SCALE: f32 = 0.85;
+
 #[allow(clippy::too_many_arguments)]
-fn layout_veiled(text: &str, cx: &Ctx, pair: Option<(usize, usize)>, font: f32, mono_bold: bool, hidden: &[Range<usize>], veiled: &[Range<usize>], own_bands: bool) -> (LayoutJob, Found) {
+fn layout_veiled(text: &str, cx: &Ctx, pair: Option<(usize, usize)>, font: f32, mono_bold: bool, hidden: &[Range<usize>], veiled: &[Range<usize>], room: &[(usize, f32)], own_bands: bool) -> (LayoutJob, Found) {
     use crate::sql::embed::Class;
     let pal: &Palette = if cx.dark { &cx.settings.dark } else { &cx.settings.light };
     // Every byte's class; SQL inside strings (dynamic SQL, $$ bodies) too.
@@ -594,6 +606,11 @@ fn layout_veiled(text: &str, cx: &Ctx, pair: Option<(usize, usize)>, font: f32, 
         cuts.push(r.start.min(text.len()));
         cuts.push(r.end.min(text.len()));
     }
+    for (at, _) in room {
+        if *at < text.len() && text.is_char_boundary(*at) {
+            cuts.push(*at);
+        }
+    }
     cuts.push(text.len());
     cuts.sort_unstable();
     cuts.dedup();
@@ -659,7 +676,9 @@ fn layout_veiled(text: &str, cx: &Ctx, pair: Option<(usize, usize)>, font: f32, 
         if spacing > 0.0 {
             f.line_height = Some((font * 1.2 + spacing).round());
         }
-        job.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: egui::text::ByteIndex(a)..egui::text::ByteIndex(b), format: f });
+        // An inlay's room before it.
+        let lead = room.binary_search_by_key(&a, |r| r.0).map_or(0.0, |k| room[k].1);
+        job.sections.push(egui::text::LayoutSection { leading_space: lead, byte_range: egui::text::ByteIndex(a)..egui::text::ByteIndex(b), format: f });
     }
     // Foldable: blocks and statements over more than a line.
     let mut spans_: Vec<Range<usize>> = if text.len() < 2_000_000 { crate::sql::split(text, cx.dialect, cx.settings.blank_line_splits).into_iter().map(|r| r.start..r.start + text[r.clone()].trim_end().len()).filter(|r| text[r.clone()].contains('\n')).collect() } else { Vec::new() };
@@ -670,6 +689,36 @@ fn layout_veiled(text: &str, cx: &Ctx, pair: Option<(usize, usize)>, font: f32, 
     foldable.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     foldable.dedup_by_key(|f| f.0);
     (job, Found { blocks: if pal.frames { blocks } else { Vec::new() }, foldable, bands: if own_bands { bands } else { Vec::new() }, blank_bands: if own_bands { blank_bands } else { Vec::new() } })
+}
+
+/// The inlays drawn in the room left for them (before their places).
+fn paint_inlays(ui: &egui::Ui, text: &str, st: &EditorState, output: &egui::text_edit::TextEditOutput, char_w: f32, cx: &Ctx) {
+    let list = &st.inlays_shown;
+    if list.is_empty() || output.galley.text() != text {
+        return;
+    }
+    let font = FontId::monospace(cx.settings.font_size * INLAY_SCALE);
+    let color = ui.visuals().weak_text_color();
+    let fill = if cx.dark { Color32::from_white_alpha(14) } else { Color32::from_black_alpha(12) };
+    let painter = ui.painter().with_clip_rect(output.text_clip_rect);
+    let clip = output.text_clip_rect;
+    for i in list {
+        if i.at > text.len() || !text.is_char_boundary(i.at) {
+            continue;
+        }
+        let w = inlay_width(&i.label, char_w);
+        let at = output.galley.pos_from_cursor(egui::text::CCursor::new(char_of(text, i.at))).translate(output.galley_pos.to_vec2());
+        if at.max.y < clip.min.y || at.min.y > clip.max.y {
+            continue;
+        }
+        let r = egui::Rect::from_min_max(egui::pos2(at.min.x - w + 5.0, at.min.y + 1.0), egui::pos2(at.min.x - 3.0, at.max.y - 1.0));
+        // (Not where no room was left: a folded or hidden place.)
+        if r.width() < 6.0 || r.min.x < output.galley_pos.x - 1.0 {
+            continue;
+        }
+        painter.rect_filled(r, 3.0, fill);
+        painter.text(egui::pos2(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, &i.label, font.clone(), color);
+    }
 }
 
 /// Replaces `r` with `with` and puts the cursor after it (or at "$0").
@@ -1672,13 +1721,30 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let hidden: Vec<Range<usize>> = if s.len() == text_len { hidden.clone() } else { Vec::new() };
         // (The caret's line as of the text before an edit: the line typed
         // in stays shown.)
-        let veiled: Vec<Range<usize>> = if cx.settings.hide_directive_dashes { directive_dashes(s, caret_shown) } else { Vec::new() };
-        (key, s, &hidden, &veiled).hash(&mut h);
+        let mut veiled: Vec<Range<usize>> = if cx.settings.hide_directive_dashes { directive_dashes(s, caret_shown) } else { Vec::new() };
+        if cx.settings.hide_hint_marks {
+            veiled.extend(crate::sql::embed::hint_marks(s, cx.dialect, caret_shown));
+            veiled.sort_by_key(|r| r.start);
+        }
+        // Inlays: worked out once per text.
+        let want = crate::sql::inlay::Want { union_names: cx.settings.inlay_union, params: cx.settings.inlay_params };
+        let th = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (s, cx.dialect, want, cx.routines.len()).hash(&mut h);
+            h.finish()
+        };
+        if st.inlays.as_ref().is_none_or(|(x, _)| *x != th) {
+            st.inlays = Some((th, crate::sql::inlay::find(s, cx.dialect, cx.routines, want)));
+        }
+        let shown: Vec<crate::sql::inlay::Inlay> = st.inlays.as_ref().map_or(Vec::new(), |(_, v)| v.iter().filter(|i| !hidden.iter().chain(&veiled).any(|r| r.start < i.at && i.at <= r.end)).cloned().collect());
+        let room: Vec<(usize, f32)> = shown.iter().map(|i| (i.at, inlay_width(&i.label, char_w))).collect();
+        st.inlays_shown = shown;
+        (key, s, &hidden, &veiled, th).hash(&mut h);
         let k = h.finish();
         let job = match &st.job {
             Some((kk, j)) if *kk == k => j.clone(),
             _ => {
-                let (j, found) = layout_veiled(s, cx, pair, font, mono_bold, &hidden, &veiled, true);
+                let (j, found) = layout_veiled(s, cx, pair, font, mono_bold, &hidden, &veiled, &room, true);
                 st.job = Some((k, j.clone()));
                 st.blocks = found.blocks;
                 st.foldable = found.foldable;
@@ -1823,6 +1889,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
     }
     block_mouse_and_paint(ui, &ctx, id, text, st, &output, alt_press, under_block, char_w);
+    paint_inlays(ui, text, st, &output, char_w, cx);
     follow_links(ui, &ctx, id, text, st, &output, cx, &mut out);
 
     // Line numbers, error dots.

@@ -8,6 +8,7 @@ pub mod complete;
 pub mod embed;
 pub mod fmt;
 pub mod help;
+pub mod inlay;
 pub mod follow;
 pub mod lex;
 pub mod names;
