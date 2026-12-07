@@ -235,6 +235,14 @@ pub struct Settings {
     /// Confirm UPDATE / DELETE without WHERE before running.
     pub confirm_unsafe: bool,
     pub autosave_secs: u64,
+    /// Language models (Ollama, services) to talk to; the one in use.
+    pub ai_providers: Vec<crate::ai::Provider>,
+    pub ai_provider: String,
+    /// The model may run queries, changes too (off: it only reads what the
+    /// app knows and writes code).
+    pub ai_run: bool,
+    /// Where the model's documents go (None: Documents/zapros).
+    pub ai_docs: Option<PathBuf>,
     /// The script tabs' ✕: always there, or only under the pointer.
     pub close_always: bool,
     /// A colour scheme's id ("" — the standard look, by `theme`).
@@ -309,6 +317,10 @@ impl Default for Settings {
             scheme_code: true,
             confirm_unsafe: true,
             autosave_secs: 3,
+            ai_providers: Vec::new(),
+            ai_provider: String::new(),
+            ai_run: false,
+            ai_docs: None,
             embedded_sql: true,
             hide_directive_dashes: true,
             hide_hint_marks: true,

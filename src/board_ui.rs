@@ -1222,8 +1222,19 @@ fn wide_enough(sizes: &[Vec2], gap: f32) -> f32 {
 /// its tables and views as the hints know them, each schema in a zone of
 /// its own, tables linked to each other near each other.
 pub fn add_schema(app: &mut App, b: &mut Board, conn: &str, schema: Option<&str>, at: Pos2) {
+    add_rels(app, b, conn, schema, None, at);
+}
+
+/// Some of a connection's tables (by name, or schema.name), laid out as a
+/// schema's are.
+pub fn add_tables(app: &mut App, b: &mut Board, conn: &str, names: &[String], at: Pos2) {
+    add_rels(app, b, conn, None, Some(names), at);
+}
+
+fn add_rels(app: &mut App, b: &mut Board, conn: &str, schema: Option<&str>, only: Option<&[String]>, at: Pos2) {
     let h = app.hints_of(Some(conn));
-    let mut rels: Vec<&crate::db::Relation> = h.rels.iter().filter(|r| schema.is_none_or(|s| r.schema.eq_ignore_ascii_case(s))).collect();
+    let wanted = |r: &crate::db::Relation| only.is_none_or(|v| v.iter().any(|n| n.eq_ignore_ascii_case(&r.name) || n.eq_ignore_ascii_case(&format!("{}.{}", r.schema, r.name))));
+    let mut rels: Vec<&crate::db::Relation> = h.rels.iter().filter(|r| schema.is_none_or(|s| r.schema.eq_ignore_ascii_case(s)) && wanted(r)).collect();
     if rels.is_empty() {
         if app.live.contains_key(conn) {
             app.refresh_relations(conn);

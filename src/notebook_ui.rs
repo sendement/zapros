@@ -347,6 +347,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         app.sync.take_over(&tab.id);
         app.save_session();
     }
+    crate::ai_ui::edit_bar(app, ui, &tab.id);
     let held = app.sync.held_elsewhere(&tab.id);
     // Markdown cells being edited (the rest shown), each until switched back.
     let md_edit = app.rt.get(&tab.id).map(|r| r.md_edit.clone()).unwrap_or_default();

@@ -1,0 +1,625 @@
+//! The talk with a language model: a panel at the window's right; the code
+//! it changed marked in the editor (kept or taken back); its settings.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use crossbeam_channel::{Receiver, Sender};
+use egui::{Color32, RichText};
+
+use crate::ai::{self, tools, Api, Call, Ev, Msg, Provider, Role};
+use crate::app::App;
+use crate::i18n::t;
+
+/// The model changed a tab's code (or a notebook's cell): as it was, as it
+/// made it.
+#[derive(Clone, Debug, Default)]
+pub struct AiEdit {
+    pub before: String,
+    pub after: String,
+    pub cell: Option<String>,
+}
+
+#[derive(Default)]
+pub struct AiState {
+    pub open: bool,
+    pub history: Vec<Msg>,
+    /// Said here only (not to the model): after so many messages, what.
+    pub notes: Vec<(usize, String)>,
+    pub draft: String,
+    /// The answer as it comes.
+    pub streaming: String,
+    turn: Option<Live>,
+    /// Documents it wrote (shown to open).
+    pub files: Vec<PathBuf>,
+    /// The input takes the keys next frame.
+    pub focus: bool,
+}
+
+/// A turn going on.
+struct Live {
+    rx: Receiver<Ev>,
+    back: Sender<Vec<Msg>>,
+    stop: Arc<AtomicBool>,
+    /// The tools asked for this round: their answers as they come.
+    answers: Vec<(Call, Option<Msg>, Option<tools::Wait>)>,
+    since: Instant,
+}
+
+fn chat_path() -> PathBuf {
+    crate::config::data_dir().join("ai").join("chat.json")
+}
+
+impl AiState {
+    pub fn load() -> AiState {
+        AiState { history: crate::config::load(&chat_path()), ..Default::default() }
+    }
+
+    fn save(&self) {
+        crate::config::save(&chat_path(), &self.history).ok();
+    }
+
+    pub fn busy(&self) -> bool {
+        self.turn.is_some()
+    }
+}
+
+/// Asked from elsewhere (the editor's menu, an error's link): done next
+/// frame.
+#[derive(Clone, Debug)]
+pub enum Ask {
+    /// Code to talk about: put in the input.
+    Code(String),
+    /// An error to look into: asked at once.
+    Error(String),
+    /// The panel shown or hidden.
+    Toggle,
+}
+
+fn ask_id() -> egui::Id {
+    egui::Id::new("ai-ask")
+}
+
+pub fn ask_later(ctx: &egui::Context, a: Ask) {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Ask>>(ask_id()).push(a));
+    ctx.request_repaint();
+}
+
+/// The provider in use.
+pub fn provider(app: &App) -> Option<Provider> {
+    let s = &app.settings;
+    s.ai_providers.iter().find(|p| p.id == s.ai_provider).or(s.ai_providers.first()).cloned()
+}
+
+/// Sends `text` (a new turn).
+pub fn send(app: &mut App, text: String) {
+    if text.trim().is_empty() || app.ai.busy() {
+        return;
+    }
+    app.ai.open = true;
+    let Some(p) = provider(app) else {
+        app.ai.notes.push((app.ai.history.len(), t("Модель не настроена: добавьте её в настройках → ИИ", "No model set: add one in the settings → AI").into()));
+        return;
+    };
+    app.ai.history.push(Msg::user(text));
+    app.ai.save();
+    let key = if p.api.wants_key() { p.key() } else { None };
+    let turn = ai::Turn { provider: p, key, system: system(app), history: app.ai.history.clone(), tools: tools::defs(app.settings.ai_run) };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (btx, brx) = crossbeam_channel::unbounded();
+    let stop = Arc::new(AtomicBool::new(false));
+    ai::start(turn, tx, brx, stop.clone(), app.ctx.clone());
+    app.ai.streaming.clear();
+    app.ai.turn = Some(Live { rx, back: btx, stop, answers: Vec::new(), since: Instant::now() });
+}
+
+/// What the model's told first: where it is, what it may do.
+fn system(app: &App) -> String {
+    let ru = crate::i18n::is_ru();
+    let tab = app.tab();
+    let conn = app.tab_conn(app.ws(), tab);
+    let conn_s = conn.as_deref().and_then(|c| app.spec(c).map(|s| format!("{c} (\"{}\", {})", s.name, s.kind.name()))).unwrap_or_else(|| "none".into());
+    let conns: Vec<String> = app.conns.list.iter().map(|s| format!("{} \"{}\" {}", s.id, s.name, s.kind.name())).collect();
+    format!(
+        "You are the assistant inside zapros, a SQL IDE (PostgreSQL, MySQL/MariaDB, ClickHouse, Oracle, SQLite). Answer in {lang}, short and to the point.\n\
+You see the app through tools: tabs (scripts and notebooks), their results and errors, the databases' tables and keys, boards (diagrams), dashboards; you can edit the code (edit_tab: the user sees the changed places and may take them back), open tabs, make boards, dashboards and documents (PDF, DOCX, XLSX, Markdown), and keep notes of your own between talks.\n\
+Read before you change: read_tab first; edits with `find` texts copied exactly. Don't guess tables or columns: list_tables, describe_table. Code in answers: in ```sql blocks. Scripts may hold zapros' directives in comments (-- @set x = …, -- @if, -- @fun …): keep them.\n\
+Running queries: {run}.\n\
+The current tab: {tid} \"{title}\" on {conn_s}.\n\
+Connections: {conns}.\n\
+Your notes:\n{notes}\n\
+Documents are written to {docs}.",
+        lang = if ru { "Russian" } else { "English" },
+        run = if app.settings.ai_run { "allowed (run_sql, in a session of your own; say what you'll run and why before changing data)" } else { "not allowed (the user hasn't turned it on): write the code, the user runs it" },
+        tid = tab.id,
+        title = tab.title,
+        conns = if conns.is_empty() { "none".into() } else { conns.join("; ") },
+        notes = tools::notes_index(),
+        docs = tools::docs_dir(app).display(),
+    )
+}
+
+/// Each frame: what was asked from elsewhere, the turn's news, the tools
+/// it asks for run.
+pub fn tick(app: &mut App, ctx: &egui::Context) {
+    let asks: Vec<Ask> = ctx.data_mut(|d| d.remove_temp(ask_id())).unwrap_or_default();
+    for a in asks {
+        match a {
+            Ask::Code(code) => {
+                app.ai.open = true;
+                app.ai.focus = true;
+                let fence = if code.ends_with('\n') { "" } else { "\n" };
+                if !app.ai.draft.is_empty() && !app.ai.draft.ends_with('\n') {
+                    app.ai.draft.push('\n');
+                }
+                app.ai.draft.push_str(&format!("```sql\n{code}{fence}```\n"));
+            }
+            Ask::Toggle => {
+                app.ai.open = !app.ai.open;
+                app.ai.focus = app.ai.open;
+            }
+            Ask::Error(e) => {
+                let q = format!("{}\n\n{e}", t("Разбери эту ошибку в текущей вкладке и предложи исправление.", "Look into this error in the current tab and suggest a fix."));
+                send(app, q);
+            }
+        }
+    }
+    let Some(live) = app.ai.turn.as_mut() else { return };
+    let mut said: Vec<Msg> = Vec::new();
+    let mut done = false;
+    let mut failed = None;
+    while let Ok(ev) = live.rx.try_recv() {
+        match ev {
+            Ev::Delta(d) => app.ai.streaming.push_str(&d),
+            Ev::Said(m) => said.push(m),
+            Ev::Failed(e) => failed = Some(e),
+            Ev::Done => done = true,
+        }
+    }
+    if live.answers.is_empty() || !said.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    for m in said {
+        app.ai.streaming.clear();
+        let calls = m.calls.clone();
+        app.ai.history.push(m);
+        for c in calls {
+            let ex = tools::run(app, &c);
+            let live = app.ai.turn.as_mut().expect("turn");
+            match ex {
+                tools::Exec::Done(s) => {
+                    let msg = Msg::tool(&c, s);
+                    live.answers.push((c, Some(msg), None));
+                }
+                tools::Exec::Wait(w) => live.answers.push((c, None, Some(w))),
+            }
+        }
+    }
+    // Queries it ran: their answers once over.
+    let waiting: Vec<(usize, String)> = app.ai.turn.as_ref().map_or(Vec::new(), |l| l.answers.iter().enumerate().filter_map(|(k, (_, m, w))| if m.is_none() { w.as_ref().and_then(|w| tools::waited(app, w)).map(|s| (k, s)) } else { None }).collect());
+    let live = app.ai.turn.as_mut().expect("turn");
+    for (k, s) in waiting {
+        let c = live.answers[k].0.clone();
+        live.answers[k].1 = Some(Msg::tool(&c, s));
+    }
+    if !live.answers.is_empty() && live.answers.iter().all(|a| a.1.is_some()) {
+        let v: Vec<Msg> = live.answers.drain(..).filter_map(|a| a.1).collect();
+        live.back.send(v.clone()).ok();
+        app.ai.history.extend(v);
+    } else if !live.answers.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    if let Some(e) = failed {
+        app.ai.notes.push((app.ai.history.len(), e));
+    }
+    if done {
+        if !app.ai.streaming.is_empty() {
+            // (Stopped mid-answer: what came is kept.)
+            let text = std::mem::take(&mut app.ai.streaming);
+            app.ai.history.push(Msg { role: Role::Assistant, text, calls: Vec::new(), call_id: String::new(), name: String::new() });
+        }
+        app.ai.turn = None;
+        drop_dangling(&mut app.ai.history);
+        app.ai.save();
+    }
+}
+
+/// Calls never answered (stopped): left out, so the next turn's history
+/// stays as the services want it.
+fn drop_dangling(h: &mut Vec<Msg>) {
+    let answered: Vec<String> = h.iter().filter(|m| m.role == Role::Tool).map(|m| m.call_id.clone()).collect();
+    for m in h.iter_mut().filter(|m| m.role == Role::Assistant) {
+        m.calls.retain(|c| answered.contains(&c.id));
+    }
+    h.retain(|m| !(m.role == Role::Assistant && m.text.trim().is_empty() && m.calls.is_empty()));
+}
+
+pub fn stop(app: &mut App) {
+    if let Some(l) = &app.ai.turn {
+        l.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The panel at the window's right.
+pub fn panel(app: &mut App, ui: &mut egui::Ui) {
+    if !app.ai.open {
+        return;
+    }
+    let v = ui.visuals().clone();
+    let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.045 } else { 0.035 });
+    // (Its card's top as the tabs' sheet's; the window's ground round it.)
+    let top = ui.ctx().data(|d| d.get_temp::<egui::Rect>(egui::Id::new(crate::ui::SHEET_KEY))).map_or(40.0, |r| r.top() - ui.max_rect().top());
+    egui::Panel::right("ai-panel")
+        .frame(egui::Frame::NONE.fill(crate::ui::backdrop(&v)).inner_margin(egui::Margin { left: 4, right: 6, top: top.round() as i8, bottom: 2 }))
+        .show_separator_line(false)
+        .resizable(true)
+        .default_size(360.0)
+        .size_range(260.0..=900.0)
+        .show(ui, |ui| {
+            egui::Frame::NONE.fill(ground).corner_radius(6).inner_margin(egui::Margin { left: 10, right: 8, top: 6, bottom: 8 }).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                body(app, ui)
+            });
+        });
+}
+
+fn body(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("💬 {}", t("ИИ", "AI"))).strong().size(15.0));
+        let provs = app.settings.ai_providers.clone();
+        if let Some(cur) = provider(app) {
+            egui::ComboBox::from_id_salt("ai-model").selected_text(RichText::new(format!("{} · {}", cur.name, cur.model)).small()).width(170.0).show_ui(ui, |ui| {
+                for p in &provs {
+                    if ui.selectable_label(p.id == cur.id, format!("{} · {}", p.name, p.model)).clicked() {
+                        app.settings.ai_provider = p.id.clone();
+                        app.save_settings();
+                    }
+                }
+            });
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if crate::ui::close_cross(ui).on_hover_text(t("Скрыть панель", "Hide the panel")).clicked() {
+                app.ai.open = false;
+            }
+            if ui.add_enabled(!app.ai.busy() && !app.ai.history.is_empty(), egui::Button::new("🗑").frame(false)).on_hover_text(t("Новый разговор (этот забудется)", "A new talk (this one's forgotten)")).clicked() {
+                app.ai.history.clear();
+                app.ai.notes.clear();
+                app.ai.files.clear();
+                app.ai.save();
+            }
+            if ui.add(egui::Button::new("⚙").frame(false)).on_hover_text(t("Настройки ИИ", "AI settings")).clicked() {
+                open_settings(app, ui.ctx());
+            }
+        });
+    });
+    if app.settings.ai_providers.is_empty() {
+        ui.add_space(20.0);
+        ui.label(t("Подключите модель: локальную через Ollama или сервис (OpenAI-совместимый, Anthropic).", "Connect a model: a local one through Ollama, or a service (OpenAI-compatible, Anthropic)."));
+        ui.add_space(6.0);
+        if ui.button(t("Открыть настройки ИИ", "Open the AI settings")).clicked() {
+            open_settings(app, ui.ctx());
+        }
+        return;
+    }
+    if app.settings.ai_run {
+        ui.label(RichText::new(t("⚠ Модели разрешено выполнять запросы", "⚠ The model may run queries")).small().color(crate::ui::RED));
+    }
+    ui.separator();
+    // The input at the bottom; the talk above it.
+    let input_h = 110.0;
+    let talk_h = (ui.available_height() - input_h).max(80.0);
+    egui::ScrollArea::vertical().id_salt("ai-talk").max_height(talk_h).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+        talk(app, ui);
+    });
+    ui.separator();
+    input(app, ui);
+}
+
+fn open_settings(app: &mut App, ctx: &egui::Context) {
+    app.settings_open = true;
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-page"), crate::dialogs::AI_PAGE));
+}
+
+fn talk(app: &mut App, ui: &mut egui::Ui) {
+    let h = app.ai.history.clone();
+    let user_fill = ui.visuals().selection.bg_fill.gamma_multiply(0.35);
+    let mut notes = app.ai.notes.iter().peekable();
+    for (k, m) in h.iter().enumerate() {
+        while let Some((at, n)) = notes.peek() {
+            if *at > k {
+                break;
+            }
+            ui.label(RichText::new(format!("⚠ {n}")).color(crate::ui::RED));
+            notes.next();
+        }
+        match m.role {
+            Role::User => {
+                ui.add_space(6.0);
+                egui::Frame::NONE.fill(user_fill).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    crate::notebook_ui::markdown(ui, &m.text);
+                });
+            }
+            Role::Assistant => {
+                ui.add_space(4.0);
+                if !m.text.trim().is_empty() {
+                    crate::notebook_ui::markdown(ui, &m.text);
+                }
+                for c in &m.calls {
+                    let args = c.args.to_string();
+                    let short: String = args.chars().take(70).collect();
+                    ui.label(RichText::new(format!("⚙ {} {short}{}", c.name, if args.chars().count() > 70 { "…" } else { "" })).small().weak()).on_hover_text(args.chars().take(3000).collect::<String>());
+                }
+            }
+            Role::Tool => {
+                let id = ui.id().with(("ai-tool", k));
+                egui::CollapsingHeader::new(RichText::new(format!("↳ {}", m.name)).small().weak()).id_salt(id).default_open(false).show(ui, |ui| {
+                    let s: String = m.text.chars().take(6000).collect();
+                    ui.label(RichText::new(s).small().monospace());
+                });
+            }
+        }
+    }
+    for (_, n) in notes {
+        ui.label(RichText::new(format!("⚠ {n}")).color(crate::ui::RED));
+    }
+    if app.ai.busy() {
+        if !app.ai.streaming.is_empty() {
+            crate::notebook_ui::markdown(ui, &app.ai.streaming);
+        }
+        ui.horizontal(|ui| {
+            ui.spinner();
+            if let Some(l) = &app.ai.turn {
+                crate::app::stopwatch_label(ui, l.since, true);
+            }
+        });
+    }
+    // Documents it wrote.
+    let files = app.ai.files.clone();
+    for f in files {
+        ui.horizontal(|ui| {
+            let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if ui.button(format!("📄 {name}")).on_hover_text(f.display().to_string()).clicked() {
+                open_path(&f);
+            }
+            if ui.small_button(t("папка", "folder")).clicked() {
+                if let Some(d) = f.parent() {
+                    open_path(d);
+                }
+            }
+        });
+    }
+}
+
+fn input(app: &mut App, ui: &mut egui::Ui) {
+    let id = egui::Id::new("ai-input");
+    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) && ui.memory(|m| m.has_focus(id));
+    if enter {
+        // (The Enter itself not typed in.)
+        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+    let r = ui.add(egui::TextEdit::multiline(&mut app.ai.draft).id(id).desired_rows(3).desired_width(f32::INFINITY).hint_text(t("Спросите о коде, ошибке, данных… (Enter — отправить, Shift+Enter — перенос)", "Ask about the code, an error, the data… (Enter: send, Shift+Enter: new line)")));
+    if app.ai.focus {
+        r.request_focus();
+        app.ai.focus = false;
+    }
+    ui.horizontal(|ui| {
+        if app.ai.busy() {
+            if ui.button(format!("■ {}", t("Стоп", "Stop"))).clicked() {
+                stop(app);
+            }
+        } else if ui.add_enabled(!app.ai.draft.trim().is_empty(), egui::Button::new(format!("➤ {}", t("Отправить", "Send")))).clicked() || enter && !app.ai.draft.trim().is_empty() {
+            let text = std::mem::take(&mut app.ai.draft);
+            send(app, text.trim().to_string());
+        }
+        let k = crate::keys::label(&app.settings.keys, crate::keys::Cmd::Ai);
+        ui.label(RichText::new(format!("{k} — {}", t("код из редактора", "code from the editor"))).small().weak());
+    });
+}
+
+/// A file or folder in its program.
+pub fn open_path(p: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("explorer").arg(p).spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(p).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(p).spawn();
+    let _ = r;
+}
+
+/// Over a tab's code the model changed: keep it, or take it back.
+pub fn edit_bar(app: &mut App, ui: &mut egui::Ui, tab_id: &str) {
+    let Some(e) = app.rt.get(tab_id).and_then(|r| r.ai_edit.clone()) else { return };
+    // (Changed by hand since: taken as kept.)
+    let now = app.session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == tab_id).map(|tb| match (&e.cell, &tb.notebook) {
+        (Some(c), Some(nb)) => nb.cells.iter().find(|x| x.id == *c).map(|x| x.text.clone()).unwrap_or_default(),
+        _ => tb.text.clone(),
+    });
+    if now.as_deref() != Some(e.after.as_str()) {
+        if let Some(r) = app.rt.get_mut(tab_id) {
+            r.ai_edit = None;
+        }
+        return;
+    }
+    let green = Color32::from_rgb(80, 200, 110);
+    let mut keep = false;
+    let mut undo = false;
+    egui::Frame::NONE.fill(green.gamma_multiply(0.15)).corner_radius(4).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            keep = ui.button(format!("✔ {}", t("Оставить", "Keep"))).clicked();
+            undo = ui.button(format!("↶ {}", t("Вернуть как было", "Take it back"))).clicked();
+            ui.label(RichText::new(format!("💬 {}", if e.cell.is_some() { t("ИИ изменил блок", "The AI changed a cell") } else { t("ИИ изменил код (отмечено зелёным)", "The AI changed the code (marked green)") })));
+        });
+    });
+    if keep || undo {
+        if undo {
+            for tb in app.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).filter(|tb| tb.id == tab_id) {
+                match (&e.cell, &mut tb.notebook) {
+                    (Some(c), Some(nb)) => {
+                        if let Some(x) = nb.cells.iter_mut().find(|x| x.id == *c) {
+                            x.text = e.before.clone();
+                        }
+                    }
+                    _ => tb.text = e.before.clone(),
+                }
+            }
+            app.touch();
+        }
+        if let Some(r) = app.rt.get_mut(tab_id) {
+            r.ai_edit = None;
+            r.ed.ai_marks.clear();
+        }
+    }
+}
+
+// --- Settings ---
+
+/// Models' lists asked of the providers (by provider's id).
+fn model_lists() -> &'static Mutex<std::collections::HashMap<String, Result<Vec<String>, String>>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<String, Result<Vec<String>, String>>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn fetch_models(p: &Provider, key: Option<String>, ctx: &egui::Context) {
+    let (p, ctx) = (p.clone(), ctx.clone());
+    model_lists().lock().unwrap().insert(p.id.clone(), Ok(vec![t("загрузка…", "loading…").to_string()]));
+    std::thread::spawn(move || {
+        let r = ai::models(&p, key.as_deref());
+        model_lists().lock().unwrap().insert(p.id.clone(), r);
+        ctx.request_repaint();
+    });
+}
+
+pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::config::Settings) {
+    let ctx = ui.ctx().clone();
+    ui.label(t("Модели, с которыми можно говорить о коде: локальные через Ollama или внешние сервисы. Модель видит вкладки, результаты, схемы баз (таблицы, ключи), доски и дашборды — внешнему сервису уходит то, что она запросит.", "Models to talk about the code with: local ones through Ollama, or services. The model sees the tabs, results, the databases' schemas (tables, keys), boards and dashboards: a service gets what it asks for."));
+    ui.add_space(8.0);
+    let mut remove = None;
+    let n = s.ai_providers.len();
+    for k in 0..n {
+        let p = &mut s.ai_providers[k];
+        let active = s.ai_provider == p.id || s.ai_provider.is_empty() && k == 0;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.radio(active, "").on_hover_text(t("Эта — в работе", "This one in use")).clicked() {
+                    s.ai_provider = s.ai_providers[k].id.clone();
+                }
+                let p = &mut s.ai_providers[k];
+                ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(160.0).hint_text(t("название", "name")));
+                egui::ComboBox::from_id_salt(("ai-api", k)).selected_text(p.api.label()).show_ui(ui, |ui| {
+                    for a in Api::ALL {
+                        ui.selectable_value(&mut p.api, a, a.label());
+                    }
+                });
+                if ui.add(crate::ui::tinted(t("Удалить", "Delete").into(), crate::ui::RED)).clicked() {
+                    remove = Some(k);
+                }
+            });
+            let p = &mut s.ai_providers[k];
+            egui::Grid::new(("ai-prov", k)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(t("Адрес", "Address"));
+                ui.add(egui::TextEdit::singleline(&mut p.url).desired_width(340.0).hint_text(p.api.default_url()));
+                ui.end_row();
+                if p.api.wants_key() {
+                    ui.label(t("Ключ API", "API key"));
+                    key_field(ui, p);
+                    ui.end_row();
+                }
+                ui.label(t("Модель", "Model"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut p.model).desired_width(240.0).hint_text(t("имя модели", "the model's name")));
+                    let list = model_lists().lock().unwrap().get(&p.id).cloned();
+                    egui::ComboBox::from_id_salt(("ai-models", k)).selected_text("▾").width(30.0).show_ui(ui, |ui| match &list {
+                        Some(Ok(v)) => {
+                            for m in v {
+                                if ui.selectable_label(p.model == *m, m).clicked() {
+                                    p.model = m.clone();
+                                }
+                            }
+                        }
+                        Some(Err(e)) => {
+                            ui.label(RichText::new(e).color(crate::ui::RED));
+                        }
+                        None => {
+                            ui.label(t("Нажмите «Список моделей»", "Press \"Models\""));
+                        }
+                    });
+                    if ui.button(t("⟳ Список моделей", "⟳ Models")).clicked() {
+                        let key = if p.api.wants_key() { p.key() } else { None };
+                        fetch_models(p, key, &ctx);
+                    }
+                });
+                ui.end_row();
+            });
+            if let Some(Err(e)) = model_lists().lock().unwrap().get(&p.id) {
+                ui.label(RichText::new(e).small().color(crate::ui::RED));
+            }
+        });
+        ui.add_space(4.0);
+    }
+    if let Some(k) = remove {
+        let p = s.ai_providers.remove(k);
+        crate::secrets::remove(&p.key_id());
+        if s.ai_provider == p.id {
+            s.ai_provider = s.ai_providers.first().map(|p| p.id.clone()).unwrap_or_default();
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(t("Добавить:", "Add:"));
+        for a in Api::ALL {
+            if ui.button(a.label()).clicked() {
+                let p = Provider { id: crate::db::new_id(), name: a.label().into(), api: a, url: String::new(), model: String::new() };
+                if s.ai_providers.is_empty() {
+                    s.ai_provider = p.id.clone();
+                }
+                s.ai_providers.push(p);
+            }
+        }
+    });
+    ui.add_space(14.0);
+    ui.separator();
+    ui.checkbox(&mut s.ai_run, RichText::new(t("Разрешить модели выполнять запросы и изменять базу", "Let the model run queries and change the database")).strong());
+    ui.label(
+        RichText::new(t(
+            "⚠ Включайте, только если понимаете риски: модель может ошибиться или понять задачу не так и выполнить запрос, который изменит или удалит данные, нагрузит сервер, а данные из базы уйдут в модель (во внешний сервис — если она внешняя). Запросы идут в отдельной сессии от её имени. По умолчанию выключено: модель только читает то, что приложение уже знает, и пишет код, а запускаете его вы.",
+            "⚠ Turn it on only if you understand the risks: the model may err or take the task wrong and run a query that changes or deletes data or loads the server, and the database's data go to the model (to a service, if it's one). Its queries run in a session of their own. Off by default: the model only reads what the app already knows and writes code; you run it.",
+        ))
+        .small()
+        .color(crate::ui::RED),
+    );
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.label(t("Папка для документов", "Documents' folder"));
+        let mut d = s.ai_docs.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let def = dirs::document_dir().unwrap_or_default().join("zapros");
+        if ui.add(egui::TextEdit::singleline(&mut d).desired_width(320.0).hint_text(def.display().to_string())).changed() {
+            s.ai_docs = (!d.trim().is_empty()).then(|| PathBuf::from(d.trim()));
+        }
+    });
+    ui.add_space(6.0);
+    ui.label(RichText::new(format!("{} {}", t("Свои заметки модель хранит в", "The model keeps its own notes in"), crate::config::data_dir().join("ai").join("notes.json").display())).small().weak());
+}
+
+/// The key: typed, then saved with the passwords (never in the settings).
+fn key_field(ui: &mut egui::Ui, p: &Provider) {
+    let id = egui::Id::new(("ai-key", &p.id));
+    let (mut typed, saved): (String, Option<bool>) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let saved = saved.unwrap_or_else(|| p.key().is_some());
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut typed).password(true).desired_width(240.0).hint_text(if saved { t("сохранён — введите, чтобы заменить", "saved: type to replace") } else { t("ключ", "the key") }));
+        if ui.add_enabled(!typed.trim().is_empty(), egui::Button::new(t("Сохранить ключ", "Save the key"))).clicked() {
+            let _ = crate::secrets::set(&p.key_id(), typed.trim());
+            typed.clear();
+            ui.data_mut(|d| d.insert_temp(id, (String::new(), Some(true))));
+            return;
+        }
+        if saved {
+            ui.label(RichText::new("✔").color(Color32::from_rgb(80, 180, 90)));
+        }
+        ui.data_mut(|d| d.insert_temp(id, (typed.clone(), Some(saved))));
+    });
+}

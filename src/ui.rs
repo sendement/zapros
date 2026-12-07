@@ -1366,7 +1366,8 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             app.session.results_height = got;
             app.touch();
         }
-        if app.session.outline {
+        // (Beside the AI's chat when there's room only.)
+        if app.session.outline && !(app.ai.open && ui.available_width() < 760.0) {
             side_panel(app, ui, crate::outline_ui::panel);
         }
         let ws = app.ws().clone();
@@ -1381,6 +1382,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             app.sync.take_over(&tab_id);
             app.save_session();
         }
+        crate::ai_ui::edit_bar(app, ui, &tab_id);
         let held = app.sync.held_elsewhere(&tab_id);
         let mut rt = app.rt.remove(&tab_id).unwrap_or_default();
         let wi = app.session.active;

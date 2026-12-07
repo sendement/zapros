@@ -5203,3 +5203,115 @@ fn idle_frames_write_nothing() {
     h.run();
     assert!(!h.state().dirty);
 }
+
+/// A model's server that answers each request with the next of `replies`
+/// (Ollama's stream); the requests' bodies kept.
+fn fake_model(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let g = got.clone();
+    std::thread::spawn(move || {
+        for (k, s) in l.incoming().enumerate() {
+            let Ok(mut s) = s else { break };
+            let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).ok();
+            g.lock().unwrap().push(String::from_utf8_lossy(&body).to_string());
+            let reply = replies.get(k).cloned().unwrap_or_else(|| "{\"message\":{\"content\":\"?\"},\"done\":true}\n".into());
+            write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).ok();
+        }
+    });
+    (url, got)
+}
+
+fn ai_wait(h: &mut Harness<'static, App>) {
+    for _ in 0..600 {
+        h.step();
+        if !h.state().ai.busy() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the AI's turn didn't end");
+}
+
+/// The chat: the model reads the tab, fixes it (the place marked, taken
+/// back by the bar), answers; running a query only when allowed.
+#[test]
+fn ai_chat_reads_edits_and_runs() {
+    let src = "select 1;\nselect * from orderz;\n";
+    let (mut h, _g) = harness("ai", src, false);
+    let call = |name: &str, args: &str| format!("{{\"message\":{{\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"{name}\",\"arguments\":{args}}}}}]}},\"done\":true}}\n");
+    let (url, got) = fake_model(vec![
+        call("read_tab", "{}"),
+        call("edit_tab", r#"{"edits":[{"find":"orderz","replace":"orders"}]}"#),
+        "{\"message\":{\"content\":\"Исправил **опечатку**: \"},\"done\":false}\n{\"message\":{\"content\":\"`orderz` → `orders`.\"},\"done\":true}\n".into(),
+        call("run_sql", r#"{"sql":"select 2 as x"}"#),
+        "{\"message\":{\"content\":\"Готово.\"},\"done\":true}\n".into(),
+        call("run_sql", r#"{"sql":"select 3 as y"}"#),
+        "{\"message\":{\"content\":\"Готово.\"},\"done\":true}\n".into(),
+    ]);
+    h.state_mut().settings.ai_providers = vec![crate::ai::Provider { id: "p".into(), name: "Local".into(), api: crate::ai::Api::Ollama, url, model: "test".into() }];
+    h.state_mut().settings.ai_provider = "p".into();
+    crate::ai_ui::send(h.state_mut(), "почини".into());
+    ai_wait(&mut h);
+    let id = h.state().tab().id.clone();
+    {
+        let st = h.state();
+        assert_eq!(st.tab().text, "select 1;\nselect * from orders;\n");
+        let roles: Vec<_> = st.ai.history.iter().map(|m| m.role).collect();
+        use crate::ai::Role::*;
+        assert_eq!(roles, vec![User, Assistant, Tool, Assistant, Tool, Assistant], "{:?}", st.ai.notes);
+        assert!(st.ai.history[2].text.contains("orderz"), "read_tab gave the text");
+        assert!(st.ai.history[5].text.contains("опечатку"));
+        assert!(st.rt[&id].ai_edit.is_some());
+        assert!(!st.rt[&id].ed.ai_marks.is_empty());
+    }
+    // What was sent: the tools (no run_sql: not allowed), the tab's text back.
+    {
+        let g = got.lock().unwrap();
+        assert!(g[0].contains("\"read_tab\"") && !g[0].contains("\"run_sql\""));
+        assert!(g[1].contains("orderz") && g[1].contains("\"tool\""));
+    }
+    h.run();
+    shot(&mut h, "ai-chat");
+    // Taken back by the bar.
+    h.get_by_label("↶ Вернуть как было").click();
+    h.run();
+    assert_eq!(h.state().tab().text, src);
+    assert!(h.state().rt[&id].ai_edit.is_none());
+    // Running asked while not allowed: refused.
+    crate::ai_ui::send(h.state_mut(), "выполни".into());
+    ai_wait(&mut h);
+    let refused = h.state().ai.history.iter().rev().find(|m| m.role == crate::ai::Role::Tool).unwrap().text.clone();
+    assert!(refused.contains("isn't allowed"), "{refused}");
+    // Allowed: run in a session of its own, the rows given back.
+    h.state_mut().settings.ai_run = true;
+    crate::ai_ui::send(h.state_mut(), "выполни".into());
+    ai_wait(&mut h);
+    let rows = h.state().ai.history.iter().rev().find(|m| m.role == crate::ai::Role::Tool).unwrap().text.clone();
+    assert!(rows.contains('y') && rows.contains('3'), "{rows}");
+    assert!(got.lock().unwrap().last().unwrap().contains("\"run_sql\""));
+    // The panel hidden and back by its key.
+    h.state_mut().ai.open = false;
+    h.run();
+    assert!(h.query_by_label("➤ Отправить").is_none());
+    // Its settings' page.
+    h.state_mut().settings_open = true;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-page"), crate::dialogs::AI_PAGE));
+    h.run();
+    assert!(h.query_by_label("Разрешить модели выполнять запросы и изменять базу").is_some());
+    shot(&mut h, "ai-settings");
+}

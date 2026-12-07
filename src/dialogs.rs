@@ -21,6 +21,9 @@ pub struct ConnEdit {
     confirm_delete: bool,
 }
 
+/// The settings' AI page.
+pub const AI_PAGE: usize = 8;
+
 impl ConnEdit {
     pub fn new(spec: Option<Spec>) -> Self {
         let is_new = spec.is_none();
@@ -1415,6 +1418,7 @@ fn settings(app: &mut App, ctx: &egui::Context) {
         t("Оформление", "Look"),
         t("Драйверы", "Drivers"),
         t("Горячие клавиши", "Shortcuts"),
+        t("ИИ", "AI"),
     ];
     let mut capture: Option<(crate::keys::Cmd, Option<usize>)> = ctx.data(|d| d.get_temp(egui::Id::new("key-capture"))).flatten();
     // (In the middle, where it stays.)
@@ -1451,6 +1455,7 @@ fn settings(app: &mut App, ctx: &egui::Context) {
             5 => look(ui, s),
             6 => drivers_ui(ui, s),
             7 => keys_ui(ui, s, &mut capture),
+            AI_PAGE => crate::ai_ui::settings_page(ui, s),
             0 => {
                 ui.horizontal(|ui| {
                     ui.label(t("Язык", "Language"));

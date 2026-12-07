@@ -3,6 +3,8 @@
 // (Windows: no console window beside the program's own.)
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod ai;
+mod ai_ui;
 mod app;
 mod block;
 mod board;

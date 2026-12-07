@@ -1385,6 +1385,12 @@ impl Board {
         h.finish()
     }
 
+    /// A link from item to item (a plain arrow).
+    pub fn link(&mut self, from: u64, to: u64, label: &str) {
+        let id = self.take_id();
+        self.links.push(Link { id, from, to, from_field: None, to_field: None, label: label.to_string(), color: [0, 0, 0], style: LineStyle::default(), from_at: At::default(), to_at: At::default() });
+    }
+
     /// Everything's bounds (None: empty).
     pub fn bounds(&self) -> Option<Rect> {
         self.items.iter().map(|i| i.rect()).reduce(|a, b| a.union(b))

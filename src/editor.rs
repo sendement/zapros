@@ -89,6 +89,10 @@ pub struct EditorState {
     hover_calls: Vec<Range<usize>>,
     /// The parameters' hint shown while typing in a call.
     pub(crate) sig: Option<crate::sql::inlay::Sig>,
+    /// Places the model changed (bytes of `ai_marks_for`): marked till the
+    /// text's changed again.
+    pub ai_marks: Vec<Range<usize>>,
+    pub ai_marks_for: String,
     /// The text's brackets, CASEs and blocks, as of `job`.
     blocks: Vec<crate::sql::bands::Block>,
     /// The rainbow bands as of `job` (painted under the text).
@@ -744,6 +748,42 @@ fn paint_inlays(ui: &egui::Ui, text: &str, st: &EditorState, output: &egui::text
         }
         painter.rect_filled(r, 3.0, fill);
         painter.text(egui::pos2(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, &i.label, font.clone(), color);
+    }
+}
+
+/// The model's changes: under their text, a green ground (till the text's
+/// changed by hand).
+fn paint_ai_marks(ui: &egui::Ui, text: &str, st: &mut EditorState, output: &egui::text_edit::TextEditOutput) {
+    if st.ai_marks.is_empty() {
+        return;
+    }
+    if st.ai_marks_for != text {
+        st.ai_marks.clear();
+        st.ai_marks_for.clear();
+        return;
+    }
+    if output.galley.text() != text {
+        return;
+    }
+    let fill = Color32::from_rgba_unmultiplied(80, 200, 110, 46);
+    let line = Color32::from_rgb(80, 200, 110);
+    let painter = ui.painter().with_clip_rect(output.text_clip_rect);
+    let gp = output.galley_pos.to_vec2();
+    for r in &st.ai_marks {
+        if r.end > text.len() || !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end) {
+            continue;
+        }
+        // Line by line: from its start to its end (or the line's).
+        let mut a = r.start;
+        while a < r.end {
+            let e = text[a..r.end].find('\n').map_or(r.end, |k| a + k);
+            let p0 = output.galley.pos_from_cursor(egui::text::CCursor::new(char_of(text, a))).translate(gp);
+            let p1 = output.galley.pos_from_cursor(egui::text::CCursor::new(char_of(text, e))).translate(gp);
+            let rect = egui::Rect::from_min_max(p0.min, egui::pos2(p1.max.x.max(p0.min.x + 4.0), p0.max.y));
+            painter.rect_filled(rect, 2.0, fill);
+            painter.line_segment([egui::pos2(output.text_clip_rect.left() + 1.0, p0.min.y), egui::pos2(output.text_clip_rect.left() + 1.0, p0.max.y)], egui::Stroke::new(3.0, line));
+            a = e + 1;
+        }
     }
 }
 
@@ -1524,12 +1564,18 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let (p, s) = cur.unwrap_or((text.len(), text.len()));
         let (a, b) = (p.min(s), p.max(s));
         let mut new_sel: Option<(usize, usize)> = None;
+        let mut to_ai: Option<String> = None;
         ui.input_mut(|i| {
             out.actions = shortcuts(i, &cx.settings.keys);
             if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Compare) {
                 let a = floor(text, a.min(text.len()));
                 let b = floor(text, b.min(text.len()));
                 out.actions.push(Action::Compare(if a < b { text[a..b].to_string() } else { text.clone() }));
+            }
+            if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Ai) {
+                let a = floor(text, a.min(text.len()));
+                let b = floor(text, b.min(text.len()));
+                to_ai = Some(if a < b { text[a..b].to_string() } else { String::new() });
             }
             if let Some(pop) = st.popup.as_mut() {
                 let n = pop.rows();
@@ -1707,6 +1753,12 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         });
         if let Some((x, y)) = new_sel {
             set_cursor(&ctx, id, text, x, y);
+        }
+        // To the AI's chat: the pick (none: the panel opened, or closed).
+        match to_ai {
+            Some(code) if !code.trim().is_empty() => crate::ai_ui::ask_later(&ctx, crate::ai_ui::Ask::Code(code)),
+            Some(_) => crate::ai_ui::ask_later(&ctx, crate::ai_ui::Ask::Toggle),
+            None => {}
         }
     }
 
@@ -1944,6 +1996,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     }
     block_mouse_and_paint(ui, &ctx, id, text, st, &output, alt_press, under_block, char_w);
     paint_inlays(ui, text, st, &output, char_w, cx);
+    paint_ai_marks(ui, text, st, &output);
     hover_calls(ui, text, st, &output);
     follow_links(ui, &ctx, id, text, st, &output, cx, &mut out);
 
@@ -2393,6 +2446,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let cmp = crate::keys::label(&cx.settings.keys, crate::keys::Cmd::Compare);
         if item(ui, if has_sel { tr("⇄  Сравнить выделенное…", "⇄  Compare the pick…") } else { tr("⇄  Сравнить…", "⇄  Compare…") }, &cmp, !text.trim().is_empty()) {
             out.actions.push(Action::Compare(if has_sel { text[a..b].to_string() } else { text.clone() }));
+        }
+        let ai_k = crate::keys::label(&cx.settings.keys, crate::keys::Cmd::Ai);
+        if item(ui, if has_sel { tr("💬  Спросить ИИ о выделенном", "💬  Ask the AI about the pick") } else { tr("💬  Спросить ИИ о коде", "💬  Ask the AI about the code") }, &ai_k, !text.trim().is_empty()) {
+            crate::ai_ui::ask_later(&ctx, crate::ai_ui::Ask::Code(if has_sel { text[a..b].to_string() } else { text.clone() }));
         }
         if item(ui, tr("Дублировать строку", "Duplicate line"), "Ctrl+D", true) {
             let (s, e) = lines_of(text, a, b);

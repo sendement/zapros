@@ -257,6 +257,7 @@ const GLOBAL: &[Cmd] = &[
     Cmd::NewCell,
     Cmd::ResultsMax,
     Cmd::Compare,
+    Cmd::Ai,
     Cmd::Outline,
     Cmd::ShowSpec,
     Cmd::ShowBody,
@@ -290,7 +291,7 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
     // (Compare with code in focus: the editor takes it, its pick along.)
     let typing = ctx.memory(|m| m.focused().is_some());
     for &c in GLOBAL {
-        if c == Cmd::Compare && typing {
+        if matches!(c, Cmd::Compare | Cmd::Ai) && typing && ctx.memory(|m| m.focused()) != Some(egui::Id::new("ai-input")) {
             continue;
         }
         if ctx.input_mut(|i| take(i, &k, c)) {
@@ -368,6 +369,10 @@ pub fn do_cmd(app: &mut App, ctx: &egui::Context, c: Cmd) {
         Cmd::NewCell => new_cell(app, ctx),
         Cmd::ResultsMax => app.results_max = !app.results_max,
         Cmd::Compare => crate::diff_ui::open_current(app),
+        Cmd::Ai => {
+            app.ai.open = !app.ai.open;
+            app.ai.focus = app.ai.open;
+        }
         Cmd::Outline => {
             // Shown: to its search; shown and searched: hidden (a notebook's
             // cells' panel, or the structure's).

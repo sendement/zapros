@@ -249,6 +249,9 @@ pub const FORCE_AFTER: Duration = Duration::from_secs(3);
 #[derive(Default)]
 pub struct TabRt {
     pub ed: EditorState,
+    /// The model changed its code: what it was (to take back), what it
+    /// made; in a notebook, of this cell.
+    pub ai_edit: Option<crate::ai_ui::AiEdit>,
     /// How long the last run took (and whether it was cancelled), shown
     /// once it's over.
     pub last_run: Option<(Duration, bool)>,
@@ -399,6 +402,8 @@ pub struct App {
     pub tree_search: crate::search::TreeSearch,
     pub about: bool,
     pub ctx: egui::Context,
+    /// The talk with a language model.
+    pub ai: crate::ai_ui::AiState,
     /// The boards (Side panel → Boards) and their tools.
     pub boards: crate::board::Boards,
     pub board_ui: crate::board_ui::State,
@@ -535,6 +540,7 @@ impl App {
             applied: None,
             about: false,
             ctx: cc.egui_ctx.clone(),
+            ai: crate::ai_ui::AiState::load(),
             auto_tried: HashSet::new(),
             hint_cache: HashMap::new(),
         };
@@ -2505,6 +2511,8 @@ impl eframe::App for App {
         crate::search::tree_tick(self, &ctx);
         crate::side::panel(self, ui);
         crate::ui::status(self, ui);
+        crate::ai_ui::tick(self, &ctx);
+        crate::ai_ui::panel(self, ui);
         let mut actions = crate::ui::center(self, ui);
         actions.append(&mut self.queued);
         for a in actions {

@@ -36,6 +36,8 @@ rust_xlsxwriter = { version = "0.102.0", default-features = false, features = ["
 calamine = { version = "0.37", default-features = false, features = ["chrono"] }
 csv = "1.4"
 encoding_rs = "0.8"
+ttf-parser = "0.25"
+epaint_default_fonts = "0.36"
 
 # Passwords in the system's own store: Secret Service, Windows Credential
 # Manager, macOS Keychain.

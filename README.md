@@ -39,6 +39,19 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 
 ## Features
 
+- **An AI to talk about the code** (Ctrl+Shift+I, Settings → AI): a local
+  model through Ollama, or a service (any OpenAI-compatible API, Anthropic).
+  A panel at the right; Ctrl+Shift+I in the editor (or its menu) puts the
+  picked code into the chat, "Ask the AI" by an error gives it the error to
+  look into. The model sees the tabs and notebooks, their results and
+  errors, the databases' tables and keys, boards and dashboards; it edits
+  the code (the changed places marked green, kept or taken back from a bar
+  over the editor), opens tabs, makes boards (tables with their keys'
+  links, sketched tables, notes) and dashboards (each tile a SELECT of its
+  own), writes documents (PDF, Word, Excel, Markdown) and keeps notes of
+  its own between talks. Running queries is off by default: when turned
+  on (with a warning of the risks), it runs them in a session of its own.
+  The API keys are kept with the passwords.
 - **Never freezes on the network.** Each connection runs on its own threads:
   one session for scripts, one for the object tree and hints. Slow links,
   dropped connections and long queries never block the window; a lost

@@ -49,10 +49,11 @@ pub enum Cmd {
     ResultsMax,
     Menu,
     Compare,
+    Ai,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 38] = [
+    pub const ALL: [Cmd; 39] = [
         Cmd::RunStatement,
         Cmd::RunScript,
         Cmd::Explain,
@@ -90,6 +91,7 @@ impl Cmd {
         Cmd::NewCell,
         Cmd::ResultsMax,
         Cmd::Compare,
+        Cmd::Ai,
         Cmd::Menu,
     ];
 
@@ -133,6 +135,7 @@ impl Cmd {
             Cmd::ResultsMax => t("Результаты во всю высоту / обратно", "Results full height / back"),
             Cmd::Compare => t("Сравнение запросов: текст, планы, данные", "Compare queries: text, plans, data"),
             Cmd::Menu => t("Меню строки дерева или ячейки результата", "The tree row's or result cell's menu"),
+            Cmd::Ai => t("ИИ: панель чата (в редакторе — выделенный код в чат)", "AI: the chat panel (in the editor: the picked code to the chat)"),
         }
     }
 
@@ -192,6 +195,7 @@ impl Cmd {
             Cmd::ResultsMax => vec![cs(Key::M)],
             Cmd::Compare => vec![cs(Key::D)],
             Cmd::Menu => vec![Chord::new(Modifiers::SHIFT, Key::F10)],
+            Cmd::Ai => vec![cs(Key::I)],
         }
     }
 }

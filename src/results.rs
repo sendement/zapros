@@ -190,6 +190,9 @@ fn error_line(ui: &mut egui::Ui, l: &crate::app::LogLine, err: &crate::app::ErrI
         if let Some(code) = &err.code {
             code_chip(ui, code, id.with("copied"));
         }
+        if ui.add(egui::Button::new(RichText::new(format!("💬 {}", t("Разобрать с ИИ", "Ask the AI"))).small().underline().color(crate::ui::BLUE)).frame(false)).on_hover_text(t("Отдать ошибку модели: она прочтёт вкладку и предложит исправление", "Give the error to the model: it reads the tab and suggests a fix")).clicked() {
+            crate::ai_ui::ask_later(ui.ctx(), crate::ai_ui::Ask::Error(format!("{}\n{}", l.text, err.raw)));
+        }
         let more = if open { t("Скрыть лог", "Hide the log") } else { t("Весь лог…", "Full log…") };
         if ui.add(egui::Button::new(RichText::new(more).small().underline().color(crate::ui::BLUE)).frame(false)).on_hover_text(t("Полный текст ошибки от сервера", "The server's whole error text")).clicked() {
             open = !open;
