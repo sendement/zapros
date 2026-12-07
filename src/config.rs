@@ -243,6 +243,14 @@ pub struct Settings {
     pub ai_run: bool,
     /// Where the model's documents go (None: Documents/zapros).
     pub ai_docs: Option<PathBuf>,
+    /// The model's index (search by meaning) kept and searched.
+    pub ai_rag: bool,
+    /// Its embedding model: on which provider ("": the chat's), which
+    /// ("": nomic-embed-text).
+    pub ai_embed_provider: String,
+    pub ai_embed_model: String,
+    /// Parts taken out of it by hand (keys' prefixes, `rag::parts_of`).
+    pub ai_rag_off: Vec<String>,
     /// The script tabs' ✕: always there, or only under the pointer.
     pub close_always: bool,
     /// A colour scheme's id ("" — the standard look, by `theme`).
@@ -321,6 +329,10 @@ impl Default for Settings {
             ai_provider: String::new(),
             ai_run: false,
             ai_docs: None,
+            ai_rag: false,
+            ai_embed_provider: String::new(),
+            ai_embed_model: String::new(),
+            ai_rag_off: Vec::new(),
             embedded_sql: true,
             hide_directive_dashes: true,
             hide_hint_marks: true,

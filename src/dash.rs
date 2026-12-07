@@ -22,11 +22,14 @@ pub struct Dash {
     pub cols: i32,
     pub tiles: Vec<Tile>,
     pub next: u64,
+    /// The notebook (tab id) its tiles' queries made by the model are kept
+    /// in ("": none yet).
+    pub notebook: String,
 }
 
 impl Default for Dash {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), name: String::new(), cell: 70.0, cols: 12, tiles: Vec::new(), next: 1 }
+        Self { id: crate::db::new_id(), name: String::new(), cell: 70.0, cols: 12, tiles: Vec::new(), next: 1, notebook: String::new() }
     }
 }
 

@@ -44,6 +44,11 @@ pub struct AiState {
     pub seen_new: std::collections::HashMap<String, String>,
     /// Files put to the next message (dropped on the chat).
     pub attached: Vec<crate::ai::attach::Got>,
+    /// The index: what was last sent to it (a fingerprint) and when.
+    pub rag_sent: u64,
+    pub rag_at: Option<Instant>,
+    /// Its window shown.
+    pub rag_window: bool,
 }
 
 /// A turn going on.
@@ -121,7 +126,7 @@ pub fn send(app: &mut App, text: String) {
     app.ai.history.push(m);
     app.ai.save();
     let key = if p.api.wants_key() { p.key() } else { None };
-    let turn = ai::Turn { provider: p, key, system: system(app), history: app.ai.history.clone(), tools: tools::defs(app.settings.ai_run) };
+    let turn = ai::Turn { provider: p, key, system: system(app), history: app.ai.history.clone(), tools: tools::defs(app.settings.ai_run, app.settings.ai_rag && embedder(&app.settings).is_some()) };
     let (tx, rx) = crossbeam_channel::unbounded();
     let (btx, brx) = crossbeam_channel::unbounded();
     let stop = Arc::new(AtomicBool::new(false));
@@ -150,7 +155,7 @@ Running queries: {run}.\n\
 The current tab: {tid} \"{title}\" on {conn_s}.\n\
 {schema}\
 Connections: {conns}.\n\
-Your notes:\n{notes}\n\
+Your notes:\n{notes}\n{index}\
 Documents are written to {docs}.",
         lang = if ru { "Russian" } else { "English" },
         run = if app.settings.ai_run { "allowed (run_sql, in a session of your own; say what you'll run and why before changing data)" } else { "not allowed (the user hasn't turned it on): write the code, the user runs it" },
@@ -158,6 +163,7 @@ Documents are written to {docs}.",
         title = tab.title,
         conns = if conns.is_empty() { "none".into() } else { conns.join("; ") },
         notes = tools::notes_index(),
+        index = if app.settings.ai_rag && embedder(&app.settings).is_some() { "There's an index to search by meaning (search_knowledge): the databases' tables, all tabs' and notebooks' code, files the user gave, your notes. Look there first when you don't know where something is.\n" } else { "" },
         // (Its database's tables as the hints know them, when not too many;
         // else the tools.)
         schema = match conn.as_deref().and_then(|c| tools::schema_brief(app, c, SCHEMA_BRIEF)) {
@@ -171,6 +177,7 @@ Documents are written to {docs}.",
 /// Each frame: what was asked from elsewhere, the turn's news, the tools
 /// it asks for run.
 pub fn tick(app: &mut App, ctx: &egui::Context) {
+    rag_tick(app);
     let asks: Vec<Ask> = ctx.data_mut(|d| d.remove_temp(ask_id())).unwrap_or_default();
     for a in asks {
         match a {
@@ -360,8 +367,24 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
             if ui.add(egui::Button::new("⚙").frame(false)).on_hover_text(t("Настройки ИИ", "AI settings")).clicked() {
                 open_settings(app, ui.ctx());
             }
+            if app.settings.ai_rag {
+                let st = crate::ai::rag::status();
+                let mut b = egui::Button::new("📚").frame(false);
+                if st.error.is_some() {
+                    b = egui::Button::new(RichText::new("📚").color(crate::ui::RED)).frame(false);
+                }
+                let tip = match (&st.error, st.left) {
+                    (Some(e), _) => format!("{}\n{e}", t("Индекс модели: ошибка", "The model's index: an error")),
+                    (None, 0) => format!("{} — {} {}", t("Индекс модели", "The model's index"), st.total, t("фрагментов", "pieces")),
+                    (None, n) => format!("{} — {} {n}", t("Индекс модели", "The model's index"), t("индексируется, осталось", "indexing, left")),
+                };
+                if ui.add(b).on_hover_text(tip).clicked() {
+                    app.ai.rag_window = !app.ai.rag_window;
+                }
+            }
         });
     });
+    rag_window(app, ui.ctx());
     if app.settings.ai_providers.is_empty() {
         ui.add_space(20.0);
         ui.label(t("Подключите модель: локальную через Ollama или сервис (OpenAI-совместимый, Anthropic).", "Connect a model: a local one through Ollama, or a service (OpenAI-compatible, Anthropic)."));
@@ -493,6 +516,10 @@ fn take_drops(app: &mut App, ui: &egui::Ui, rect: egui::Rect) {
     for path in dropped {
         match crate::ai::attach::read(&path) {
             Ok(g) => {
+                // (Into the index too, whole.)
+                if matches!(g, crate::ai::attach::Got::Text { .. }) {
+                    index_file(app, &path);
+                }
                 app.ai.attached.retain(|x| x.name() != g.name());
                 app.ai.attached.push(g);
             }
@@ -736,6 +763,38 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::config::Settings) {
     });
     ui.add_space(6.0);
     ui.label(RichText::new(format!("{} {}", t("Свои заметки модель хранит в", "The model keeps its own notes in"), crate::config::data_dir().join("ai").join("notes.json").display())).small().weak());
+    ui.add_space(14.0);
+    ui.separator();
+    ui.checkbox(&mut s.ai_rag, RichText::new(t("Индекс для поиска по смыслу (RAG)", "An index to search by meaning (RAG)")).strong());
+    ui.label(
+        RichText::new(t(
+            "Модель сможет искать по смыслу во всём, что знает приложение: таблицы и функции подключений, код вкладок и блокнотов, свои заметки, а ещё файлы, брошенные в чат, и документы, которые она написала. Индекс хранится на этом компьютере; тексты уходят в модель эмбеддингов (во внешний сервис — если она там). Что в индексе и что из него убрать — кнопка 📚 в чате.",
+            "The model can search by meaning in all the app knows: the connections' tables and functions, the tabs' and notebooks' code, its notes, and files dropped on the chat and documents it wrote. The index is kept on this computer; the texts go to the embedding model (to a service, if it's there). What's in it and taking things out: the 📚 button in the chat.",
+        ))
+        .small()
+        .weak(),
+    );
+    ui.add_enabled_ui(s.ai_rag, |ui| {
+        egui::Grid::new("ai-embed").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label(t("Где", "Where"));
+            let usable: Vec<Provider> = s.ai_providers.iter().filter(|p| p.api != Api::Anthropic).cloned().collect();
+            let cur = usable.iter().find(|p| p.id == s.ai_embed_provider).map(|p| p.name.clone()).unwrap_or_else(|| t("как у чата", "as the chat's").to_string());
+            egui::ComboBox::from_id_salt("ai-embed-prov").selected_text(cur).width(240.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.ai_embed_provider, String::new(), t("как у чата", "as the chat's"));
+                for p in &usable {
+                    ui.selectable_value(&mut s.ai_embed_provider, p.id.clone(), format!("{} · {}", p.name, p.api.label()));
+                }
+            });
+            ui.end_row();
+            ui.label(t("Модель эмбеддингов", "Embedding model"));
+            ui.add(egui::TextEdit::singleline(&mut s.ai_embed_model).desired_width(240.0).hint_text(EMBED_MODEL));
+            ui.end_row();
+        });
+        ui.label(RichText::new(t("Для Ollama: ollama pull nomic-embed-text (или bge-m3 — лучше для русского). У Anthropic такой модели нет.", "For Ollama: ollama pull nomic-embed-text (or bge-m3, better for Russian). Anthropic has none.")).small().weak());
+        if embedder(s).is_none() {
+            ui.label(RichText::new(t("⚠ Нужен провайдер Ollama или OpenAI-совместимый", "⚠ An Ollama or OpenAI-compatible provider is needed")).small().color(crate::ui::RED));
+        }
+    });
 }
 
 /// The key: typed, then saved with the passwords (never in the settings).
@@ -756,4 +815,249 @@ fn key_field(ui: &mut egui::Ui, p: &Provider) {
         }
         ui.data_mut(|d| d.insert_temp(id, (typed.clone(), Some(saved))));
     });
+}
+
+// --- The index ---
+
+const EMBED_MODEL: &str = "nomic-embed-text";
+
+/// The embedding model as set (none: no provider that has one).
+pub fn embedder(s: &crate::config::Settings) -> Option<crate::ai::rag::Embedder> {
+    let p = s.ai_providers.iter().find(|p| p.id == s.ai_embed_provider).or_else(|| s.ai_providers.iter().find(|p| p.id == s.ai_provider)).or(s.ai_providers.first())?.clone();
+    if p.api == Api::Anthropic {
+        return None;
+    }
+    let key = if p.api.wants_key() { p.key() } else { None };
+    let model = if s.ai_embed_model.trim().is_empty() { EMBED_MODEL.to_string() } else { s.ai_embed_model.trim().to_string() };
+    Some(crate::ai::rag::Embedder { provider: p, key, model })
+}
+
+/// Taken out of the index by hand.
+fn off(app: &App, key: &str) -> bool {
+    crate::ai::rag::parts_of(key).iter().any(|p| app.settings.ai_rag_off.contains(p))
+}
+
+/// What the app knows, as the index's pieces: the databases' tables and
+/// functions (what the hints know), the tabs' code, the model's notes.
+pub fn knowledge(app: &App) -> Vec<crate::ai::rag::Piece> {
+    use crate::ai::rag::{Piece, cut};
+    let mut out = Vec::new();
+    for spec in &app.conns.list {
+        let c = &spec.id;
+        let h = app.hints_of(Some(c));
+        let title = spec.title();
+        for r in h.rels.iter().filter(|r| !r.written) {
+            let cols: Vec<String> = r.cols.iter().map(|(n, ty)| if ty.is_empty() { n.clone() } else { format!("{n} {}", ty.to_lowercase()) }).collect();
+            let mut text = format!("table {}.{} ({})", r.schema, r.name, cols.join(", "));
+            for k in h.keys.iter().filter(|k| k.table.eq_ignore_ascii_case(&r.name) && k.schema.eq_ignore_ascii_case(&r.schema)) {
+                if k.ref_table.is_empty() {
+                    text.push_str(&format!(" primary key({})", k.cols.join(",")));
+                } else {
+                    text.push_str(&format!(" foreign key({}) -> {}.{}", k.cols.join(","), k.ref_table, k.ref_cols.join(",")));
+                }
+            }
+            out.push(Piece { key: format!("db/{c}/{}/{}", r.schema, r.name), title: format!("{title} · {}.{}", r.schema, r.name), text });
+        }
+        for f in h.routines.iter() {
+            let name = if f.package.is_empty() { f.name.clone() } else { format!("{}.{}", f.package, f.name) };
+            let args: Vec<String> = f.args.iter().map(|a| format!("{}{} {}", if a.mode.is_empty() { String::new() } else { format!("{} ", a.mode.to_lowercase()) }, a.name, a.ty.to_lowercase()).trim().to_string()).collect();
+            out.push(Piece { key: format!("db/{c}/{}/fn:{name}", f.schema), title: format!("{title} · {}.{name}", f.schema), text: format!("function {}.{name}({})", f.schema, args.join(", ")) });
+        }
+    }
+    for ws in &app.session.workspaces {
+        for tb in ws.tabs.iter().filter(|tb| tb.board.is_none() && tb.dash.is_none() && tb.compare.is_none()) {
+            let text = match tb.notebook.as_ref().filter(|n| n.on) {
+                Some(nb) => nb.cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join("\n\n"),
+                None => tb.full_text(),
+            };
+            let title = format!("{} / {}", if ws.name.is_empty() { "—" } else { &ws.name }, crate::ui::tab_title(tb));
+            for (n, t) in cut(&text, 1500).into_iter().enumerate() {
+                out.push(Piece { key: format!("tab/{}#{n}", tb.id), title: title.clone(), text: t });
+            }
+        }
+    }
+    for (k, v) in tools::notes() {
+        out.push(Piece { key: format!("note/{k}"), title: format!("note {k}"), text: v });
+    }
+    out.retain(|p| !off(app, &p.key));
+    out
+}
+
+/// Every half a minute: what the app knows, sent if changed.
+fn rag_tick(app: &mut App) {
+    if !app.settings.ai_rag || app.ai.rag_at.is_some_and(|t| t.elapsed().as_secs() < 30) {
+        return;
+    }
+    app.ai.rag_at = Some(Instant::now());
+    let Some(e) = embedder(&app.settings) else { return };
+    let pieces = knowledge(app);
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    e.model.hash(&mut h);
+    e.provider.url.hash(&mut h);
+    for p in &pieces {
+        p.key.hash(&mut h);
+        p.text.hash(&mut h);
+    }
+    let fp = h.finish();
+    if fp != app.ai.rag_sent {
+        app.ai.rag_sent = fp;
+        crate::ai::rag::sync(pieces, e);
+    }
+}
+
+/// Sent again at once (a part put back, the model changed).
+fn rag_now(app: &mut App) {
+    app.ai.rag_sent = 0;
+    app.ai.rag_at = None;
+}
+
+/// A file's whole text into the index (the index on).
+pub fn index_file(app: &App, path: &std::path::Path) {
+    if !app.settings.ai_rag {
+        return;
+    }
+    let Some(e) = embedder(&app.settings) else { return };
+    if let Ok(crate::ai::attach::Got::Text { name, text, .. }) = crate::ai::attach::read_whole(path) {
+        crate::ai::rag::add_file(&name, &text, e);
+    }
+}
+
+/// What's in the index, by part, each to be taken out; what was taken out,
+/// to be put back.
+fn rag_window(app: &mut App, ctx: &egui::Context) {
+    if !app.ai.rag_window {
+        return;
+    }
+    let st = crate::ai::rag::status();
+    let mut open = true;
+    let mut out: Option<(String, bool)> = None;
+    let mut back: Option<String> = None;
+    let mut clear = false;
+    egui::Window::new(format!("📚 {}", t("Индекс модели", "The model's index"))).id(egui::Id::new("ai-rag")).open(&mut open).default_size([440.0, 520.0]).collapsible(false).show(ctx, |ui| {
+        match (&st.error, st.left) {
+            (Some(e), _) => {
+                ui.label(RichText::new(format!("⚠ {e}")).color(crate::ui::RED));
+            }
+            (None, 0) => {
+                ui.label(format!("{} {} {}", t("В индексе:", "In the index:"), st.total, t("фрагментов", "pieces")));
+            }
+            (None, n) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("{} {n}", t("Индексируется, осталось", "Indexing, left")));
+                });
+            }
+        }
+        if st.stale > 0 {
+            ui.label(RichText::new(format!("{} {} {}", st.stale, t("фрагментов другой модели — переиндексируются", "pieces of another model: re-indexed"), "")).small().weak());
+        }
+        ui.label(RichText::new(t("Убранное (🗑) не индексируется снова, пока вы его не вернёте. Файлы, брошенные в чат, и документы, которые пишет модель, попадают сюда сами.", "What's taken out (🗑) isn't indexed again until put back. Files dropped on the chat and the model's documents come here by themselves.")).small().weak());
+        ui.separator();
+        let row = |ui: &mut egui::Ui, label: String, n: usize, key: &str, keep_off: bool, out: &mut Option<(String, bool)>| {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.label(RichText::new(n.to_string()).small().weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new("🗑").frame(false)).on_hover_text(t("Убрать из индекса", "Take out of the index")).clicked() {
+                        *out = Some((key.to_string(), keep_off));
+                    }
+                });
+            });
+        };
+        egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+            let parts = &st.parts;
+            // Connections, their schemas inside.
+            let conns: Vec<(&String, &usize)> = parts.iter().filter(|(k, _)| k.starts_with("db/") && k.matches('/').count() == 2).collect();
+            if !conns.is_empty() {
+                ui.label(RichText::new(t("Подключения", "Connections")).strong());
+            }
+            for (k, n) in conns {
+                let id = &k[3..k.len() - 1];
+                let name = app.spec(id).map(|s| s.title()).unwrap_or_else(|| id.to_string());
+                egui::CollapsingHeader::new(format!("🗄 {name}  ·  {n}")).id_salt(("rag-conn", k)).show(ui, |ui| {
+                    row(ui, t("Всё подключение", "The whole connection").to_string(), *n, k, true, &mut out);
+                    for (sk, sn) in parts.iter().filter(|(s, _)| s.starts_with(k.as_str()) && s.len() > k.len()) {
+                        row(ui, format!("📁 {}", &sk[k.len()..sk.len() - 1]), *sn, sk, true, &mut out);
+                    }
+                });
+            }
+            let tabs: Vec<(&String, &usize)> = parts.iter().filter(|(k, _)| k.starts_with("tab/")).collect();
+            if !tabs.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t("Вкладки и блокноты", "Tabs and notebooks")).strong());
+            }
+            for (k, n) in tabs {
+                let id = &k[4..];
+                let name = app.session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == id).map(crate::ui::tab_title).unwrap_or_else(|| id.to_string());
+                row(ui, format!("📝 {name}"), *n, k, true, &mut out);
+            }
+            let files: Vec<(&String, &usize)> = parts.iter().filter(|(k, _)| k.starts_with("file/")).collect();
+            if !files.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t("Файлы и документы", "Files and documents")).strong());
+            }
+            for (k, n) in files {
+                row(ui, format!("📄 {}", &k[5..]), *n, k, false, &mut out);
+            }
+            if let Some(n) = parts.get("note/") {
+                ui.add_space(4.0);
+                row(ui, format!("🗒 {}", t("Заметки модели", "The model's notes")), *n, "note/", true, &mut out);
+            }
+            if !app.settings.ai_rag_off.is_empty() {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new(t("Убрано из индекса", "Taken out of the index")).strong());
+                for k in app.settings.ai_rag_off.clone() {
+                    let name = if let Some(r) = k.strip_prefix("db/") {
+                        let mut it = r.split('/');
+                        let c = it.next().unwrap_or("");
+                        let s = it.next().unwrap_or("");
+                        let cn = app.spec(c).map(|s| s.title()).unwrap_or_else(|| c.to_string());
+                        if s.is_empty() { format!("🗄 {cn}") } else { format!("📁 {cn} · {s}") }
+                    } else if let Some(id) = k.strip_prefix("tab/") {
+                        format!("📝 {}", app.session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == id).map(crate::ui::tab_title).unwrap_or_else(|| id.to_string()))
+                    } else {
+                        format!("🗒 {}", t("Заметки модели", "The model's notes"))
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).weak());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(t("↺ Вернуть", "↺ Put back")).clicked() {
+                                back = Some(k.clone());
+                            }
+                        });
+                    });
+                }
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button(t("Переиндексировать всё", "Index all again")).on_hover_text(t("Стереть индекс и собрать заново (файлы из чата при этом уйдут)", "Wipe the index and gather it again (files from the chat go too)")).clicked() {
+                clear = true;
+            }
+        });
+    });
+    if let Some((k, keep_off)) = out {
+        crate::ai::rag::remove(&k);
+        if keep_off && !app.settings.ai_rag_off.contains(&k) {
+            app.settings.ai_rag_off.push(k);
+            app.save_settings();
+        }
+    }
+    if let Some(k) = back {
+        app.settings.ai_rag_off.retain(|x| *x != k);
+        app.save_settings();
+        rag_now(app);
+    }
+    if clear {
+        crate::ai::rag::remove("");
+        rag_now(app);
+    }
+    if !open {
+        app.ai.rag_window = false;
+    }
+    if st.left > 0 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
 }

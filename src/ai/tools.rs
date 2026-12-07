@@ -12,7 +12,7 @@ use crate::app::App;
 use crate::i18n::t;
 
 /// The tools told of: running queries only when allowed.
-pub fn defs(run: bool) -> Vec<ToolDef> {
+pub fn defs(run: bool, rag: bool) -> Vec<ToolDef> {
     let s = |v: Value| v;
     let mut v = vec![
         ToolDef { name: "list_tabs", about: "The open tabs of every workspace: id, title, kind (script, notebook, board, dashboard), connection; the current one marked.", params: s(json!({"type": "object", "properties": {}})) },
@@ -118,6 +118,13 @@ pub fn defs(run: bool) -> Vec<ToolDef> {
             }, "required": ["format", "file_name"]})),
         },
     ];
+    if rag {
+        v.push(ToolDef {
+            name: "search_knowledge",
+            about: "Searches the user's index by meaning: the databases' tables and functions, the code of the tabs and notebooks, files and documents the user gave, your notes. Gives the nearest pieces with where they're from. Use it to find where something is (\"where are payments kept\", \"the query that counts churn\") when names don't tell.",
+            params: s(json!({"type": "object", "properties": {"text": {"type": "string", "description": "what to look for, in words"}, "k": {"type": "integer", "description": "how many pieces, default 8"}}, "required": ["text"]})),
+        });
+    }
     if run {
         v.push(ToolDef {
             name: "run_sql",
@@ -134,7 +141,10 @@ pub enum Exec {
     Wait(Wait),
 }
 
+/// Waited for: a query in the model's session (by `key`), or an answer
+/// made on another thread (`later`).
 pub struct Wait {
+    pub later: Option<crossbeam_channel::Receiver<String>>,
     pub key: String,
     pub since: Instant,
     pub max_rows: usize,
@@ -166,6 +176,7 @@ pub fn run(app: &mut App, c: &Call) -> Exec {
         "list_tables" => list_tables(app, arg(c, "conn"), arg(c, "schema"), arg(c, "filter")),
         "describe_table" => describe(app, arg(c, "conn"), arg(c, "schema"), arg(c, "table").unwrap_or("")),
         "search_schema" => search_schema(app, arg(c, "conn"), arg(c, "text").unwrap_or("")),
+        "search_knowledge" => search_knowledge(app, c),
         "list_boards" => Exec::Done(app.boards.list.iter().map(|(id, n)| format!("{id}\t{n}")).collect::<Vec<_>>().join("\n")),
         "read_board" => read_board(app, arg(c, "board_id").unwrap_or("")),
         "create_board" => create_board(app, c),
@@ -695,7 +706,19 @@ fn edit_dashboard(app: &mut App, c: &Call) -> Exec {
                 let mut held = false;
                 if let Some(sql) = s_("sql") {
                     let src = app.dashes.get(&id).and_then(|dd| dd.tile(t)).map(|x| x.source.clone()).unwrap_or_default();
-                    if tile_sql(app, &src).trim() != sql.trim() {
+                    // (Changed in place only in the dashboard's own notebook and
+                    // used by no other tile: else the user's tab or another
+                    // tile's query would change; it gets a new one.)
+                    let own = app.dashes.get(&id).map(|d| d.notebook.clone()).unwrap_or_default();
+                    let shared = app.dashes.uses.get(&src.tab).map_or(0, |v| v.iter().filter(|u| u.cell == src.cell).count()) > 1;
+                    if tile_sql(app, &src).trim() != sql.trim() && (src.tab != own || src.cell.is_none() || shared) {
+                        let title = app.dashes.get(&id).and_then(|dd| dd.tile(t)).map(|x| x.title.clone()).unwrap_or_default();
+                        let (source, _) = tile_source(app, &id, &conn, &title, &sql);
+                        if let Some(x) = app.dashes.get(&id).and_then(|dd| dd.tile_mut(t)) {
+                            x.source = source;
+                        }
+                        held = !run;
+                    } else if tile_sql(app, &src).trim() != sql.trim() {
                         if let Some(tb) = app.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).find(|tb| tb.id == src.tab) {
                             match (&mut tb.notebook, &src.cell) {
                                 (Some(nb), Some(cid)) => {
@@ -736,15 +759,12 @@ fn edit_dashboard(app: &mut App, c: &Call) -> Exec {
             }
             None => {
                 let title = s_("title").unwrap_or_default();
-                let before = app.session.workspaces[app.session.active].active;
-                app.new_tab(Some(format!("📊 {}", if title.is_empty() { "AI" } else { &title })), s_("sql").unwrap_or_default(), conn.clone());
-                let tab = app.tab().id.clone();
-                app.session.workspaces[app.session.active].active = before;
+                let (source, again) = tile_source(app, &id, &conn, &title, &s_("sql").unwrap_or_default());
                 let tile = crate::dash::Tile {
                     w: e.get("w").and_then(Value::as_i64).unwrap_or(6).clamp(1, 12) as i32,
                     h: e.get("h").and_then(Value::as_i64).unwrap_or(4).clamp(1, 12) as i32,
                     title,
-                    source: crate::dash::Source { tab, cell: None },
+                    source,
                     chart: chart(&s_("chart").unwrap_or_else(|| "line".into())),
                     every: e.get("every").and_then(Value::as_u64).unwrap_or(0) as u32,
                     x_col: s_("x_col").unwrap_or_default(),
@@ -753,7 +773,7 @@ fn edit_dashboard(app: &mut App, c: &Call) -> Exec {
                     ..Default::default()
                 };
                 let n = app.dashes.get(&id).map(|dd| dd.add(tile)).unwrap_or_default();
-                said.push(format!("tile {n} added{}", if run { "" } else { " (waits for the user to run it)" }));
+                said.push(format!("tile {n} added{}{}", again.map(|a| format!(" (its query: {a}, used again)")).unwrap_or_default(), if run { "" } else { " (waits for the user to run it)" }));
             }
         }
     }
@@ -767,6 +787,7 @@ fn edit_dashboard(app: &mut App, c: &Call) -> Exec {
         }
         app.dashes.list = crate::dash::list();
     }
+    app.dashes.reindex();
     app.touch();
     Exec::Done(if said.is_empty() { "Nothing changed.".into() } else { said.join("; ") })
 }
@@ -789,6 +810,59 @@ fn chart(s: &str) -> crate::dash::Chart {
     }
 }
 
+/// A query as compared: no comments' ends, case, spaces or the last ";".
+fn same_sql(s: &str) -> String {
+    s.trim().trim_end_matches(';').split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Where a tile's query (made by the model) is kept: the same query
+/// already in a tab or a notebook's cell on that connection, used again;
+/// else a new cell in the dashboard's own notebook (made the first time,
+/// in the current workspace). With what was used again, if so.
+fn tile_source(app: &mut App, dash: &str, conn: &Option<String>, title: &str, sql: &str) -> (crate::dash::Source, Option<String>) {
+    let want = same_sql(sql);
+    for ws in &app.session.workspaces {
+        for tb in ws.tabs.iter().filter(|tb| tb.board.is_none() && tb.dash.is_none() && tb.compare.is_none()) {
+            if app.tab_conn(ws, tb) != *conn {
+                continue;
+            }
+            match tb.notebook.as_ref().filter(|n| n.on) {
+                Some(nb) => {
+                    if let Some(cell) = nb.cells.iter().find(|c| c.kind == crate::config::CellKind::Sql && same_sql(&c.text) == want) {
+                        return (crate::dash::Source { tab: tb.id.clone(), cell: Some(cell.id.clone()) }, Some(format!("the cell of notebook \"{}\"", crate::ui::tab_title(tb))));
+                    }
+                }
+                None if tb.other.is_none() && same_sql(&tb.text) == want => return (crate::dash::Source { tab: tb.id.clone(), cell: None }, Some(format!("tab \"{}\"", crate::ui::tab_title(tb)))),
+                None => {}
+            }
+        }
+    }
+    let (dname, nb_id) = app.dashes.get(dash).map(|d| (d.name.clone(), d.notebook.clone())).unwrap_or_default();
+    let exists = !nb_id.is_empty() && app.session.workspaces.iter().any(|w| w.tabs.iter().any(|tb| tb.id == nb_id && tb.is_notebook()));
+    let nb_id = if exists {
+        nb_id
+    } else {
+        let before = app.session.workspaces[app.session.active].active;
+        app.new_tab(Some(format!("📊 {dname}")), String::new(), conn.clone());
+        let id = app.tab().id.clone();
+        app.tab_mut().notebook = Some(crate::config::Notebook { on: true, cells: Vec::new() });
+        app.session.workspaces[app.session.active].active = before;
+        if let Some(d) = app.dashes.get(dash) {
+            d.notebook = id.clone();
+        }
+        id
+    };
+    let cell = crate::config::Cell { text: sql.trim().to_string(), ..Default::default() };
+    let cid = cell.id.clone();
+    if let Some(nb) = app.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).find(|tb| tb.id == nb_id).and_then(|tb| tb.notebook.as_mut()) {
+        if !title.is_empty() {
+            nb.cells.push(crate::config::Cell { kind: crate::config::CellKind::Markdown, text: format!("### {title}"), ..Default::default() });
+        }
+        nb.cells.push(cell);
+    }
+    (crate::dash::Source { tab: nb_id, cell: Some(cid) }, None)
+}
+
 fn create_dashboard(app: &mut App, c: &Call) -> Exec {
     let conn = conn_of(app, arg(c, "conn"));
     let d = app.dialect_of(conn.as_deref());
@@ -805,16 +879,16 @@ fn create_dashboard(app: &mut App, c: &Call) -> Exec {
     }
     let name = arg(c, "name").unwrap_or("AI");
     let id = app.dashes.create(name);
-    let before = app.session.workspaces[app.session.active].active;
+    let mut reused = Vec::new();
     for tl in &tiles {
         let title = tl.get("title").and_then(Value::as_str).unwrap_or("").to_string();
-        app.new_tab(Some(format!("📊 {}", if title.is_empty() { name } else { &title })), tl.get("sql").and_then(Value::as_str).unwrap_or("").to_string(), conn.clone());
-        let tab = app.tab().id.clone();
+        let (source, again) = tile_source(app, &id, &conn, &title, tl.get("sql").and_then(Value::as_str).unwrap_or(""));
+        reused.extend(again);
         let tile = crate::dash::Tile {
             w: tl.get("w").and_then(Value::as_i64).unwrap_or(6).clamp(1, 12) as i32,
             h: tl.get("h").and_then(Value::as_i64).unwrap_or(4).clamp(1, 12) as i32,
             title,
-            source: crate::dash::Source { tab, cell: None },
+            source,
             chart: chart(tl.get("chart").and_then(Value::as_str).unwrap_or("line")),
             every: tl.get("every").and_then(Value::as_u64).unwrap_or(0) as u32,
             x_col: tl.get("x_col").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -826,14 +900,27 @@ fn create_dashboard(app: &mut App, c: &Call) -> Exec {
             dd.add(tile);
         }
     }
-    app.session.workspaces[app.session.active].active = before;
     if let Some(dd) = app.dashes.get(&id) {
         let _ = crate::dash::save(dd);
     }
     app.dashes.reindex();
     app.open_dash(&id);
+    app.touch();
     let wait = if app.settings.ai_run { "" } else { " They wait for the user to look at the queries and run them (you may not run queries)." };
-    Exec::Done(format!("Made and opened: dashboard_id {id} ({} tiles; their queries are in tabs \"📊 …\").{wait}", tiles.len()))
+    let again = if reused.is_empty() { String::new() } else { format!(" Queries already written were used again: {}.", reused.join(", ")) };
+    Exec::Done(format!("Made and opened: dashboard_id {id} ({} tiles; their new queries are cells of the notebook \"📊 {name}\").{again}{wait}", tiles.len()))
+}
+
+/// By meaning, in the index (on its thread; waited for).
+fn search_knowledge(app: &mut App, c: &Call) -> Exec {
+    let Some(e) = crate::ai_ui::embedder(&app.settings).filter(|_| app.settings.ai_rag) else { return err("the index is off (the user turns it on in the AI settings)") };
+    let text = arg(c, "text").unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return err("give a text to look for");
+    }
+    let k = c.args.get("k").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
+    let rx = crate::ai::rag::search(&text, k, e);
+    Exec::Wait(Wait { later: Some(rx), key: String::new(), since: Instant::now(), max_rows: 0, from: 0 })
 }
 
 // --- Notes ---
@@ -908,6 +995,7 @@ fn make_document(app: &mut App, c: &Call) -> Exec {
     match r {
         Ok(()) => {
             app.ai.files.push(path.clone());
+            crate::ai_ui::index_file(app, &path);
             Exec::Done(format!("Written: {}", path.display()))
         }
         Err(e) => err(e),
@@ -928,11 +1016,18 @@ fn run_sql(app: &mut App, c: &Call) -> Exec {
     let ctx = app.ctx.clone();
     let from = app.rt.get(&key).map_or(0, |rt| rt.log.len());
     app.dispatch_now(&ctx, key.clone(), stmts, &conn);
-    Exec::Wait(Wait { key, since: Instant::now(), max_rows: c.args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize, from })
+    Exec::Wait(Wait { later: None, key, since: Instant::now(), max_rows: c.args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize, from })
 }
 
 /// A query the model ran: its answer once it's over.
 pub fn waited(app: &App, w: &Wait) -> Option<String> {
+    if let Some(rx) = &w.later {
+        return match rx.try_recv() {
+            Ok(s) => Some(s),
+            Err(crossbeam_channel::TryRecvError::Empty) if w.since.elapsed().as_secs() < 300 => None,
+            Err(_) => Some("Error: no answer from the index".into()),
+        };
+    }
     let rt = app.rt.get(&w.key)?;
     // (The log cleared meanwhile: all of it is new.)
     let from = if rt.log.len() < w.from { 0 } else { w.from };

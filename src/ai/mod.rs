@@ -5,6 +5,7 @@
 
 pub mod attach;
 pub mod docs;
+pub mod rag;
 pub mod tools;
 
 use std::io::{BufRead, BufReader};

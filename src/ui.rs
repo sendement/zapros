@@ -659,7 +659,7 @@ fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve:
     plus.right()
 }
 
-fn tab_title(tab: &Tab) -> String {
+pub(crate) fn tab_title(tab: &Tab) -> String {
     let mut s = tab.title.clone();
     if tab.modified {
         s.push_str(" ●");

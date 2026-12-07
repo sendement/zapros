@@ -5239,6 +5239,14 @@ fn fake_model(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<
                 write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len()).ok();
                 continue;
             }
+            // (Embeddings: by the words in each text, so alike texts are near.)
+            if first.contains("/api/embed") {
+                let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let vecs: Vec<Vec<f32>> = j["input"].as_array().into_iter().flatten().map(|t| fake_embedding(t.as_str().unwrap_or(""))).collect();
+                let b = serde_json::json!({"embeddings": vecs}).to_string();
+                write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len()).ok();
+                continue;
+            }
             g.lock().unwrap().push(String::from_utf8_lossy(&body).to_string());
             k += 1;
             let k = k - 1;
@@ -5247,6 +5255,17 @@ fn fake_model(replies: Vec<String>) -> (String, std::sync::Arc<std::sync::Mutex<
         }
     });
     (url, got)
+}
+
+fn fake_embedding(text: &str) -> Vec<f32> {
+    use std::hash::{Hash, Hasher};
+    let mut v = vec![0.0f32; 64];
+    for w in text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3) {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        w.hash(&mut h);
+        v[(h.finish() % 64) as usize] += 1.0;
+    }
+    v
 }
 
 fn ai_wait(h: &mut Harness<'static, App>) {
@@ -5486,20 +5505,49 @@ fn ai_dashboards_wait_and_schema() {
     let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": id, "tiles": [{"tile_id": tile.id, "chart": "gauge", "every": 60, "title": "Заказы"}]}))));
     let t2 = h.state_mut().dashes.get(&id).unwrap().tiles[0].clone();
     assert!(!t2.held && t2.every == 60 && t2.chart == crate::dash::Chart::Gauge && t2.title == "Заказы", "{said}");
-    // Its query: held again, the tab holding the new one.
+    // Its query is a cell of the dashboard's own notebook, after its title.
+    let cell_of = |app: &crate::app::App, s: &crate::dash::Source| -> String {
+        let tb = app.session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == s.tab).unwrap();
+        tb.notebook.as_ref().unwrap().cells.iter().find(|c| Some(&c.id) == s.cell.as_ref()).unwrap().text.clone()
+    };
+    {
+        let app = h.state();
+        let nb = app.session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == tile.source.tab).unwrap();
+        assert_eq!(crate::ui::tab_title(nb), "📊 D");
+        assert!(nb.is_notebook() && tile.source.cell.is_some());
+        let cells = &nb.notebook.as_ref().unwrap().cells;
+        assert_eq!(cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["### N", "select count(*) n from orders"]);
+    }
+    // Its query: held again, changed in that cell.
     let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": id, "tiles": [{"tile_id": tile.id, "sql": "select sum(total) from orders"}]}))));
     assert!(said.contains("waits"), "{said}");
     assert!(h.state_mut().dashes.get(&id).unwrap().tiles[0].held);
-    let src = h.state().session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == tile.source.tab).unwrap().text.clone();
+    assert_eq!(h.state_mut().dashes.get(&id).unwrap().tiles[0].source, tile.source);
+    let src = cell_of(h.state(), &tile.source);
     assert_eq!(src, "select sum(total) from orders");
     // Not one SELECT: refused, nothing changed.
     let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": id, "tiles": [{"tile_id": tile.id, "chart": "table"}, {"tile_id": tile.id, "sql": "delete from orders"}]}))));
     assert!(said.starts_with("Error") && h.state_mut().dashes.get(&id).unwrap().tiles[0].chart == crate::dash::Chart::Gauge, "{said}");
-    // Through edit_tab on its tab: held too.
+    // Through edit_tab on its cell: held too.
     h.state_mut().dashes.get(&id).unwrap().tiles[0].held = false;
-    h.state_mut().ai.seen.insert(tile.source.tab.clone(), src.clone());
-    let said = done(tools::run(h.state_mut(), &call("edit_tab", serde_json::json!({"tab_id": tile.source.tab, "edits": [{"find": "sum(total)", "replace": "max(total)"}]}))));
+    let said = done(tools::run(h.state_mut(), &call("edit_tab", serde_json::json!({"tab_id": tile.source.tab, "cell": 2, "edits": [{"find": "sum(total)", "replace": "max(total)"}]}))));
     assert!(said.contains("dashboard tile") && h.state_mut().dashes.get(&id).unwrap().tiles[0].held, "{said}");
+    // A query the user already has in a tab: used again, not written twice;
+    // changing that tile's query then leaves the user's tab as it is.
+    let conn = h.state().ws().conn.clone();
+    h.state_mut().new_tab(Some("Мой запрос".into()), "select 42 as answer;\n".into(), conn);
+    let mine = h.state().tab().id.clone();
+    let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": id, "tiles": [{"sql": "SELECT 42  AS answer", "chart": "number", "title": "A"}]}))));
+    assert!(said.contains("used again") && said.contains("Мой запрос"), "{said}");
+    let t42 = h.state_mut().dashes.get(&id).unwrap().tiles[1].clone();
+    assert_eq!(t42.source, crate::dash::Source { tab: mine.clone(), cell: None });
+    let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": id, "tiles": [{"tile_id": t42.id, "sql": "select 43 as answer"}]}))));
+    assert!(said.contains("changed"), "{said}");
+    let mine_text = h.state().session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == mine).unwrap().text.clone();
+    assert_eq!(mine_text, "select 42 as answer;\n", "the user's tab untouched");
+    let moved = h.state_mut().dashes.get(&id).unwrap().tiles[1].source.clone();
+    assert_eq!(moved.tab, tile.source.tab, "into the dashboard's notebook");
+    assert_eq!(cell_of(h.state(), &moved), "select 43 as answer");
     // Allowed to run: a new one runs at once.
     h.state_mut().settings.ai_run = true;
     done(tools::run(h.state_mut(), &call("create_dashboard", serde_json::json!({"name": "E", "tiles": [{"sql": "select 1 x", "chart": "number"}]}))));
@@ -5508,6 +5556,10 @@ fn ai_dashboards_wait_and_schema() {
     // A new tile by edit_dashboard while allowed: not held.
     let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": e, "tiles": [{"sql": "select 2 y", "chart": "number", "title": "Y"}]}))));
     assert!(said.contains("added") && h.state_mut().dashes.get(&e).unwrap().tiles.len() == 2, "{said}");
+    // Both in one notebook: no tab a query.
+    let tiles = h.state_mut().dashes.get(&e).unwrap().tiles.clone();
+    assert_eq!(tiles[0].source.tab, tiles[1].source.tab);
+    assert_eq!(h.state().session.workspaces.iter().flat_map(|w| w.tabs.iter()).filter(|tb| crate::ui::tab_title(tb).starts_with("📊")).count(), 2, "a notebook per dashboard");
 }
 
 #[derive(Debug)]
@@ -5650,4 +5702,86 @@ fn ai_open_tabs_and_toolbar_fit() {
     h.run();
     h.run();
     assert!(h.query_by_label("⋯").is_none());
+}
+
+/// The index: what the app knows gathered (tables, tabs, notes), a file
+/// dropped on the chat in it whole; searched by the model; parts taken out
+/// and put back from its window.
+#[test]
+fn ai_index_gathered_searched_and_parts_taken_out() {
+    use crate::ai::tools;
+    let call = |name: &str, args: serde_json::Value| crate::ai::Call { id: "c".into(), name: name.into(), args };
+    let (mut h, _g) = harness("ai-rag", "-- выручка по месяцам\nselect date_trunc('month', created) m, sum(total) revenue from orders group by 1;\n", false);
+    let (url, _got) = fake_model(vec![]);
+    {
+        let app = h.state_mut();
+        app.settings.ai_providers = vec![crate::ai::Provider { id: "p".into(), name: "Local".into(), api: crate::ai::Api::Ollama, url, model: "test".into() }];
+        app.settings.ai_provider = "p".into();
+        app.settings.ai_rag = true;
+        app.ai.open = true;
+    }
+    let conn = h.state().ws().conn.clone().unwrap();
+    for _ in 0..300 {
+        h.step();
+        if !h.state().hints_of(Some(&conn)).rels.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let tab = h.state().tab().id.clone();
+    let k = crate::ai_ui::knowledge(h.state());
+    assert!(k.iter().any(|p| p.key == format!("db/{conn}/main/orders") && p.text.contains("customer_id")), "{:?}", k.iter().map(|p| &p.key).collect::<Vec<_>>());
+    assert!(k.iter().any(|p| p.key == format!("tab/{tab}#0") && p.text.contains("revenue")));
+    // A file dropped: attached, and whole in the index.
+    let d = dir("ai-rag-files");
+    let f = d.join("регламент.txt");
+    std::fs::write(&f, "Регламент закрытия месяца: сверка платежей до пятого числа, отчёт по выручке бухгалтерии.").unwrap();
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(f.clone())));
+    h.step();
+    h.input_mut().dropped_files.clear();
+    let wait_index = |h: &mut Harness<'static, App>, what: &dyn Fn(&crate::ai::rag::Status) -> bool| {
+        for _ in 0..500 {
+            h.step();
+            let st = crate::ai::rag::status();
+            if st.left == 0 && what(&st) {
+                return st;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{:?}", crate::ai::rag::status());
+    };
+    let st = wait_index(&mut h, &|st| st.parts.contains_key(&format!("tab/{tab}")) && st.parts.contains_key("file/регламент.txt"));
+    assert!(st.error.is_none() && st.parts.contains_key(&format!("db/{conn}/")) && st.parts.contains_key(&format!("db/{conn}/main/")), "{st:?}");
+    // The model searches: the nearest first, where from said.
+    let ex = tools::run(h.state_mut(), &call("search_knowledge", serde_json::json!({"text": "сверка платежей регламент", "k": 2})));
+    let tools::Exec::Wait(w) = ex else { panic!("waited for") };
+    let found = loop {
+        if let Some(s) = tools::waited(h.state(), &w) {
+            break s;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(found.starts_with("--- регламент.txt [file/регламент.txt#0]"), "{found}");
+    assert!(tools::defs(false, true).iter().any(|d| d.name == "search_knowledge") && !tools::defs(false, false).iter().any(|d| d.name == "search_knowledge"));
+    // Its window: by part.
+    h.get_by_label("📚").click();
+    h.run();
+    shot(&mut h, "ai-rag-window");
+    assert!(h.query_all_by_label_contains("регламент.txt").count() >= 2 && h.query_all_by_label("Подключения").count() >= 1, "the file in the window beside its chip");
+    // The whole connection taken out: gone, and not gathered again.
+    h.state_mut().settings.ai_rag_off.push(format!("db/{conn}/"));
+    crate::ai::rag::remove(&format!("db/{conn}/"));
+    let st = wait_index(&mut h, &|st| !st.parts.contains_key(&format!("db/{conn}/")));
+    assert!(st.parts.contains_key("file/регламент.txt"), "files stay");
+    assert!(!crate::ai_ui::knowledge(h.state()).iter().any(|p| p.key.starts_with("db/")));
+    h.run();
+    assert!(h.query_by_label_contains("Убрано из индекса").is_some());
+    // Put back: gathered again.
+    h.get_by_label("↺ Вернуть").click();
+    h.run();
+    assert!(h.state().settings.ai_rag_off.is_empty());
+    wait_index(&mut h, &|st| st.parts.contains_key(&format!("db/{conn}/")));
+    // A file taken out: gone for good.
+    crate::ai::rag::remove("file/регламент.txt");
+    wait_index(&mut h, &|st| !st.parts.contains_key("file/регламент.txt"));
 }

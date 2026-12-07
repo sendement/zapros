@@ -39,8 +39,19 @@ pub fn image_mime(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// A file read for the chat.
+/// A file read for the chat (a long text cut).
 pub fn read(path: &Path) -> Result<Got, String> {
+    Ok(match read_whole(path)? {
+        Got::Text { name, text, .. } => {
+            let (text, cut) = cut(text);
+            Got::Text { name, text, cut }
+        }
+        g => g,
+    })
+}
+
+/// A file read, its text whole (for the index).
+pub fn read_whole(path: &Path) -> Result<Got, String> {
     use crate::i18n::t;
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
@@ -71,8 +82,7 @@ pub fn read(path: &Path) -> Result<Got, String> {
             crate::import::decode(&bytes).0
         }
     };
-    let (text, cut) = cut(text);
-    Ok(Got::Text { name, text, cut })
+    Ok(Got::Text { name, text, cut: false })
 }
 
 fn cut(text: String) -> (String, bool) {
