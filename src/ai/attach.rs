@@ -139,7 +139,7 @@ fn slides(path: &Path) -> Result<String, String> {
 /// PDF's text by poppler's pdftotext, when there is one.
 fn pdf(path: &Path) -> Result<String, String> {
     use crate::i18n::t;
-    let out = std::process::Command::new("pdftotext").arg("-layout").arg(path).arg("-").output().map_err(|_| t("для PDF нужна программа pdftotext (пакет poppler)", "PDF needs the pdftotext program (poppler)").to_string())?;
+    let out = std::process::Command::new("pdftotext").arg("-layout").args(["-enc", "UTF-8"]).arg(path).arg("-").output().map_err(|_| t("для PDF нужна программа pdftotext (пакет poppler)", "PDF needs the pdftotext program (poppler)").to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
