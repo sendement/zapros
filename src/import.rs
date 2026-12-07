@@ -80,7 +80,7 @@ pub fn read(path: &Path, o: &ReadOpts) -> Result<Data, String> {
 }
 
 /// UTF-8 (a BOM dropped), else Windows-1251.
-fn decode(bytes: &[u8]) -> (String, &'static str) {
+pub(crate) fn decode(bytes: &[u8]) -> (String, &'static str) {
     let b = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     match std::str::from_utf8(b) {
         Ok(s) => (s.to_string(), "UTF-8"),
@@ -121,7 +121,7 @@ fn read_csv(path: &Path, o: &ReadOpts) -> Result<Data, String> {
     Ok(Data { names, rows, sheets: Vec::new(), sep, encoding })
 }
 
-fn cell(c: &calamine::Data) -> Option<String> {
+pub(crate) fn cell(c: &calamine::Data) -> Option<String> {
     use calamine::{Data as C, DataType};
     match c {
         C::Empty | C::Error(_) => None,

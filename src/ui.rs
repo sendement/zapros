@@ -645,12 +645,17 @@ fn tab_title(tab: &Tab) -> String {
 
 /// Second row, on the sheet: the workspace's scripts, rounded boxes; the
 /// current one in the workspace's colour.
+/// The chat's button at the tabs' row's end: its width.
+const CHAT_BTN: f32 = 30.0;
+
 fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
     let color = rgb(app.ws().color);
     let v = ui.visuals().clone();
     egui::Frame::NONE.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        egui::ScrollArea::horizontal().id_salt("tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        // (Room at the right for the chat's button.)
+        let row = ui.available_rect_before_wrap();
+        let out = egui::ScrollArea::horizontal().id_salt("tabs").max_width((ui.available_width() - CHAT_BTN - 6.0).max(40.0)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let wi = app.session.active;
@@ -896,6 +901,27 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         });
+        // The AI chat: opened and put away.
+        // (As tall as the tabs: the row's content, not the room it got.)
+        let h = out.content_size.y.max(22.0);
+        let b = Rect::from_min_size(Pos2::new(row.right() - CHAT_BTN, out.inner_rect.top()), Vec2::new(CHAT_BTN, h));
+        let r = ui.interact(b, ui.id().with("chat-btn"), egui::Sense::click());
+        let on = app.ai.open;
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t("Чат с ИИ", "The AI chat")));
+        let (fill, stroke) = if on {
+            (color.gamma_multiply(if v.dark_mode { 0.30 } else { 0.18 }), Stroke::new(1.0, color))
+        } else if r.hovered() {
+            (v.widgets.hovered.weak_bg_fill, Stroke::new(1.0, v.widgets.hovered.bg_stroke.color))
+        } else {
+            (v.widgets.inactive.weak_bg_fill.gamma_multiply(0.55), Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color))
+        };
+        ui.painter().rect(b.shrink(0.5), RADIUS, fill, stroke, egui::StrokeKind::Inside);
+        ui.painter().text(b.center(), Align2::CENTER_CENTER, "💬", FontId::proportional(14.0), v.text_color());
+        let k = crate::keys::label(&app.settings.keys, crate::keys::Cmd::Ai);
+        if r.on_hover_text(format!("{} ({k})", if on { t("Скрыть чат с ИИ", "Hide the AI chat") } else { t("Чат с ИИ", "The AI chat") })).clicked() {
+            app.ai.open = !on;
+            app.ai.focus = !on;
+        }
     });
 }
 
@@ -1295,7 +1321,22 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         if own {
             let edge = if look.left { sheet.left() + after } else { win.right() };
             let (x, cy, scale) = crate::titlebar::place(look.style, edge, btn_top, btn_bottom - btn_top, m, look.left);
-            if let Some(b) = crate::titlebar::buttons(ui, look, x, cy, scale) {
+            // (Over the whole window: a panel at the right (the AI's)
+            // would cut them off this one's room.)
+            let mut top = ui.new_child(egui::UiBuilder::new().max_rect(win).layer_id(egui::LayerId::new(egui::Order::Middle, egui::Id::new("win-buttons"))));
+            top.set_clip_rect(win);
+            // The title row above such a panel drags the window too.
+            if own && full.right() < win.right() - 1.0 {
+                let above = Rect::from_min_max(Pos2::new(full.right(), win.top()), Pos2::new(win.right(), sheet.top() - snap(ui.ctx(), IDLE_GAP)));
+                let drag = top.interact(above, egui::Id::new("title-drag-right"), egui::Sense::click_and_drag());
+                if drag.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    crate::titlebar::toggle_maximized(ui.ctx());
+                }
+            }
+            if let Some(b) = crate::titlebar::buttons(&mut top, look, x, cy, scale) {
                 crate::titlebar::press(ui.ctx(), b);
             }
         }

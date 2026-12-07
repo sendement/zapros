@@ -42,6 +42,8 @@ pub struct AiState {
     /// Read by calls of the answer being run: counted from its next one
     /// (calls asked together were written before any was answered).
     pub seen_new: std::collections::HashMap<String, String>,
+    /// Files put to the next message (dropped on the chat).
+    pub attached: Vec<crate::ai::attach::Got>,
 }
 
 /// A turn going on.
@@ -101,7 +103,7 @@ pub fn provider(app: &App) -> Option<Provider> {
 
 /// Sends `text` (a new turn).
 pub fn send(app: &mut App, text: String) {
-    if text.trim().is_empty() || app.ai.busy() {
+    if text.trim().is_empty() && app.ai.attached.is_empty() || app.ai.busy() {
         return;
     }
     app.ai.open = true;
@@ -109,7 +111,14 @@ pub fn send(app: &mut App, text: String) {
         app.ai.notes.push((app.ai.history.len(), t("Модель не настроена: добавьте её в настройках → ИИ", "No model set: add one in the settings → AI").into()));
         return;
     };
-    app.ai.history.push(Msg::user(text));
+    let mut m = Msg::user(text);
+    for g in std::mem::take(&mut app.ai.attached) {
+        match g {
+            crate::ai::attach::Got::Image(i) => m.images.push(i),
+            crate::ai::attach::Got::Text { name, text, cut } => m.docs.push(crate::ai::Doc { name, text, cut }),
+        }
+    }
+    app.ai.history.push(m);
     app.ai.save();
     let key = if p.api.wants_key() { p.key() } else { None };
     let turn = ai::Turn { provider: p, key, system: system(app), history: app.ai.history.clone(), tools: tools::defs(app.settings.ai_run) };
@@ -239,7 +248,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         if !app.ai.streaming.is_empty() {
             // (Stopped mid-answer: what came is kept.)
             let text = std::mem::take(&mut app.ai.streaming);
-            app.ai.history.push(Msg { role: Role::Assistant, text, calls: Vec::new(), call_id: String::new(), name: String::new() });
+            app.ai.history.push(Msg { role: Role::Assistant, text, calls: Vec::new(), call_id: String::new(), name: String::new(), images: Vec::new(), docs: Vec::new() });
         }
         app.ai.turn = None;
         drop_dangling(&mut app.ai.history);
@@ -265,9 +274,6 @@ pub fn stop(app: &mut App) {
 
 /// The panel at the window's right.
 pub fn panel(app: &mut App, ui: &mut egui::Ui) {
-    if !app.ai.open {
-        return;
-    }
     let v = ui.visuals().clone();
     let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.045 } else { 0.035 });
     // (Its card's top as the tabs' sheet's; the window's ground round it.)
@@ -283,13 +289,18 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         w.active.fg_stroke = egui::Stroke::NONE;
     }
     let inner = own.clone();
-    egui::Panel::right("ai-panel")
+    // Put away by its buttons, or its edge pulled well past the narrowest
+    // (as the side panel; dragged back out from the window's edge: there
+    // again).
+    let mut open = app.ai.open;
+    let right = ui.available_rect_before_wrap().right();
+    let r = egui::Panel::right("ai-panel")
         .frame(egui::Frame::NONE.fill(crate::ui::backdrop(&v)).inner_margin(egui::Margin { left: 4, right: 6, top: top.round() as i8, bottom: 2 }))
         .show_separator_line(false)
         .resizable(true)
         .default_size(360.0)
         .size_range(260.0..=900.0)
-        .show(ui, |ui| {
+        .show_collapsible(ui, &mut open, |ui| {
             ui.set_style(inner);
             egui::Frame::NONE
                 .fill(ground)
@@ -302,7 +313,23 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                 });
         });
     ui.set_style(own);
+    // (egui puts it away as soon as it's narrower than it may be: only
+    // when pulled a good way further.)
+    let pulled = ui.ctx().read_response(egui::Id::new("ai-panel").with("__resize")).filter(|r| r.dragged() || r.drag_stopped()).and_then(|r| r.interact_pointer_pos());
+    if !open && app.ai.open && pulled.is_some_and(|p| right - p.x > AI_AWAY) {
+        open = true;
+    }
+    app.ai.open = open;
+    if let Some(r) = r.filter(|_| open) {
+        // (Over its card: below the title row, inside the margins.)
+        let card = r.response.rect;
+        let card = egui::Rect::from_min_max(egui::pos2(card.left() + 4.0, card.top() + top), egui::pos2(card.right() - 6.0, card.bottom() - 2.0));
+        take_drops(app, ui, card);
+    }
 }
+
+/// How far from the window's edge its edge must be pulled to put it away.
+const AI_AWAY: f32 = 120.0;
 
 fn body(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
@@ -349,7 +376,8 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.separator();
     // The input at the bottom; the talk above it.
-    let input_h = 110.0;
+    // (Taller by a row of the files put to the next message.)
+    let input_h = 110.0 + if app.ai.attached.is_empty() { 0.0 } else { 30.0 };
     let talk_h = (ui.available_height() - input_h).max(80.0);
     egui::ScrollArea::vertical().id_salt("ai-talk").max_height(talk_h).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         talk(app, ui);
@@ -380,7 +408,20 @@ fn talk(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_space(6.0);
                 egui::Frame::NONE.fill(user_fill).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    crate::notebook_ui::markdown(ui, &m.text);
+                    if !m.text.trim().is_empty() {
+                        crate::notebook_ui::markdown(ui, &m.text);
+                    }
+                    if !m.images.is_empty() || !m.docs.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for i in &m.images {
+                                ui.label(RichText::new(format!("🖼 {}", i.name)).small());
+                            }
+                            for d in &m.docs {
+                                let r = ui.label(RichText::new(format!("📄 {}", d.name)).small());
+                                r.on_hover_text(RichText::new(d.text.chars().take(1500).collect::<String>()).monospace().small());
+                            }
+                        });
+                    }
                 });
             }
             Role::Assistant => {
@@ -434,7 +475,56 @@ fn talk(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Files dropped on the window while the chat is open: put to the next
+/// message (a frame over the chat while they're held over the window).
+fn take_drops(app: &mut App, ui: &egui::Ui, rect: egui::Rect) {
+    let (hovering, dropped): (bool, Vec<std::path::PathBuf>) = ui.ctx().input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()));
+    // (The import window takes its own.)
+    if app.import.is_some() {
+        return;
+    }
+    if hovering {
+        let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("ai-drop")));
+        let c = ui.visuals().selection.stroke.color;
+        p.rect(rect.shrink(2.0), crate::ui::SHEET_R, ui.visuals().panel_fill.gamma_multiply(0.92), egui::Stroke::new(2.0, c), egui::StrokeKind::Inside);
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, format!("📎 {}", t("Отпустите — приложить к сообщению", "Let go to put it to the message")), egui::FontId::proportional(15.0), c);
+        p.text(rect.center() + egui::vec2(0.0, 22.0), egui::Align2::CENTER_CENTER, t("картинки, текст, PDF, Word, Excel, PowerPoint", "pictures, text, PDF, Word, Excel, PowerPoint"), egui::FontId::proportional(12.0), ui.visuals().weak_text_color());
+    }
+    for path in dropped {
+        match crate::ai::attach::read(&path) {
+            Ok(g) => {
+                app.ai.attached.retain(|x| x.name() != g.name());
+                app.ai.attached.push(g);
+            }
+            Err(e) => app.toast(format!("{}: {e}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())),
+        }
+        app.ai.focus = true;
+    }
+}
+
 fn input(app: &mut App, ui: &mut egui::Ui) {
+    // What goes with the next message.
+    if !app.ai.attached.is_empty() {
+        let mut gone = None;
+        ui.horizontal_wrapped(|ui| {
+            for (k, g) in app.ai.attached.iter().enumerate() {
+                let (icon, tip) = match g {
+                    crate::ai::attach::Got::Image(i) => ("🖼", format!("{} · {} KB", i.mime, i.data.len() * 3 / 4 / 1024)),
+                    crate::ai::attach::Got::Text { text, cut, .. } => ("📄", format!("{} {}{}", text.chars().count(), t("символов", "characters"), if *cut { t(" (обрезан)", " (cut)") } else { "" })),
+                };
+                egui::Frame::NONE.fill(ui.visuals().widgets.inactive.weak_bg_fill).corner_radius(4).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new(format!("{icon} {}", g.name())).small()).on_hover_text(tip);
+                    if ui.add(egui::Button::new(RichText::new("✕").small()).frame(false)).on_hover_text(t("Убрать", "Remove")).clicked() {
+                        gone = Some(k);
+                    }
+                });
+            }
+        });
+        if let Some(k) = gone {
+            app.ai.attached.remove(k);
+        }
+    }
     let id = egui::Id::new("ai-input");
     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) && ui.memory(|m| m.has_focus(id));
     if enter {
@@ -451,7 +541,10 @@ fn input(app: &mut App, ui: &mut egui::Ui) {
             if ui.button(format!("■ {}", t("Стоп", "Stop"))).clicked() {
                 stop(app);
             }
-        } else if ui.add_enabled(!app.ai.draft.trim().is_empty(), egui::Button::new(format!("➤ {}", t("Отправить", "Send")))).clicked() || enter && !app.ai.draft.trim().is_empty() {
+        } else if {
+            let ready = !app.ai.draft.trim().is_empty() || !app.ai.attached.is_empty();
+            ui.add_enabled(ready, egui::Button::new(format!("➤ {}", t("Отправить", "Send")))).clicked() || enter && ready
+        } {
             let text = std::mem::take(&mut app.ai.draft);
             send(app, text.trim().to_string());
         }

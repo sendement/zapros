@@ -3,6 +3,7 @@
 //! boards, dashboards and the databases' schemas through tools; runs
 //! queries only when the settings allow it.
 
+pub mod attach;
 pub mod docs;
 pub mod tools;
 
@@ -108,15 +109,53 @@ pub struct Msg {
     pub call_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// The user's: pictures put to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
+    /// The user's: documents put to it, as their text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docs: Vec<Doc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Doc {
+    pub name: String,
+    pub text: String,
+    #[serde(default)]
+    pub cut: bool,
+}
+
+impl Msg {
+    /// What the model reads of it: the text, then the documents put to it.
+    pub fn said(&self) -> String {
+        if self.docs.is_empty() {
+            return self.text.clone();
+        }
+        let mut s = self.text.clone();
+        for d in &self.docs {
+            s.push_str("\n\n");
+            s.push_str(&attach::as_message(&d.name, &d.text, d.cut));
+        }
+        s
+    }
+}
+
+/// A picture sent to the model: its file's bytes as they are, in base64.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Image {
+    pub name: String,
+    /// image/png, image/jpeg, image/webp, image/gif.
+    pub mime: String,
+    pub data: String,
 }
 
 impl Msg {
     pub fn user(text: impl Into<String>) -> Msg {
-        Msg { role: Role::User, text: text.into(), calls: Vec::new(), call_id: String::new(), name: String::new() }
+        Msg { role: Role::User, text: text.into(), calls: Vec::new(), call_id: String::new(), name: String::new(), images: Vec::new(), docs: Vec::new() }
     }
 
     pub fn tool(call: &Call, text: impl Into<String>) -> Msg {
-        Msg { role: Role::Tool, text: text.into(), calls: Vec::new(), call_id: call.id.clone(), name: call.name.clone() }
+        Msg { role: Role::Tool, text: text.into(), calls: Vec::new(), call_id: call.id.clone(), name: call.name.clone(), images: Vec::new(), docs: Vec::new() }
     }
 }
 
@@ -615,7 +654,7 @@ impl Acc {
             .filter(|(_, c)| !c.1.is_empty())
             .map(|(k, (id, name, args))| Call { id: if id.is_empty() { format!("call_{}", k + 1) } else { id }, name, args: serde_json::from_str(if args.trim().is_empty() { "{}" } else { &args }).unwrap_or(json!({})) })
             .collect();
-        Msg { role: Role::Assistant, text: self.text, calls, call_id: String::new(), name: String::new() }
+        Msg { role: Role::Assistant, text: self.text, calls, call_id: String::new(), name: String::new(), images: Vec::new(), docs: Vec::new() }
     }
 }
 
@@ -624,6 +663,7 @@ impl Acc {
 pub struct Shown {
     pub ctx: Option<u64>,
     pub tools: Option<bool>,
+    pub vision: Option<bool>,
 }
 
 /// The window asked of Ollama (its own default, 4096 tokens, is soon
@@ -653,15 +693,24 @@ fn ollama_show(p: &Provider) -> Shown {
 
 fn shown(j: &Value) -> Shown {
     let ctx = j.get("model_info").and_then(Value::as_object).and_then(|m| m.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64()));
-    let tools = j.get("capabilities").and_then(Value::as_array).map(|c| c.iter().any(|x| x == "tools"));
-    Shown { ctx, tools }
+    let caps = j.get("capabilities").and_then(Value::as_array);
+    let tools = caps.map(|c| c.iter().any(|x| x == "tools"));
+    let vision = caps.map(|c| c.iter().any(|x| x == "vision"));
+    Shown { ctx, tools, vision }
+}
+
+/// Said to a model that can't see pictures, in place of them.
+fn blind(images: &[Image]) -> String {
+    format!("The user attached {} picture(s) ({}), but this model can't see pictures: say so, and that a model with vision is needed for them.", images.len(), images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(", "))
 }
 
 fn ollama_body(turn: &Turn, history: &[Msg], shown: &Shown) -> Value {
     let mut msgs = vec![json!({"role": "system", "content": turn.system})];
     for m in history {
         msgs.push(match m.role {
-            Role::User => json!({"role": "user", "content": m.text}),
+            Role::User if !m.images.is_empty() && shown.vision == Some(false) => json!({"role": "user", "content": format!("{}\n\n({})", m.said(), blind(&m.images))}),
+            Role::User if !m.images.is_empty() => json!({"role": "user", "content": m.said(), "images": m.images.iter().map(|i| i.data.as_str()).collect::<Vec<_>>()}),
+            Role::User => json!({"role": "user", "content": m.said()}),
             Role::Assistant => {
                 let calls: Vec<Value> = m.calls.iter().map(|c| json!({"function": {"name": c.name, "arguments": c.args}})).collect();
                 if calls.is_empty() {
@@ -689,7 +738,12 @@ fn openai_body(turn: &Turn, history: &[Msg]) -> Value {
     let mut msgs = vec![json!({"role": "system", "content": turn.system})];
     for m in history {
         msgs.push(match m.role {
-            Role::User => json!({"role": "user", "content": m.text}),
+            Role::User if !m.images.is_empty() => {
+                let mut c = vec![json!({"type": "text", "text": m.said()})];
+                c.extend(m.images.iter().map(|i| json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", i.mime, i.data)}})));
+                json!({"role": "user", "content": c})
+            }
+            Role::User => json!({"role": "user", "content": m.said()}),
             Role::Assistant => {
                 let calls: Vec<Value> = m.calls.iter().map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args.to_string()}})).collect();
                 if calls.is_empty() {
@@ -709,7 +763,11 @@ fn anthropic_body(turn: &Turn, history: &[Msg]) -> Value {
     let mut msgs: Vec<Value> = Vec::new();
     for m in history {
         match m.role {
-            Role::User => msgs.push(json!({"role": "user", "content": [{"type": "text", "text": m.text}]})),
+            Role::User => {
+                let mut c: Vec<Value> = m.images.iter().map(|i| json!({"type": "image", "source": {"type": "base64", "media_type": i.mime, "data": i.data}})).collect();
+                c.push(json!({"type": "text", "text": m.said()}));
+                msgs.push(json!({"role": "user", "content": c}));
+            }
             Role::Assistant => {
                 let mut c: Vec<Value> = Vec::new();
                 if !m.text.trim().is_empty() {
@@ -786,6 +844,23 @@ mod tests {
     }
 
     #[test]
+    fn pictures_to_each_api() {
+        let img = Image { name: "a.png".into(), mime: "image/png".into(), data: "QUJD".into() };
+        let mut m = Msg::user("что тут?");
+        m.images.push(img);
+        let turn = Turn { provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
+        let h = vec![m];
+        let b = ollama_body(&turn, &h, &Shown { vision: Some(true), ..Default::default() });
+        assert_eq!(b["messages"][1]["images"][0], "QUJD");
+        let b = ollama_body(&turn, &h, &Shown { vision: Some(false), ..Default::default() });
+        assert!(b["messages"][1].get("images").is_none() && b["messages"][1]["content"].as_str().unwrap().contains("can't see pictures"));
+        let b = openai_body(&turn, &h);
+        assert_eq!(b["messages"][1]["content"][1]["image_url"]["url"], "data:image/png;base64,QUJD");
+        let b = anthropic_body(&turn, &h);
+        assert_eq!((b["messages"][0]["content"][0]["source"]["data"].as_str(), b["messages"][0]["content"][1]["text"].as_str()), (Some("QUJD"), Some("что тут?")));
+    }
+
+    #[test]
     fn made_up_answers() {
         assert_eq!(made_up("Создаю PDF.\n\n<tool_response>\nPDF создан\n</tool_response>").as_deref(), Some("Создаю PDF."));
         assert_eq!(made_up("x <tool_response> обрыв").as_deref(), Some("x"));
@@ -796,11 +871,11 @@ mod tests {
     fn ollama_window_and_tools() {
         let j = json!({"model_info": {"qwen2.context_length": 32768, "qwen2.block_count": 28}, "capabilities": ["completion", "tools"]});
         let sh = shown(&j);
-        assert_eq!(sh, Shown { ctx: Some(32768), tools: Some(true) });
+        assert_eq!(sh, Shown { ctx: Some(32768), tools: Some(true), vision: Some(false) });
         let turn = Turn { provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: vec![ToolDef { name: "read_tab", about: "x", params: json!({}) }] };
         let b = ollama_body(&turn, &[], &sh);
         assert_eq!((b["options"]["num_ctx"].as_u64(), b["tools"].as_array().map(Vec::len)), (Some(16384), Some(1)));
-        let b = ollama_body(&turn, &[], &Shown { ctx: Some(8192), tools: Some(false) });
+        let b = ollama_body(&turn, &[], &Shown { ctx: Some(8192), tools: Some(false), vision: None });
         assert_eq!((b["options"]["num_ctx"].as_u64(), b.get("tools")), (Some(8192), None));
         let b = ollama_body(&turn, &[], &Shown::default());
         assert!(b.get("options").is_none() && b.get("tools").is_some());
@@ -837,7 +912,7 @@ mod tests {
         let call = Call { id: "t1".into(), name: "a".into(), args: json!({}) };
         let call2 = Call { id: "t2".into(), name: "b".into(), args: json!({}) };
         let turn = Turn { provider: Provider { api: Api::Anthropic, model: "m".into(), ..Default::default() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
-        let h = vec![Msg::user("q"), Msg { role: Role::Assistant, text: String::new(), calls: vec![call.clone(), call2.clone()], call_id: String::new(), name: String::new() }, Msg::tool(&call, "1"), Msg::tool(&call2, "2")];
+        let h = vec![Msg::user("q"), Msg { role: Role::Assistant, text: String::new(), calls: vec![call.clone(), call2.clone()], call_id: String::new(), name: String::new(), images: Vec::new(), docs: Vec::new() }, Msg::tool(&call, "1"), Msg::tool(&call2, "2")];
         let b = anthropic_body(&turn, &h);
         let msgs = b["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3);

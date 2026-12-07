@@ -5509,3 +5509,88 @@ fn ai_dashboards_wait_and_schema() {
     let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": e, "tiles": [{"sql": "select 2 y", "chart": "number", "title": "Y"}]}))));
     assert!(said.contains("added") && h.state_mut().dashes.get(&e).unwrap().tiles.len() == 2, "{said}");
 }
+
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+/// The chat's panel: its button by the tabs, the window's buttons beside
+/// it, files dropped on it sent along, put away when pulled narrow.
+#[test]
+fn ai_panel_button_drops_and_fold() {
+    let (mut h, _g) = harness("ai-panel", "select 1;\n", false);
+    h.state_mut().settings.system_titlebar = false;
+    h.run();
+    // Opened and put away by its button.
+    h.get_by_label("Чат с ИИ").click();
+    h.run();
+    assert!(h.state().ai.open);
+    // The window's buttons still there with it open.
+    assert!(h.query_by_label("Закрыть").is_some() && h.query_by_label("Свернуть").is_some(), "the window's buttons");
+    let (url, got) = fake_model(vec!["{\"message\":{\"content\":\"Вижу.\"},\"done\":true}\n".into()]);
+    h.state_mut().settings.ai_providers = vec![crate::ai::Provider { id: "p".into(), name: "Local".into(), api: crate::ai::Api::Ollama, url, model: "test".into() }];
+    h.state_mut().settings.ai_provider = "p".into();
+    // Files dropped: held over the window, a frame; let go, put to the message.
+    let d = std::env::temp_dir().join(format!("zapros-ai-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (txt, png, bin) = (d.join("note.sql"), d.join("pic.png"), d.join("x.bin"));
+    std::fs::write(&txt, "select 42 as answer;").unwrap();
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\nxx").unwrap();
+    std::fs::write(&bin, [0u8, 1, 2]).unwrap();
+    h.input_mut().hovered_files = vec![egui::HoveredFile { path: Some(txt.clone()), ..Default::default() }];
+    h.run_steps(3);
+    shot(&mut h, "ai-drop-hover");
+    h.input_mut().hovered_files.clear();
+    h.input_mut().dropped_files = vec![std::sync::Arc::new(Dropped(txt.clone())), std::sync::Arc::new(Dropped(png.clone())), std::sync::Arc::new(Dropped(bin.clone()))];
+    h.step();
+    h.input_mut().dropped_files.clear();
+    h.run();
+    assert_eq!(h.state().ai.attached.iter().map(|g| g.name().to_string()).collect::<Vec<_>>(), ["note.sql", "pic.png"], "the binary refused");
+    shot(&mut h, "ai-drop-attached");
+    // Sent: the text and the picture in the request.
+    crate::ai_ui::send(h.state_mut(), "что это?".into());
+    ai_wait(&mut h);
+    let body = got.lock().unwrap()[0].clone();
+    // (The fake model can't see pictures: told so in their place.)
+    assert!(body.contains("select 42 as answer;") && body.contains("--- note.sql ---") && body.contains("pic.png") && body.contains("can't see pictures"), "{body}");
+    assert!(h.state().ai.attached.is_empty());
+    let m = &h.state().ai.history[0];
+    assert_eq!((m.text.as_str(), m.docs.len(), m.images.len()), ("что это?", 1, 1));
+    h.run();
+    shot(&mut h, "ai-drop-sent");
+    std::fs::remove_dir_all(&d).ok();
+    // Pulled narrow, well past its narrowest: put away.
+    let title = h.get_by_label("💬 ИИ").rect();
+    let edge = egui::pos2(title.left() - 14.0, 400.0);
+    let win_r = h.ctx.content_rect().right();
+    h.input_mut().events.push(egui::Event::PointerMoved(edge));
+    h.run();
+    h.input_mut().events.push(egui::Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.run();
+    for x in [edge.x + 40.0, edge.x + 120.0, win_r - 60.0, win_r - 40.0] {
+        h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(x, 400.0)));
+        h.run();
+    }
+    h.input_mut().events.push(egui::Event::PointerButton { pos: egui::pos2(win_r - 40.0, 400.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run();
+    assert!(!h.state().ai.open, "put away");
+    // A shorter pull keeps it.
+    h.get_by_label("Чат с ИИ").click();
+    h.run();
+    h.run();
+    assert!(h.state().ai.open);
+    // Its button again: away.
+    let b = h.get_by_label("Чат с ИИ").rect();
+    assert!(b.height() < 40.0 && b.width() < 40.0, "as big as a tab's button: {b:?}");
+    h.get_by_label("Чат с ИИ").click();
+    h.run();
+    assert!(!h.state().ai.open);
+}
