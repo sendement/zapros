@@ -462,7 +462,9 @@ fn foot(painter: &egui::Painter, corner: Pos2, c: Pos2, a0: f32, a1: f32, color:
 /// The workspaces as tabs over the sheet; the active one's outline (in its
 /// colour) runs on into the sheet's.
 /// `reserve`: room kept at the row's left and right (the window's buttons).
-fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve: (f32, f32)) {
+/// The workspaces' tabs over the sheet; with a panel right of the sheet
+/// (the AI's), on over it up to `beyond`. Where they end (the "+"'s right).
+fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve: (f32, f32), beyond: Option<f32>) -> f32 {
     let v = ui.visuals().clone();
     let font = FontId::proportional(14.0);
     let small = FontId::proportional(11.5);
@@ -475,29 +477,50 @@ fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve:
     let plus_w = ROW_H - 6.0;
     let gap = 4.0;
     let lo = sheet.left() + TABS_FROM + reserve.0;
-    let hi = sheet.right() - SHEET_R - FILLET - plus_w - 6.0 - gap - reserve.1;
+    let hi = match beyond {
+        Some(r) => r - plus_w - 6.0 - gap,
+        None => sheet.right() - SHEET_R - FILLET - plus_w - 6.0 - gap - reserve.1,
+    };
+    // (The chosen one grows out of the sheet: it ends before its corner.)
+    let sheet_hi = sheet.right() - SHEET_R - FILLET;
     let painter0 = ui.painter().clone();
     let extras: Vec<f32> = (0..n).map(|i| 30.0 + painter0.layout_no_wrap(counts[i].clone(), small.clone(), v.text_color()).size().x + if running[i] { 18.0 } else { 0.0 }).collect();
     let extra = |i: usize| extras[i];
     let natural: Vec<f32> = names.iter().enumerate().map(|(i, nm)| ui.painter().layout_no_wrap(nm.clone(), font.clone(), v.text_color()).size().x.min(220.0) + extra(i)).collect();
-    let room = (hi - lo - gap * n as f32).max(60.0);
-    let mut cap = f32::MAX;
-    if natural.iter().sum::<f32>() > room {
-        let (mut a, mut b) = (48.0f32, natural.iter().cloned().fold(48.0, f32::max));
+    // How wide they may be at most to fit the room (none: as they are).
+    let fit = |ws: &[f32], room: f32| -> f32 {
+        let room = room.max(60.0);
+        if ws.iter().sum::<f32>() <= room {
+            return f32::MAX;
+        }
+        let (mut a, mut b) = (48.0f32, ws.iter().cloned().fold(48.0, f32::max));
         for _ in 0..20 {
             let m = (a + b) / 2.0;
-            if natural.iter().map(|w| w.min(m)).sum::<f32>() <= room { a = m } else { b = m }
+            if ws.iter().map(|w| w.min(m)).sum::<f32>() <= room { a = m } else { b = m }
         }
-        cap = a;
-    }
+        a
+    };
     let painter = ui.painter().clone();
-    let active = app.session.active;
-    let mut x = lo;
-    let mut rects = Vec::new();
-    for w in &natural {
-        let w = w.min(cap);
-        rects.push(Rect::from_min_max(Pos2::new(x, row.top()), Pos2::new(x + w, sheet.top())));
-        x += w + gap;
+    let active = app.session.active.min(n.saturating_sub(1));
+    let lay = |caps: &dyn Fn(usize) -> f32| -> (Vec<Rect>, f32) {
+        let mut x = lo;
+        let mut rects = Vec::new();
+        for (i, w) in natural.iter().enumerate() {
+            let w = w.min(caps(i));
+            rects.push(Rect::from_min_max(Pos2::new(x, row.top()), Pos2::new(x + w, sheet.top())));
+            x += w + gap;
+        }
+        (rects, x)
+    };
+    let cap = fit(&natural, hi - lo - gap * n as f32);
+    let (mut rects, mut x) = lay(&|_| cap);
+    // Past the sheet (over the panel beside it): those up to the chosen one
+    // squeezed onto the sheet, the rest after it.
+    if rects.get(active).is_some_and(|r| r.right() > sheet_hi) {
+        let head = fit(&natural[..=active], sheet_hi - lo - gap * active as f32);
+        let used: f32 = natural[..=active].iter().map(|w| w.min(head)).sum::<f32>() + gap * (active + 1) as f32;
+        let tail = fit(&natural[active + 1..], hi - lo - used - gap * (n - active - 1) as f32);
+        (rects, x) = lay(&|i| if i <= active { head } else { tail });
     }
     let mut close: Option<usize> = None;
     let mut ws_drag: Option<(usize, usize)> = None;
@@ -633,6 +656,7 @@ fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve:
         app.session.active = app.session.active.min(app.session.workspaces.len() - 1);
         app.touch();
     }
+    plus.right()
 }
 
 fn tab_title(tab: &Tab) -> String {
@@ -668,6 +692,37 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                 // Not chosen: the same rounded box, a quiet edge.
                 let idle_fill = v.widgets.inactive.weak_bg_fill.gamma_multiply(0.55);
                 let idle_stroke = Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color);
+                // Too many for the row: their names cut alike (… and the
+                // whole on hover), not the row scrolled.
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let names: Vec<f32> = app.ws().tabs.iter().map(|tb| ui.painter().layout_no_wrap(tab_title(tb), font.clone(), v.text_color()).size().x + 1.0).collect();
+                let chrome: Vec<f32> = app.ws().tabs.iter().map(|tb| {
+                    let mut w = 14.0 + 4.0;
+                    if app.tab_conn(app.ws(), tb).and_then(|c| app.spec(&c)).and_then(|s| s.color).is_some() {
+                        w += 8.0;
+                    }
+                    if app.rt.get(&tb.id).is_some_and(|r| r.run.is_some()) {
+                        w += 70.0;
+                    }
+                    if !app.dashes.used_by(&tb.id, None).is_empty() {
+                        w += 16.0;
+                    }
+                    if close_always {
+                        w += 22.0;
+                    }
+                    w
+                }).collect();
+                // (Room for the "+", and for the ✕ a hovered tab grows by.)
+                let room = ui.available_width() - 30.0 - if close_always { 0.0 } else { 22.0 } - chrome.iter().sum::<f32>();
+                let mut cap = f32::INFINITY;
+                if names.iter().sum::<f32>() > room {
+                    let (mut a, mut b) = (36.0f32, names.iter().cloned().fold(36.0, f32::max));
+                    for _ in 0..20 {
+                        let m = (a + b) / 2.0;
+                        if names.iter().map(|w| w.min(m)).sum::<f32>() <= room { a = m } else { b = m }
+                    }
+                    cap = a;
+                }
                 for i in 0..n {
                     let tab = &app.ws().tabs[i];
                     let active = i == app.ws().active;
@@ -713,7 +768,15 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                                 if errors {
                                     txt = txt.color(Color32::from_rgb(230, 90, 90));
                                 }
-                                let lr = ui.add(egui::Label::new(txt).sense(egui::Sense::click_and_drag()).selectable(false));
+                                let lr = if cap.is_finite() {
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(cap);
+                                        ui.add(egui::Label::new(txt).sense(egui::Sense::click_and_drag()).selectable(false).truncate())
+                                    })
+                                    .inner
+                                } else {
+                                    ui.add(egui::Label::new(txt).sense(egui::Sense::click_and_drag()).selectable(false))
+                                };
                                 // On hover only: the tab grows to take it.
                                 let x = if close_always || hovered {
                                     ui.add_space(4.0);
@@ -1024,10 +1087,19 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         let tiny = room < 900.0;
         // Narrower still: auto-commit as a box alone.
         let micro = room < 700.0;
+        // Narrower yet (a chat beside it): the less used buttons go to a
+        // "⋯" menu at the end; then the plan and the transaction's too.
+        let squeeze = room < 760.0;
+        let squeeze2 = room < 560.0;
+        // What they ask, done after (from a button or the menu alike).
+        let mut do_plan = false;
+        let mut do_format = false;
+        let mut do_copy = false;
+        let mut do_finish: Option<(String, String, bool)> = None;
         let lbl = |icon: &str, name: &str| if compact { icon.to_string() } else { format!("{icon} {name}") };
         let tx_lbl = |icon: &str, name: &str| if tiny { icon.to_string() } else { format!("{icon} {name}") };
         let tip = |name: &str, keys: &str| format!("{name}   {keys}");
-        egui::ComboBox::from_id_salt("tab-conn").width(if compact { 200.0 } else { 260.0 }).selected_text(label(app, &cur)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("tab-conn").width(if squeeze2 { 120.0 } else if squeeze { 150.0 } else if compact { 200.0 } else { 260.0 }).selected_text(label(app, &cur)).show_ui(ui, |ui| {
             let ws_label = match &ws.conn {
                 Some(c) => format!("{} ({})", t("Как у пространства", "Workspace's"), app.spec(c).map(|s| s.title()).unwrap_or_default()),
                 None => t("Как у пространства (нет)", "Workspace's (none)").to_string(),
@@ -1115,25 +1187,21 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             }
         }
-        if ui.add_enabled(running.is_none(), tinted(lbl("🔍", t("План", "Plan")), BLUE)).on_hover_text(tip(t("План запроса", "Explain plan"), &crate::keys::label(&app.settings.keys, crate::keys::Cmd::Explain))).clicked() {
-            app.run(&ctx, false, true);
+        if !squeeze2 && ui.add_enabled(running.is_none(), tinted(lbl("🔍", t("План", "Plan")), BLUE)).on_hover_text(tip(t("План запроса", "Explain plan"), &crate::keys::label(&app.settings.keys, crate::keys::Cmd::Explain))).clicked() {
+            do_plan = true;
         }
         }
         let fmt_tip = if nb { t("Форматировать все SQL-блоки (Markdown не трогается)", "Format every SQL cell (Markdown stays)") } else { t("Форматировать", "Format") };
-        if ui.add(tinted(lbl("✨", t("Формат", "Format")), VIOLET)).on_hover_text(tip(fmt_tip, &crate::keys::label(&app.settings.keys, crate::keys::Cmd::Format))).clicked() {
-            if nb { app.format_all_cells() } else { app.format() }
-        }
         let copy_tip = if nb { t("Скопировать весь блокнот как SQL", "Copy the whole notebook as SQL") } else { t("Скопировать скрипт (или выделенное)", "Copy the script (or what's picked)") };
-        if ui.add(tinted(lbl("🗐", t("Копировать", "Copy")), BLUE)).on_hover_text(copy_tip).clicked() {
-            let tab = app.tab().clone();
-            let sel = app.rt.get(&tab.id).and_then(|r| editor::selection(&r.ed)).filter(|_| !nb);
-            let s = match sel {
-                Some(r) => tab.text.get(r).unwrap_or_default().to_string(),
-                None => tab.full_text(),
-            };
-            ui.ctx().copy_text(s);
-            app.toast(t("Скопировано", "Copied"));
+        if !squeeze {
+            if ui.add(tinted(lbl("✨", t("Формат", "Format")), VIOLET)).on_hover_text(tip(fmt_tip, &crate::keys::label(&app.settings.keys, crate::keys::Cmd::Format))).clicked() {
+                do_format = true;
+            }
+            if ui.add(tinted(lbl("🗐", t("Копировать", "Copy")), BLUE)).on_hover_text(copy_tip).clicked() {
+                do_copy = true;
+            }
         }
+        let mut tx_menu: Option<(String, String, bool, bool)> = None;
         // Transactions, where the database has them: of the session the tab
         // (in a notebook, the cell being edited) runs in.
         if let Some(c) = cur.as_ref().filter(|c| app.has_tx(c)) {
@@ -1155,7 +1223,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             if ui.add_enabled(idle, egui::Checkbox::new(&mut on, if micro { "" } else if tiny { t("Авто", "Auto") } else { t("Автокоммит", "Auto-commit") })).on_hover_text(&auto_tip).on_disabled_hover_text(&auto_tip).changed() {
                 app.tx_seat(c, &sid, crate::db::TxOp::Auto(on));
             }
-            if !auto {
+            if !auto && squeeze2 {
+                // (In the "⋯" menu; marked when there's something to commit.)
+                tx_menu = Some((c.clone(), sid.clone(), idle, pending));
+            } else if !auto {
                 let warm = Color32::from_rgb(230, 160, 40);
                 let mut commit = tinted(tx_lbl("✔", t("Зафиксировать", "Commit")), GREEN);
                 let mut commit_tip = tip(t("Зафиксировать транзакцию", "Commit"), "Ctrl+Alt+Enter");
@@ -1165,10 +1236,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 }
                 commit_tip.push_str(&whose);
                 if ui.add_enabled(idle, commit).on_hover_text(commit_tip).clicked() {
-                    app.finish_seat(c, &sid, true);
+                    do_finish = Some((c.clone(), sid.clone(), true));
                 }
                 if ui.add_enabled(idle, tinted(tx_lbl("⟲", t("Откатить", "Roll back")), RED)).on_hover_text(format!("{}{whose}", tip(t("Откатить транзакцию", "Roll back"), "Ctrl+Alt+Backspace"))).clicked() {
-                    app.finish_seat(c, &sid, false);
+                    do_finish = Some((c.clone(), sid.clone(), false));
                 }
             }
         }
@@ -1178,22 +1249,96 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         } else if let Some((took, cancelled)) = app.rt.get(&tab.id).and_then(|r| r.last_run) {
             crate::app::last_run_label(ui, took, cancelled);
         }
+        let nb_tip = t("Вкладка как блокнот: независимые блоки SQL и Markdown, у каждого свой вывод. Выключить — снова одно полотно", "The tab as a notebook: separate SQL and Markdown cells, each with its own output. Off: one text again");
+        let outline_on = if nb { app.session.nb_outline } else { app.session.outline };
+        let outline_tip = if nb { t("Панель блоков: заголовки, переход к блоку по щелчку   Ctrl+Shift+O", "Cells panel: their titles, a click goes to one   Ctrl+Shift+O") } else { t("Панель структуры: функции, процедуры, типы, запросы   Ctrl+Shift+O", "Structure panel: functions, procedures, types, statements   Ctrl+Shift+O") };
+        let mut do_notebook = false;
+        let mut do_outline = false;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let nb = app.tab().is_notebook();
-            if ui.add(selectable(nb, "📓", (!compact).then(|| t("Блокнот", "Notebook")), ui.visuals().text_color())).on_hover_text(t("Вкладка как блокнот: независимые блоки SQL и Markdown, у каждого свой вывод. Выключить — снова одно полотно", "The tab as a notebook: separate SQL and Markdown cells, each with its own output. Off: one text again")).clicked() {
-                app.toggle_notebook();
-            }
-            let on = if nb { app.session.nb_outline } else { app.session.outline };
-            let tip = if nb { t("Панель блоков: заголовки, переход к блоку по щелчку   Ctrl+Shift+O", "Cells panel: their titles, a click goes to one   Ctrl+Shift+O") } else { t("Панель структуры: функции, процедуры, типы, запросы   Ctrl+Shift+O", "Structure panel: functions, procedures, types, statements   Ctrl+Shift+O") };
-            if ui.add(selectable(on, "☰", (!compact).then(|| t("Структура", "Structure")), ui.visuals().text_color())).on_hover_text(tip).clicked() {
-                if nb {
-                    app.session.nb_outline = !on;
-                } else {
-                    app.session.outline = !on;
+            if squeeze {
+                // The rest, in a menu.
+                let pending = tx_menu.as_ref().is_some_and(|m| m.3);
+                let mut dots = RichText::new("⋯").size(16.0);
+                if pending {
+                    dots = dots.color(Color32::from_rgb(230, 160, 40));
                 }
-                app.touch();
+                let r = egui::containers::menu::MenuButton::new(dots).ui(ui, |ui| {
+                    if squeeze2 && !nb && ui.add_enabled(running.is_none(), egui::Button::new(format!("🔍 {}", t("План", "Plan"))).shortcut_text(crate::keys::label(&app.settings.keys, crate::keys::Cmd::Explain))).clicked() {
+                        do_plan = true;
+                        ui.close();
+                    }
+                    if ui.add(egui::Button::new(format!("✨ {}", t("Формат", "Format"))).shortcut_text(crate::keys::label(&app.settings.keys, crate::keys::Cmd::Format))).on_hover_text(fmt_tip).clicked() {
+                        do_format = true;
+                        ui.close();
+                    }
+                    if ui.button(format!("🗐 {}", t("Копировать", "Copy"))).on_hover_text(copy_tip).clicked() {
+                        do_copy = true;
+                        ui.close();
+                    }
+                    if let Some((c, sid, idle, pending)) = &tx_menu {
+                        ui.separator();
+                        let commit = if *pending { format!("✔ {} ●", t("Зафиксировать", "Commit")) } else { format!("✔ {}", t("Зафиксировать", "Commit")) };
+                        if ui.add_enabled(*idle, egui::Button::new(commit).shortcut_text("Ctrl+Alt+Enter")).clicked() {
+                            do_finish = Some((c.clone(), sid.clone(), true));
+                            ui.close();
+                        }
+                        if ui.add_enabled(*idle, egui::Button::new(format!("⟲ {}", t("Откатить", "Roll back"))).shortcut_text("Ctrl+Alt+Backspace")).clicked() {
+                            do_finish = Some((c.clone(), sid.clone(), false));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    let mut b = nb;
+                    if ui.checkbox(&mut b, format!("📓 {}", t("Блокнот", "Notebook"))).on_hover_text(nb_tip).clicked() {
+                        do_notebook = true;
+                        ui.close();
+                    }
+                    let mut o = outline_on;
+                    if ui.checkbox(&mut o, format!("☰ {}", if nb { t("Панель блоков", "Cells panel") } else { t("Структура", "Structure") })).on_hover_text(outline_tip).clicked() {
+                        do_outline = true;
+                        ui.close();
+                    }
+                });
+                r.0.on_hover_text(if pending { t("Ещё: формат, копирование, транзакция (есть незафиксированные изменения), блокнот, структура", "More: format, copy, the transaction (uncommitted changes), notebook, structure") } else { t("Ещё: формат, копирование, блокнот, структура", "More: format, copy, notebook, structure") });
+            } else {
+                if ui.add(selectable(nb, "📓", (!compact).then(|| t("Блокнот", "Notebook")), ui.visuals().text_color())).on_hover_text(nb_tip).clicked() {
+                    do_notebook = true;
+                }
+                if ui.add(selectable(outline_on, "☰", (!compact).then(|| t("Структура", "Structure")), ui.visuals().text_color())).on_hover_text(outline_tip).clicked() {
+                    do_outline = true;
+                }
             }
         });
+        if do_plan {
+            app.run(&ctx, false, true);
+        }
+        if do_format {
+            if nb { app.format_all_cells() } else { app.format() }
+        }
+        if do_copy {
+            let tab = app.tab().clone();
+            let sel = app.rt.get(&tab.id).and_then(|r| editor::selection(&r.ed)).filter(|_| !nb);
+            let s = match sel {
+                Some(r) => tab.text.get(r).unwrap_or_default().to_string(),
+                None => tab.full_text(),
+            };
+            ui.ctx().copy_text(s);
+            app.toast(t("Скопировано", "Copied"));
+        }
+        if let Some((c, sid, commit)) = do_finish {
+            app.finish_seat(&c, &sid, commit);
+        }
+        if do_notebook {
+            app.toggle_notebook();
+        }
+        if do_outline {
+            if nb {
+                app.session.nb_outline = !outline_on;
+            } else {
+                app.session.outline = !outline_on;
+            }
+            app.touch();
+        }
     });
 }
 
@@ -1317,7 +1462,15 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         if hidden {
             reserve.0 += after - TABS_FROM.min(rail);
         }
-        workspaces(app, ui, row, sheet, reserve);
+        // A panel right of the sheet (the AI's): the tabs may go on over
+        // it, up to the window's buttons; drawn on a layer as wide.
+        let beyond = (full.right() < win.right() - 1.0).then(|| win.right() - gap - if own && !look.left { crate::titlebar::buttons_width(look.style, btn_bottom - btn_top, m) } else { 0.0 });
+        let tabs_end = {
+            let wide = Rect::from_min_max(win.min, Pos2::new(win.right(), full.bottom()));
+            let mut wui = ui.new_child(egui::UiBuilder::new().max_rect(wide).id_salt("ws-tabs"));
+            wui.set_clip_rect(wide);
+            workspaces(app, &mut wui, row, sheet, reserve, beyond)
+        };
         if own {
             let edge = if look.left { sheet.left() + after } else { win.right() };
             let (x, cy, scale) = crate::titlebar::place(look.style, edge, btn_top, btn_bottom - btn_top, m, look.left);
@@ -1327,7 +1480,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             top.set_clip_rect(win);
             // The title row above such a panel drags the window too.
             if own && full.right() < win.right() - 1.0 {
-                let above = Rect::from_min_max(Pos2::new(full.right(), win.top()), Pos2::new(win.right(), sheet.top() - snap(ui.ctx(), IDLE_GAP)));
+                let above = Rect::from_min_max(Pos2::new(full.right().max(tabs_end + 4.0), win.top()), Pos2::new(win.right(), sheet.top() - snap(ui.ctx(), IDLE_GAP)));
                 let drag = top.interact(above, egui::Id::new("title-drag-right"), egui::Sense::click_and_drag());
                 if drag.drag_started() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);

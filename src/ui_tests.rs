@@ -5594,3 +5594,60 @@ fn ai_panel_button_drops_and_fold() {
     h.run();
     assert!(!h.state().ai.open);
 }
+
+/// With the chat open: the workspaces' tabs go on over it (the chosen one
+/// on the sheet), the scripts' tabs squeezed short of the chat's button,
+/// the toolbar's rarer buttons in a "⋯" menu.
+#[test]
+fn ai_open_tabs_and_toolbar_fit() {
+    let (mut h, _g) = harness("ai-fit", "select 1;\n", false);
+    h.state_mut().settings.system_titlebar = false;
+    {
+        let app = h.state_mut();
+        let conn = app.ws().conn.clone();
+        for (k, name) in ["Аналитика продаж", "Миграции схемы", "Отчёты для бухгалтерии", "Песочница"].iter().enumerate() {
+            app.session.workspaces.push(crate::config::Workspace { name: name.to_string(), color: [[200, 120, 60], [90, 170, 90], [170, 90, 200], [60, 160, 190]][k], conn: conn.clone(), ..Default::default() });
+        }
+        for k in 0..6 {
+            app.new_tab(Some(format!("Длинное имя запроса номер {k}")), "select 1;".into(), None);
+        }
+        app.ai.open = true;
+    }
+    h.run();
+    shot(&mut h, "ai-fit-tabs");
+    let sheet = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(crate::ui::SHEET_KEY))).unwrap();
+    let close = h.get_by_label("Свернуть").rect();
+    // The workspaces: none under the window's buttons; some over the chat.
+    let names = ["Отчёты", "Миграции", "Прод", "Аналитика продаж", "Миграции схемы", "Отчёты для бухгалтерии", "Песочница"];
+    let rects: Vec<egui::Rect> = names.iter().map(|n| h.get_by_label(n).rect()).collect();
+    assert!(rects.iter().all(|r| r.right() <= close.left()), "{rects:?} vs {close:?}");
+    assert!(rects.iter().any(|r| r.right() > sheet.right()), "over the chat: {rects:?}, sheet {sheet:?}");
+    // The last one chosen: on the sheet, the others around it.
+    let last = h.state().session.workspaces.len() - 1;
+    h.state_mut().session.active = last;
+    h.run();
+    shot(&mut h, "ai-fit-last");
+    let r = h.get_by_label("Песочница").rect();
+    assert!(r.right() <= sheet.right() - crate::ui::SHEET_R, "the chosen one on the sheet: {r:?}");
+    h.state_mut().session.active = 0;
+    h.run();
+    // The scripts' tabs: all short of the chat's button.
+    let chat = h.get_by_label("Чат с ИИ").rect();
+    for k in 0..6 {
+        let r = h.get_by_label_contains(&format!("номер {k}")).rect();
+        assert!(r.right() <= chat.left(), "tab {k} {r:?} vs the button {chat:?}");
+    }
+    // The toolbar: format and copy in the menu, there and working.
+    assert!(h.query_by_label("✨").is_none());
+    h.get_by_label("⋯").click();
+    h.run();
+    assert!(h.query_by_label_contains("Формат").is_some() && h.query_by_label_contains("Копировать").is_some());
+    shot(&mut h, "ai-fit-menu");
+    h.get_by_label_contains("Копировать").click();
+    h.run();
+    // Wide again: as it was.
+    h.state_mut().ai.open = false;
+    h.run();
+    h.run();
+    assert!(h.query_by_label("⋯").is_none());
+}
