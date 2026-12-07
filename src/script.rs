@@ -1190,6 +1190,8 @@ pub struct Fun {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Program {
     pub nodes: Vec<Node>,
+    /// Where the editor's text's lines start (a statement's line in errors).
+    pub lines: Vec<usize>,
 }
 
 /// A directive line, as read.
@@ -2166,7 +2168,8 @@ pub fn parse(full: &str, base: usize, text: &str, d: Dialect, blank_lines: bool)
         let open = open.unwrap();
         return Err(Mistake { line: open.line(), msg: format!("@{} isn't closed with @end", open.word()) });
     }
-    Ok(Program { nodes: stack.pop().unwrap().1 })
+    let lines = std::iter::once(0).chain(full.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    Ok(Program { nodes: stack.pop().unwrap().1, lines })
 }
 
 /// The first SQL statement among the nodes (not a query's own block).
@@ -2347,7 +2350,7 @@ fn call_fun(f: &Fun, args: Vec<Value>, vars: &Vars, d: Dialect, host: &mut dyn H
         };
         local.loops.push((p.clone(), v));
     }
-    let mut r = Run { host, d, go_on: false, idle: 0, last: Vec::new() };
+    let mut r = Run { host, d, go_on: false, idle: 0, last: Vec::new(), lines: Vec::new() };
     match r.block(&f.body, &mut local) {
         Ok(Flow::Return(v)) => Ok(v),
         Ok(Flow::Next) => Ok(Value::Null),
@@ -2379,6 +2382,8 @@ struct Run<'h> {
     idle: u64,
     /// The statements it may end with (last_steps).
     last: Vec<*const Stmt>,
+    /// Where the text's lines start.
+    lines: Vec<usize>,
 }
 
 pub fn run(prog: &Program, vars: &mut Vars, d: Dialect, go_on: bool, host: &mut dyn Host) -> Result<End, Mistake> {
@@ -2390,7 +2395,7 @@ pub fn run(prog: &Program, vars: &mut Vars, d: Dialect, go_on: bool, host: &mut 
             vars.funs.insert(f.name.clone(), f.clone());
         }
     }
-    let mut r = Run { host, d, go_on, idle: 0, last };
+    let mut r = Run { host, d, go_on, idle: 0, last, lines: prog.lines.clone() };
     match r.block(&prog.nodes, vars)? {
         Flow::Stop(e) => Ok(e),
         _ => Ok(End::Done),
@@ -2461,7 +2466,8 @@ impl Run<'_> {
         match n {
             Node::Sql(st) => {
                 self.idle = 0;
-                let sql = put_in(&st.sql, vars, self.d, false, Some(&mut *self.host)).map_err(|msg| Mistake { line: 0, msg })?;
+                let line = self.lines.partition_point(|&x| x <= st.at).max(1);
+                let sql = put_in(&st.sql, vars, self.d, false, Some(&mut *self.host)).map_err(|msg| Mistake { line, msg })?;
                 let stmt = Stmt { sql, at: st.at };
                 let end = if self.last.contains(&(st as *const Stmt)) { self.host.last_sql(stmt) } else { self.host.sql(stmt) };
                 match end {
@@ -3579,10 +3585,28 @@ fn put_in(sql: &str, vars: &Vars, d: Dialect, plain: bool, mut host: Option<&mut
                 i = e;
                 continue;
             };
+            // A query's &q that is the whole statement: the query itself runs.
+            if let (Value::Query(q), true) = (v, amp && sql.trim().trim_end_matches(';').trim_end() == &sql[i..e]) {
+                out += &sql[copied..i];
+                out += q.sql.trim_end().trim_end_matches(';');
+                copied = e;
+                i = e;
+                continue;
+            }
+            let of_query = matches!(v, Value::Query(_));
             let mut v = match (v, host.as_deref_mut()) {
                 (Value::Query(_), Some(h)) => v.clone().data(h).map_err(|m| format!("{}: {m}", &sql[i..e]))?,
                 _ => v.clone(),
             };
+            let rows = match &v {
+                Value::Dict(_) => true,
+                Value::List(l) => l.iter().any(|x| matches!(x, Value::Dict(_) | Value::List(_))),
+                _ => false,
+            };
+            if of_query && rows && b.get(e) != Some(&b'.') {
+                let n = &sql[j..e];
+                return Err(format!("{}: the query's rows (several columns) can't go into SQL as they are: &{{{n} | sql text}} puts its SQL in, &{{{n} | sql}} its rows as a table, &{n}.column a value of its row", &sql[i..e]));
+            }
             let mut e = e;
             // Fields: .name while it's a row / dictionary that has it.
             while b.get(e) == Some(&b'.') && ident_at(e + 1) {
@@ -3884,6 +3908,18 @@ select * from x;
         let src = "-- @set n = 7\n-- @set top = (select id, name from t where n = &n)\n-- @print(top | sql text)\n-- @print(len(top), ' ', top[1].name)\nselect &{top | sql text};";
         assert_eq!(go(src, &mut h), Ok(End::Done));
         assert_eq!(h.log, ["? select id, name from t where n = 7", "> select id, name from t where n = 7", "> 2 b", "select select id, name from t where n = 7"]);
+        // &q alone as a statement: the query itself runs (not its rows put in).
+        let mut h = Fake::default();
+        let src = "-- @set m = 7\n--@var msfo_sql = query\nSELECT a, b FROM t_&m\n-- @end query\n\n--@print(msfo_sql | sql)\n\n&msfo_sql\n";
+        assert_eq!(go(src, &mut h), Ok(End::Done));
+        assert_eq!(h.log, ["> SELECT a, b FROM t_7", "SELECT a, b FROM t_7"]);
+        // Inside other SQL its rows are wanted: several columns don't go in,
+        // the error says what does — on the statement's own line.
+        let mut h = Fake::default();
+        h.answers.insert("select a, b from t".into(), table(&["a", "b"], &[&["1", "x"]]));
+        let src = "-- @var q = query\nselect a, b from t\n-- @end query\n\nselect * from &q;";
+        let m = go(src, &mut h).unwrap_err();
+        assert!(m.line == 5 && m.msg.contains("&{q | sql text}"), "{m:?}");
         // In a loop: each pass its own &i.
         let mut h = Fake::default();
         let src = "-- @for i in 1..2\n-- @var q = query\nselect &i\n-- @end query\n-- @print(q | sql)\n-- @end for";

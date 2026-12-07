@@ -136,6 +136,11 @@ select customer_id, sum(total) s
   read the first time they're wanted (`@for r in top`, `len(top)`,
   `top[0].s`, `@print(top)`, `&top`), in the script's session, then kept.
   The value is as for `(select …)` above.
+- **Alone as a statement** — a line `&top` (`&top;`) — the query itself
+  runs there, as if its text stood in its place; its rows aren't read
+  first. Inside other SQL `&top` puts in what it read (a value, a list);
+  rows of several columns don't go in as they are: `&{top | sql text}`
+  puts its SQL, `&{top | sql}` its rows as a table, `&top.col` a value.
 - **Pipes** go on the line: `-- @var ids = query | map it.id | unique`
   (they read the rows at once). `-- @var q = query as text` keeps the SQL
   as a string. `+=` works too: `-- @rows += query`.
