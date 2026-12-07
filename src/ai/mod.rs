@@ -340,12 +340,34 @@ fn ask(turn: &Turn, history: &[Msg], tx: &Sender<Ev>, stop: &AtomicBool, ctx: &e
     // (Models that write their calls as text: taken from it.)
     if m.calls.is_empty() {
         let names: Vec<&str> = turn.tools.iter().map(|t| t.name).collect();
-        if let Some((rest, calls)) = calls_in_text(&m.text, &names) {
+        if let Some((rest, mut calls)) = calls_in_text(&m.text, &names) {
+            for c in &mut calls {
+                if let Some(t) = turn.tools.iter().find(|t| t.name == c.name) {
+                    typed(&mut c.args, &t.params);
+                }
+            }
             m.text = rest;
             m.calls = calls;
         }
     }
     Ok(m)
+}
+
+/// Arguments read from text set to the types the tool's schema says
+/// (an id of digits stays text, "5" for a number is a number).
+fn typed(args: &mut Value, schema: &Value) {
+    let (Some(o), Some(props)) = (args.as_object_mut(), schema.get("properties").and_then(Value::as_object)) else { return };
+    for (k, v) in o.iter_mut() {
+        let want = props.get(k).and_then(|p| p.get("type")).and_then(Value::as_str).unwrap_or("");
+        *v = match (want, &*v) {
+            ("string", Value::Number(n)) => Value::String(n.to_string()),
+            ("string", Value::Bool(b)) => Value::String(b.to_string()),
+            ("integer" | "number", Value::String(s)) => serde_json::from_str::<serde_json::Number>(s.trim()).map(Value::Number).unwrap_or_else(|_| v.clone()),
+            ("boolean", Value::String(s)) if matches!(s.trim(), "true" | "false") => Value::Bool(s.trim() == "true"),
+            ("array" | "object", Value::String(s)) => serde_json::from_str(s.trim()).unwrap_or_else(|_| v.clone()),
+            _ => v.clone(),
+        };
+    }
 }
 
 const NOT_CALLED: &str = "You wrote a tool's answer yourself, but called no tool: nothing was done. Call the tool now (through the API, not as text).";
@@ -390,6 +412,45 @@ pub fn calls_in_text(text: &str, names: &[&str]) -> Option<(String, Vec<Call>)> 
     }
     let mut calls = Vec::new();
     let mut rest = text.to_string();
+    // Qwen3-coder's own: <function=name><parameter=p>value</parameter></function>.
+    while let Some(a) = rest.find("<function=") {
+        let Some(e) = rest[a..].find("</function>").map(|e| a + e + "</function>".len()) else { break };
+        let body = &rest[a + "<function=".len()..e - "</function>".len()];
+        let Some(gt) = body.find('>') else { break };
+        let name = body[..gt].trim();
+        if !names.contains(&name) {
+            break;
+        }
+        let mut args = serde_json::Map::new();
+        let mut ps = &body[gt + 1..];
+        while let Some(pa) = ps.find("<parameter=") {
+            let after = &ps[pa + "<parameter=".len()..];
+            let Some(pg) = after.find('>') else { break };
+            let key = after[..pg].trim().to_string();
+            let val_from = &after[pg + 1..];
+            let pe = val_from.find("</parameter>").unwrap_or(val_from.len());
+            let raw = val_from[..pe].trim_matches('\n');
+            // (Numbers, lists, objects as such; the rest as text.)
+            let v = match raw.trim().chars().next() {
+                Some('{' | '[') | Some('0'..='9') | Some('-') => serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string())),
+                _ if matches!(raw.trim(), "true" | "false") => Value::Bool(raw.trim() == "true"),
+                _ => Value::String(raw.to_string()),
+            };
+            args.insert(key, v);
+            ps = &val_from[(pe + "</parameter>".len()).min(val_from.len())..];
+        }
+        calls.push(Call { id: String::new(), name: name.to_string(), args: Value::Object(args) });
+        // With the <tool_call> tags around it, if any.
+        let mut from = a;
+        if let Some(t) = rest[..a].rfind("<tool_call>").filter(|t| rest[t + 11..a].trim().is_empty()) {
+            from = t;
+        }
+        let mut to = e;
+        if let Some(t) = rest[e..].find("</tool_call>").filter(|t| rest[e..e + t].trim().is_empty()) {
+            to = e + t + "</tool_call>".len();
+        }
+        rest.replace_range(from..to, "");
+    }
     // Tagged.
     while let Some(a) = rest.find("<tool_call>") {
         let Some(e) = rest[a..].find("</tool_call>").map(|e| a + e) else { break };
@@ -717,6 +778,14 @@ mod tests {
     }
 
     #[test]
+    fn text_arguments_typed() {
+        let schema = json!({"type": "object", "properties": {"tab_id": {"type": "string"}, "max_rows": {"type": "integer"}, "edits": {"type": "array"}}});
+        let mut a = json!({"tab_id": 1234, "max_rows": "5", "edits": "[{\"find\": \"a\"}]", "other": 1});
+        typed(&mut a, &schema);
+        assert_eq!(a, json!({"tab_id": "1234", "max_rows": 5, "edits": [{"find": "a"}], "other": 1}));
+    }
+
+    #[test]
     fn made_up_answers() {
         assert_eq!(made_up("Создаю PDF.\n\n<tool_response>\nPDF создан\n</tool_response>").as_deref(), Some("Создаю PDF."));
         assert_eq!(made_up("x <tool_response> обрыв").as_deref(), Some("x"));
@@ -753,6 +822,10 @@ mod tests {
         let (_, c) = calls_in_text("read_tab({\"tab_id\": \"x\"})", &names).unwrap();
         assert_eq!(c[0].args, json!({"tab_id": "x"}));
         assert!(calls_in_text("```sql\nselect read_tab from t\n```", &names).is_none());
+        let (rest, c) = calls_in_text("Смотрю.\n<function=edit_tab>\n<parameter=edits>\n[{\"find\": \"a\", \"replace\": \"b\"}]\n</parameter>\n<parameter=tab_id>\n12ab\n</parameter>\n</function>\n</tool_call>", &names).unwrap();
+        assert_eq!((rest.as_str(), c[0].name.as_str(), c[0].args.clone()), ("Смотрю.", "edit_tab", json!({"edits": [{"find": "a", "replace": "b"}], "tab_id": "12ab"})));
+        let (_, c) = calls_in_text("<tool_call>\n<function=read_tab>\n</function>\n</tool_call>\n<tool_call><function=edit_tab><parameter=text>select 1;\nselect 2;</parameter></function></tool_call>", &names).unwrap();
+        assert_eq!((c.len(), c[1].args.clone()), (2, json!({"text": "select 1;\nselect 2;"})));
         // Not a tool there is, or plain JSON in an answer: left as text.
         assert!(calls_in_text(r#"{"name": "drop_db", "arguments": {}}"#, &names).is_none());
         assert!(calls_in_text("```json\n{\"id\": 1}\n```", &names).is_none());

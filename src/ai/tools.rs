@@ -70,7 +70,7 @@ pub fn defs(run: bool) -> Vec<ToolDef> {
         ToolDef { name: "read_dashboard", about: "A dashboard's tiles: title, chart, their query.", params: s(json!({"type": "object", "properties": {"dashboard_id": {"type": "string"}}, "required": ["dashboard_id"]})) },
         ToolDef {
             name: "create_dashboard",
-            about: "Makes a dashboard and opens it. Each tile shows one SELECT (put in a tab of its own) as a chart: line, area, bars, stacked, hbars, pie, donut, scatter, number, gauge, heatmap, table. Only reading queries; no parameters.",
+            about: "Makes a dashboard and opens it. Each tile shows one SELECT (put in a tab of its own) as a chart: line, area, bars, stacked, hbars, pie, donut, scatter, number, gauge, heatmap, table. Only reading queries; no parameters. A tile per thing asked for: the first column is the labels (x), the next ones the values, so don't put values of different scales (a count and a sum) in one tile. Bars, pies: at most ~20 rows (ORDER BY … LIMIT 20). number: one row, one value (a second row gives the change). A dashboard needs no new_tab or run_sql first.",
             params: s(json!({"type": "object", "properties": {
                 "name": {"type": "string"},
                 "conn": {"type": "string"},
@@ -102,7 +102,7 @@ pub fn defs(run: bool) -> Vec<ToolDef> {
         v.push(ToolDef {
             name: "run_sql",
             about: "Runs SQL on a connection, in a session of your own (apart from the user's tabs), and gives back its rows (or what it did, or its error). It may change data: be careful, say what you'll run first.",
-            params: s(json!({"type": "object", "properties": {"conn": {"type": "string"}, "sql": {"type": "string"}, "max_rows": {"type": "integer", "description": "default 200"}}, "required": ["sql"]})),
+            params: s(json!({"type": "object", "properties": {"conn": {"type": "string"}, "sql": {"type": "string"}, "max_rows": {"type": "integer", "description": "default 100"}}, "required": ["sql"]})),
         });
     }
     v
@@ -118,6 +118,8 @@ pub struct Wait {
     pub key: String,
     pub since: Instant,
     pub max_rows: usize,
+    /// The session's log before it (what was there isn't this query's).
+    pub from: usize,
 }
 
 fn arg<'a>(c: &'a Call, k: &str) -> Option<&'a str> {
@@ -448,6 +450,12 @@ fn create_board(app: &mut App, c: &Call) -> Exec {
             Some(conn) => {
                 let known = app.hints_of(Some(&conn)).rels.len();
                 crate::board_ui::add_tables(app, &mut b, &conn, &tables, Pos2::ZERO);
+                // (Names it made up, or got wrong: said, to look up.)
+                let h = app.hints_of(Some(&conn));
+                let missing: Vec<&String> = tables.iter().filter(|n| !h.rels.iter().any(|r| n.eq_ignore_ascii_case(&r.name) || n.eq_ignore_ascii_case(&format!("{}.{}", r.schema, r.name)))).collect();
+                if known > 0 && !missing.is_empty() {
+                    notes.push(format!("no such tables, not put: {} (list_tables)", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+                }
                 if known == 0 {
                     notes.push("its tables aren't loaded yet: none put".to_string());
                 }
@@ -663,25 +671,28 @@ fn run_sql(app: &mut App, c: &Call) -> Exec {
     }
     let key = format!("ai:{conn}");
     let ctx = app.ctx.clone();
+    let from = app.rt.get(&key).map_or(0, |rt| rt.log.len());
     app.dispatch_now(&ctx, key.clone(), stmts, &conn);
-    Exec::Wait(Wait { key, since: Instant::now(), max_rows: c.args.get("max_rows").and_then(Value::as_u64).unwrap_or(200) as usize })
+    Exec::Wait(Wait { key, since: Instant::now(), max_rows: c.args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize, from })
 }
 
 /// A query the model ran: its answer once it's over.
 pub fn waited(app: &App, w: &Wait) -> Option<String> {
     let rt = app.rt.get(&w.key)?;
+    // (The log cleared meanwhile: all of it is new.)
+    let from = if rt.log.len() < w.from { 0 } else { w.from };
     if rt.run.is_some() && w.since.elapsed().as_secs() < 600 {
         return None;
     }
     // (Not started yet: asking for a password, say.)
-    if rt.run.is_none() && rt.log.is_empty() && w.since.elapsed().as_secs() < 120 {
+    if rt.run.is_none() && rt.log.len() <= from && w.since.elapsed().as_secs() < 120 {
         return None;
     }
     if rt.run.is_some() {
         return Some(t("Запрос идёт дольше 10 минут — ответ не дождался", "Still running after 10 minutes: not waited for").into());
     }
     let mut out = Vec::new();
-    for l in &rt.log {
+    for l in rt.log.iter().skip(from) {
         if l.kind == crate::app::LogKind::Run {
             continue;
         }

@@ -5275,6 +5275,8 @@ fn ai_chat_reads_edits_and_runs() {
         "{\"message\":{\"content\":\"Готово.\"},\"done\":true}\n".into(),
         call("run_sql", r#"{"sql":"select 3 as y"}"#),
         "{\"message\":{\"content\":\"Готово.\"},\"done\":true}\n".into(),
+        call("run_sql", r#"{"sql":"select 4 as z"}"#),
+        "{\"message\":{\"content\":\"Готово.\"},\"done\":true}\n".into(),
     ]);
     h.state_mut().settings.ai_providers = vec![crate::ai::Provider { id: "p".into(), name: "Local".into(), api: crate::ai::Api::Ollama, url, model: "test".into() }];
     h.state_mut().settings.ai_provider = "p".into();
@@ -5335,6 +5337,11 @@ fn ai_chat_reads_edits_and_runs() {
     let rows = h.state().ai.history.iter().rev().find(|m| m.role == crate::ai::Role::Tool).unwrap().text.clone();
     assert!(rows.contains('y') && rows.contains('3'), "{rows}");
     assert!(got.lock().unwrap().last().unwrap().contains("\"run_sql\""));
+    // Another: only its own log and rows, not the last one's.
+    crate::ai_ui::send(h.state_mut(), "ещё раз".into());
+    ai_wait(&mut h);
+    let rows2 = h.state().ai.history.iter().rev().find(|m| m.role == crate::ai::Role::Tool).unwrap().text.clone();
+    assert!(rows2.contains('z') && !rows2.contains('y') && rows2.matches("1 строк").count() + rows2.matches("1 row").count() <= 1, "{rows2}");
     // The panel hidden and back by its key.
     h.state_mut().ai.open = false;
     h.run();
@@ -5402,6 +5409,24 @@ fn ai_live_ollama() {
     let t3 = dump(&h, "ai-live-3");
     shot(&mut h, "ai-live-3");
     eprintln!("turn 3: {s3:.1}s\n{t3}\nfiles: {:?}", h.state().ai.files);
+    // A board and a dashboard.
+    let boards = h.state().boards.list.len();
+    crate::ai_ui::send(h.state_mut(), "Нарисуй доску со схемой этой базы: таблицы и связи.".into());
+    let s4 = wait(&mut h);
+    let t4 = dump(&h, "ai-live-4");
+    shot(&mut h, "ai-live-4");
+    eprintln!("turn 4: {s4:.1}s\n{t4}");
+    let dashes = h.state().dashes.list.len();
+    crate::ai_ui::send(h.state_mut(), "Сделай дашборд: число заказов по клиентам (столбцы) и общая сумма total (число).".into());
+    let s5 = wait(&mut h);
+    let t5 = dump(&h, "ai-live-5");
+    for _ in 0..100 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.run();
+    shot(&mut h, "ai-live-5");
+    eprintln!("turn 5: {s5:.1}s\n{t5}\nboards {} → {}, dashboards {} → {}", boards, h.state().boards.list.len(), dashes, h.state().dashes.list.len());
     std::fs::remove_dir_all(&docs).ok();
     assert!(fixed, "the typo not fixed (or the rest lost)");
 }
