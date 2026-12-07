@@ -382,7 +382,7 @@ pub struct App {
     pub star: Option<crate::dialogs::StarWin>,
     /// "Table from a file…", while open.
     pub import: Option<crate::import_ui::ImportDlg>,
-    dirty: bool,
+    pub(crate) dirty: bool,
     last_save: Instant,
     /// The session shared with the other windows of zapros.
     pub sync: crate::sync::Sync,
@@ -887,11 +887,7 @@ impl App {
         std::thread::spawn(move || {
             let f = HintsFile { rels: (*h.rels).clone(), routines: (*h.routines).clone(), keys: (*h.keys).clone() };
             if let Ok(s) = serde_json::to_string(&f) {
-                std::fs::create_dir_all(path.parent().unwrap()).ok();
-                let tmp = path.with_extension("tmp");
-                if std::fs::write(&tmp, s).is_ok() {
-                    std::fs::rename(tmp, path).ok();
-                }
+                config::write_changed(&path, s.as_bytes()).ok();
             }
         });
     }

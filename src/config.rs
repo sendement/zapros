@@ -32,9 +32,22 @@ pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
 
 /// Writes through a temporary file, so a crash never leaves half a file.
 pub fn save<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(v)?)?;
+    write_changed(path, serde_json::to_string_pretty(v)?.as_bytes())
+}
+
+/// Writes `bytes` to `path` through a temporary file (a crash never leaves
+/// half a file); not at all when the file has them already (the disk not
+/// worn by the same bytes again).
+pub fn write_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(path).is_ok_and(|old| old == bytes) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, path)
 }
 

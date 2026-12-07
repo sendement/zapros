@@ -1401,10 +1401,7 @@ fn path_of(id: &str) -> PathBuf {
 }
 
 pub fn save(b: &Board) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir())?;
-    let tmp = dir().join(format!("{}.json.tmp", b.id));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(b).map_err(std::io::Error::other)?)?;
-    std::fs::rename(tmp, path_of(&b.id))
+    crate::config::write_changed(&path_of(&b.id), &serde_json::to_vec_pretty(b).map_err(std::io::Error::other)?)
 }
 
 pub fn load(id: &str) -> Option<Board> {

@@ -56,6 +56,9 @@ pub struct Sync {
     /// Taken over from another window: ours whatever the file says.
     taken: std::collections::BTreeSet<String>,
     beat: Instant,
+    /// Our sign: a file in "windows" kept locked while we're open (the
+    /// others try its lock to know we're alive; nothing written over time).
+    sign: Option<std::fs::File>,
     /// Other windows alive (seen by their signs).
     pub others: usize,
     /// Tabs both sides changed: theirs kept as copies (titles, for a note).
@@ -87,6 +90,7 @@ impl Sync {
             mine: BTreeMap::new(),
             taken: Default::default(),
             beat: Instant::now() - Duration::from_secs(60),
+            sign: None,
             others: 0,
             conflicts: Vec::new(),
         };
@@ -140,11 +144,19 @@ impl Sync {
         }
         let now = now_ms();
         let taken = std::mem::take(&mut self.taken);
+        let on_disk = disk.leases.clone();
         let mut leases: BTreeMap<String, Lease> = disk.leases.into_iter().filter(|(k, l)| l.until > now && l.owner != self.me && !taken.contains(k)).collect();
         // Held by another window now (taken over): let go.
         self.mine.retain(|tab, until| *until > now && !leases.contains_key(tab));
         for (tab, until) in &self.mine {
             leases.insert(tab.clone(), Lease { owner: self.me.clone(), until: *until });
+        }
+        // Nothing new since the file (no one else wrote, the same session and
+        // holds): not written again.
+        if disk.rev == self.rev && on_disk == leases && !disk.session.workspaces.is_empty() && same(&disk.session, ours) {
+            self.base = ours.clone();
+            self.leases = leases;
+            return Ok(());
         }
         let out = OnDisk { session: ours.clone(), rev: disk.rev.max(self.rev) + 1, writer: self.me.clone(), leases: leases.clone() };
         crate::config::save(&self.path, &out)?;
@@ -186,25 +198,37 @@ impl Sync {
         self.hold(tab);
     }
 
-    /// Our sign of life, every couple of seconds; counts the others'.
+    /// Our sign of life (a locked file, made once); counts the others' every
+    /// couple of seconds.
     pub fn heartbeat(&mut self) {
         if self.beat.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.beat = Instant::now();
         let Some(dir) = self.path.parent().map(|p| p.join("windows")) else { return };
-        std::fs::create_dir_all(&dir).ok();
-        std::fs::write(dir.join(&self.me), b"").ok();
+        let mine = dir.join(&self.me);
+        // (Made again if it's gone: taken away by hand, say.)
+        if self.sign.is_none() || !mine.exists() {
+            std::fs::create_dir_all(&dir).ok();
+            self.sign = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&mine).ok().filter(|f| f.try_lock().is_ok());
+            if self.sign.is_none() {
+                // (No locks here: the old way, its time renewed.)
+                std::fs::write(&mine, b"").ok();
+            }
+        }
         let mut others = 0;
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
-                let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or(Duration::MAX);
                 if e.file_name().to_string_lossy() == self.me {
                     continue;
                 }
-                if age < ALIVE {
+                let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or(Duration::MAX);
+                // Locked: its window is open. (Not: a window of an older
+                // zapros renewing its time, or one gone.)
+                let locked = std::fs::File::open(e.path()).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+                if locked || age < ALIVE {
                     others += 1;
-                } else if age > Duration::from_secs(600) {
+                } else if age > Duration::from_secs(30) {
                     std::fs::remove_file(e.path()).ok();
                 }
             }
@@ -216,6 +240,7 @@ impl Sync {
     pub fn leave(&mut self, ours: &mut Session) {
         self.mine.clear();
         self.push(ours).ok();
+        self.sign = None;
         if let Some(dir) = self.path.parent() {
             std::fs::remove_file(dir.join("windows").join(&self.me)).ok();
         }
@@ -363,6 +388,56 @@ mod tests {
         let theirs = session(vec![tab("c", "3"), tab("a", "1"), tab("b", "2")]);
         let m = merge(&base, &base, &theirs, &mut Vec::new());
         assert_eq!(m.workspaces[0].tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn nothing_new_nothing_written() {
+        let dir = std::env::temp_dir().join(format!("zapros-quiet-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        crate::config::save(&path, &session(vec![tab("a", "1")])).unwrap();
+        let (mut s1, mut w1) = Sync::open(&path);
+        let (_s2, mut w2) = Sync::open(&path);
+        s1.workspaces[0].tabs[0].text = "2".into();
+        w1.push(&mut s1).unwrap();
+        let written = || std::fs::read_to_string(&path).unwrap();
+        let first = written();
+        let ino = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        let t = ino(&path);
+        std::thread::sleep(Duration::from_millis(30));
+        // The same again: the file stays as it was (not even its time).
+        w1.push(&mut s1).unwrap();
+        w1.push(&mut s1).unwrap();
+        assert_eq!((written(), ino(&path)), (first, t));
+        // Changed: written.
+        s1.workspaces[0].tabs[0].text = "3".into();
+        w1.push(&mut s1).unwrap();
+        assert!(written().contains("\"3\""));
+        // A settings-like file of the same bytes: not written again.
+        let cfg = dir.join("x.json");
+        crate::config::save(&cfg, &vec![1, 2]).unwrap();
+        let t = ino(&cfg);
+        std::thread::sleep(Duration::from_millis(30));
+        crate::config::save(&cfg, &vec![1, 2]).unwrap();
+        assert_eq!(ino(&cfg), t);
+        // Windows: each sees the other by its locked sign, which isn't
+        // written again over time; gone, it's no longer counted.
+        w1.heartbeat();
+        w2.heartbeat();
+        w1.beat = Instant::now() - Duration::from_secs(60);
+        w1.heartbeat();
+        assert_eq!((w1.others, w2.others), (1, 1));
+        let sign = dir.join("windows").join(&w1.me);
+        let t = ino(&sign);
+        std::thread::sleep(Duration::from_millis(30));
+        w1.beat = Instant::now() - Duration::from_secs(60);
+        w1.heartbeat();
+        assert_eq!(ino(&sign), t);
+        w1.leave(&mut s1);
+        w2.beat = Instant::now() - Duration::from_secs(60);
+        w2.heartbeat();
+        assert_eq!(w2.others, 0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

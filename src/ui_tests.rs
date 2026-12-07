@@ -5184,3 +5184,22 @@ fn inlays_and_hidden_hint_marks() {
     h.run();
     assert!(h.state().rt[&id].ed.inlays_shown.is_empty());
 }
+
+/// Left alone (or only looked at), the window marks nothing to write.
+#[test]
+fn idle_frames_write_nothing() {
+    let src = "select 1;\n";
+    let (mut h, _g) = harness("idle", src, false);
+    focus_editor(&mut h, 3);
+    h.run();
+    h.state_mut().dirty = false;
+    for _ in 0..30 {
+        h.step();
+    }
+    // The mouse moved over the text, the caret moved: nothing either.
+    h.hover_at(egui::pos2(400.0, 130.0));
+    h.run();
+    focus_editor(&mut h, 5);
+    h.run();
+    assert!(!h.state().dirty);
+}
