@@ -115,6 +115,9 @@ pub struct Tile {
     pub slices: Slices,
     /// A heatmap's rows' column (empty: guessed).
     pub y_col: String,
+    /// Its query made or changed by the AI while it may not run queries:
+    /// not run till the user does so.
+    pub held: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,7 +131,7 @@ pub enum Slices {
 
 impl Default for Tile {
     fn default() -> Self {
-        Self { id: 0, x: 0, y: 0, w: 4, h: 3, title: String::new(), source: Source::default(), chart: Chart::default(), every: 0, x_col: String::new(), y_cols: Vec::new(), min: None, max: None, color: None, colors: Default::default(), slices: Slices::Auto, y_col: String::new() }
+        Self { id: 0, x: 0, y: 0, w: 4, h: 3, title: String::new(), source: Source::default(), chart: Chart::default(), every: 0, x_col: String::new(), y_cols: Vec::new(), min: None, max: None, color: None, colors: Default::default(), slices: Slices::Auto, y_col: String::new(), held: false }
     }
 }
 

@@ -122,6 +122,10 @@ pub fn send(app: &mut App, text: String) {
 }
 
 /// What the model's told first: where it is, what it may do.
+/// How much of the current database's tables the system prompt holds
+/// (characters, about a quarter in tokens).
+const SCHEMA_BRIEF: usize = 6000;
+
 fn system(app: &App) -> String {
     let ru = crate::i18n::is_ru();
     let tab = app.tab();
@@ -135,6 +139,7 @@ To do something, call the tool: never write a call out as text or code, and don'
 Read before you change: read_tab first; edits with `find` texts copied exactly. Don't guess tables or columns: list_tables, then describe_table for each one you write about or query. Code in answers: in ```sql blocks. Scripts may hold zapros' own directives in comments (-- @set x = …, -- @if, -- @fun …): keep them; they're for scripts, not a way to call tools.\n\
 Running queries: {run}.\n\
 The current tab: {tid} \"{title}\" on {conn_s}.\n\
+{schema}\
 Connections: {conns}.\n\
 Your notes:\n{notes}\n\
 Documents are written to {docs}.",
@@ -144,6 +149,12 @@ Documents are written to {docs}.",
         title = tab.title,
         conns = if conns.is_empty() { "none".into() } else { conns.join("; ") },
         notes = tools::notes_index(),
+        // (Its database's tables as the hints know them, when not too many;
+        // else the tools.)
+        schema = match conn.as_deref().and_then(|c| tools::schema_brief(app, c, SCHEMA_BRIEF)) {
+            Some(b) => format!("Its database's tables (as known; describe_table for more):\n{b}"),
+            None => "Its tables: list_tables, search_schema, describe_table.\n".into(),
+        },
         docs = tools::docs_dir(app).display(),
     )
 }
@@ -261,6 +272,17 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.045 } else { 0.035 });
     // (Its card's top as the tabs' sheet's; the window's ground round it.)
     let top = ui.ctx().data(|d| d.get_temp::<egui::Rect>(egui::Id::new(crate::ui::SHEET_KEY))).map_or(40.0, |r| r.top() - ui.max_rect().top());
+    // Outlined as the tabs' sheet, in the workspace's colour.
+    let edge = crate::editor::rgb(app.ws().color);
+    // (No line at its edge under the pointer: egui takes that from the
+    // parent's hovered / active strokes, hidden meanwhile.)
+    let own = ui.style().clone();
+    {
+        let w = &mut ui.style_mut().visuals.widgets;
+        w.hovered.fg_stroke = egui::Stroke::NONE;
+        w.active.fg_stroke = egui::Stroke::NONE;
+    }
+    let inner = own.clone();
     egui::Panel::right("ai-panel")
         .frame(egui::Frame::NONE.fill(crate::ui::backdrop(&v)).inner_margin(egui::Margin { left: 4, right: 6, top: top.round() as i8, bottom: 2 }))
         .show_separator_line(false)
@@ -268,11 +290,18 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         .default_size(360.0)
         .size_range(260.0..=900.0)
         .show(ui, |ui| {
-            egui::Frame::NONE.fill(ground).corner_radius(6).inner_margin(egui::Margin { left: 10, right: 8, top: 6, bottom: 8 }).show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                body(app, ui)
-            });
+            ui.set_style(inner);
+            egui::Frame::NONE
+                .fill(ground)
+                .stroke(egui::Stroke::new(1.0, edge))
+                .corner_radius(crate::ui::SHEET_R as u8)
+                .inner_margin(egui::Margin { left: 10, right: 8, top: 6, bottom: 8 })
+                .show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    body(app, ui)
+                });
         });
+    ui.set_style(own);
 }
 
 fn body(app: &mut App, ui: &mut egui::Ui) {

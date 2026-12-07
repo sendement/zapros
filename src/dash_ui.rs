@@ -213,6 +213,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
             }
             continue;
         }
+        // (The AI's query not looked at yet: waits for the user.)
+        if tile.held {
+            continue;
+        }
         let due = match app.dashes.ran.get(&key) {
             None => true,
             Some(_) if tile.every == 0 => false,
@@ -257,6 +261,9 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui, d: &mut Dash) {
         }
         let any_running = d.tiles.iter().any(|tl| running(app, &dash::key(&d.id, tl.id)));
         if ui.add_enabled(!d.tiles.is_empty() && !any_running, egui::Button::new(format!("⟳ {}", t("Обновить всё", "Refresh all")))).clicked() {
+            for tile in &mut d.tiles {
+                tile.held = false;
+            }
             for tile in d.tiles.clone() {
                 run_tile(app, &d.id, &tile);
             }
@@ -431,7 +438,19 @@ fn grid(app: &mut App, ui: &mut egui::Ui, d: &mut Dash) {
         if body.height() > 8.0 && body.width() > 8.0 {
             let mut bui = cui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("tile-body", tile.id)));
             bui.set_clip_rect(body.intersect(cui.clip_rect()));
-            match outcome(app, &key) {
+            match outcome(app, &key).filter(|_| !tile.held) {
+                // The AI's query, not run yet: shown, run by the user.
+                None if tile.held => {
+                    let sql = source_query(app, &tile.source).map(|(q, _)| q).unwrap_or_else(|e| e);
+                    let mut c = egui::Ui::new_child(&mut bui, egui::UiBuilder::new().max_rect(body.shrink(4.0)).layout(egui::Layout::top_down(egui::Align::Center)));
+                    c.add_space((body.height() / 2.0 - 46.0).max(0.0));
+                    c.label(RichText::new(format!("🛡 {}", t("Запрос от ИИ ждёт проверки", "The AI's query waits to be checked"))).color(AMBER));
+                    c.add(egui::Label::new(RichText::new(sql.trim().replace('\n', " ")).monospace().small().weak()).truncate())
+                        .on_hover_text(RichText::new(sql.trim()).monospace());
+                    if c.button(format!("▶ {}", t("Запустить", "Run"))).on_hover_text(t("Модели не разрешено выполнять запросы (настройки → ИИ): этот запрос она написала или поменяла сама. Дальше элемент обновляется как обычно.", "The model may not run queries (settings → AI): it wrote or changed this one. From then on the tile refreshes as usual.")).clicked() {
+                        refresh = Some(tile.id);
+                    }
+                }
                 Some(Ok(view)) => paint(&mut bui, body, &tile, view),
                 Some(Err(e)) => {
                     bui.painter().text(body.center(), Align2::CENTER_CENTER, "⚠", FontId::proportional(20.0), crate::ui::RED);
@@ -475,7 +494,9 @@ fn grid(app: &mut App, ui: &mut egui::Ui, d: &mut Dash) {
         app.dash_ui.win = Some(id);
     }
     if let Some(id) = refresh {
-        if let Some(tile) = d.tile(id).cloned() {
+        if let Some(tile) = d.tile_mut(id) {
+            tile.held = false;
+            let tile = tile.clone();
             run_tile(app, &d.id, &tile);
         }
     }

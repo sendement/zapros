@@ -52,6 +52,11 @@ pub fn defs(run: bool) -> Vec<ToolDef> {
             about: "A table's columns with their types, its primary and foreign keys.",
             params: s(json!({"type": "object", "properties": {"conn": {"type": "string"}, "table": {"type": "string"}, "schema": {"type": "string"}}, "required": ["table"]})),
         },
+        ToolDef {
+            name: "search_schema",
+            about: "Finds tables, columns and functions/procedures (with their parameters) whose names hold a text, e.g. \"customer\" or \"_id\": where a column is, what a function takes.",
+            params: s(json!({"type": "object", "properties": {"conn": {"type": "string"}, "text": {"type": "string"}}, "required": ["text"]})),
+        },
         ToolDef { name: "list_boards", about: "The boards (diagrams): id, name.", params: s(json!({"type": "object", "properties": {}})) },
         ToolDef { name: "read_board", about: "A board's items (tables, notes, shapes) and links.", params: s(json!({"type": "object", "properties": {"board_id": {"type": "string"}}, "required": ["board_id"]})) },
         ToolDef {
@@ -67,7 +72,7 @@ pub fn defs(run: bool) -> Vec<ToolDef> {
             }, "required": ["name"]})),
         },
         ToolDef { name: "list_dashboards", about: "The dashboards: id, name.", params: s(json!({"type": "object", "properties": {}})) },
-        ToolDef { name: "read_dashboard", about: "A dashboard's tiles: title, chart, their query.", params: s(json!({"type": "object", "properties": {"dashboard_id": {"type": "string"}}, "required": ["dashboard_id"]})) },
+        ToolDef { name: "read_dashboard", about: "A dashboard's tiles: tile_id, title, chart, size, interval, columns, their query.", params: s(json!({"type": "object", "properties": {"dashboard_id": {"type": "string"}}, "required": ["dashboard_id"]})) },
         ToolDef {
             name: "create_dashboard",
             about: "Makes a dashboard and opens it. Each tile shows one SELECT (put in a tab of its own) as a chart: line, area, bars, stacked, hbars, pie, donut, scatter, number, gauge, heatmap, table. Only reading queries; no parameters. A tile per thing asked for: the first column is the labels (x), the next ones the values, so don't put values of different scales (a count and a sum) in one tile. Bars, pies: at most ~20 rows (ORDER BY … LIMIT 20). number: one row, one value (a second row gives the change). A dashboard needs no new_tab or run_sql first.",
@@ -81,6 +86,21 @@ pub fn defs(run: bool) -> Vec<ToolDef> {
                     "every": {"type": "integer", "description": "refresh every so many seconds (0: by hand)"}
                 }, "required": ["sql"]}}
             }, "required": ["name", "tiles"]})),
+        },
+        ToolDef {
+            name: "edit_dashboard",
+            about: "Changes a dashboard (read_dashboard first). Per tile by tile_id: title, chart, every, x_col, y_cols, w, h, sql (a new query: one SELECT), or remove: true. Without tile_id: a new tile (sql needed). A changed or new query waits for the user to run it unless you may run queries; the look and interval change at once.",
+            params: s(json!({"type": "object", "properties": {
+                "dashboard_id": {"type": "string"},
+                "name": {"type": "string", "description": "a new name"},
+                "tiles": {"type": "array", "items": {"type": "object", "properties": {
+                    "tile_id": {"type": "integer"}, "remove": {"type": "boolean"},
+                    "title": {"type": "string"}, "sql": {"type": "string"}, "chart": {"type": "string"},
+                    "w": {"type": "integer"}, "h": {"type": "integer"},
+                    "x_col": {"type": "string"}, "y_cols": {"type": "array", "items": {"type": "string"}},
+                    "every": {"type": "integer", "description": "refresh every so many seconds (0: by hand)"}
+                }}}
+            }, "required": ["dashboard_id", "tiles"]})),
         },
         ToolDef { name: "notes_list", about: "Your own notes (kept between talks): their names and first lines.", params: s(json!({"type": "object", "properties": {}})) },
         ToolDef { name: "note_read", about: "One of your notes.", params: s(json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]})) },
@@ -145,12 +165,14 @@ pub fn run(app: &mut App, c: &Call) -> Exec {
         "list_connections" => Exec::Done(list_connections(app)),
         "list_tables" => list_tables(app, arg(c, "conn"), arg(c, "schema"), arg(c, "filter")),
         "describe_table" => describe(app, arg(c, "conn"), arg(c, "schema"), arg(c, "table").unwrap_or("")),
+        "search_schema" => search_schema(app, arg(c, "conn"), arg(c, "text").unwrap_or("")),
         "list_boards" => Exec::Done(app.boards.list.iter().map(|(id, n)| format!("{id}\t{n}")).collect::<Vec<_>>().join("\n")),
         "read_board" => read_board(app, arg(c, "board_id").unwrap_or("")),
         "create_board" => create_board(app, c),
         "list_dashboards" => Exec::Done(app.dashes.list.iter().map(|(id, n)| format!("{id}\t{n}")).collect::<Vec<_>>().join("\n")),
         "read_dashboard" => read_dashboard(app, arg(c, "dashboard_id").unwrap_or("")),
         "create_dashboard" => create_dashboard(app, c),
+        "edit_dashboard" => edit_dashboard(app, c),
         "notes_list" => Exec::Done(notes_index()),
         "note_read" => Exec::Done(notes().get(arg(c, "name").unwrap_or("")).cloned().unwrap_or_else(|| "Error: no such note".into())),
         "note_write" => {
@@ -339,7 +361,30 @@ fn edit_tab(app: &mut App, c: &Call) -> Exec {
         rt.ed.ai_marks_for = after;
     }
     app.touch();
-    Exec::Done(format!("Changed ({n} places marked for the user to see)."))
+    let held = hold_tiles(app, &id, cell_id.as_deref());
+    Exec::Done(format!("Changed ({n} places marked for the user to see).{}", if held > 0 { format!(" It feeds {held} dashboard tile(s): they wait for the user to run them.") } else { String::new() }))
+}
+
+/// Tiles fed by a tab (or its cell) the AI changed: held till the user
+/// runs them, when it may not run queries. How many.
+fn hold_tiles(app: &mut App, tab: &str, cell: Option<&str>) -> usize {
+    if app.settings.ai_run {
+        return 0;
+    }
+    let mut n = 0;
+    for (id, _) in app.dashes.list.clone() {
+        let Some(d) = app.dashes.get(&id) else { continue };
+        let mut changed = false;
+        for tl in d.tiles.iter_mut().filter(|tl| tl.source.tab == tab && tl.source.cell.as_deref() == cell && !tl.held) {
+            tl.held = true;
+            changed = true;
+            n += 1;
+        }
+        if changed {
+            let _ = crate::dash::save(d);
+        }
+    }
+    n
 }
 
 fn list_connections(app: &App) -> String {
@@ -366,6 +411,73 @@ fn list_tables(app: &mut App, conn: Option<&str>, schema: Option<&str>, filter: 
     let f = filter.map(str::to_lowercase);
     let v: Vec<String> = h.rels.iter().filter(|r| schema.is_none_or(|s| r.schema.eq_ignore_ascii_case(s)) && f.as_ref().is_none_or(|f| r.name.to_lowercase().contains(f))).take(800).map(|r| format!("{}.{}\t{} columns", r.schema, r.name, r.cols.len())).collect();
     Exec::Done(if v.is_empty() { "None.".into() } else { v.join("\n") })
+}
+
+/// The tables a connection's hints know, written short for the model:
+/// `schema.table(col type, …)`, keys after. None when there's nothing, or
+/// more than `max` characters of it (then the tools).
+pub fn schema_brief(app: &App, conn: &str, max: usize) -> Option<String> {
+    let h = app.hints_of(Some(conn));
+    if h.rels.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for r in h.rels.iter().filter(|r| !r.written) {
+        let cols: Vec<String> = r.cols.iter().map(|(n, t)| if t.is_empty() { n.clone() } else { format!("{n} {}", t.to_lowercase()) }).collect();
+        out.push_str(&format!("{}.{}({})", r.schema, r.name, cols.join(", ")));
+        let pk: Vec<&crate::db::Constraint> = h.keys.iter().filter(|k| k.table.eq_ignore_ascii_case(&r.name) && k.schema.eq_ignore_ascii_case(&r.schema)).collect();
+        for k in pk {
+            if k.ref_table.is_empty() {
+                out.push_str(&format!(" pk({})", k.cols.join(",")));
+            } else {
+                out.push_str(&format!(" fk({})->{}.{}", k.cols.join(","), k.ref_table, k.ref_cols.join(",")));
+            }
+        }
+        out.push('\n');
+        if out.len() > max {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Tables, columns and functions (with their parameters) whose names hold
+/// the text: what the editor's hints know.
+fn search_schema(app: &mut App, conn: Option<&str>, text: &str) -> Exec {
+    let Some(conn) = conn_of(app, conn) else { return err("no such connection (list_connections)") };
+    let h = app.hints_of(Some(&conn));
+    if h.rels.is_empty() && h.routines.is_empty() {
+        if app.live.contains_key(&conn) {
+            app.refresh_relations(&conn);
+        }
+        return err("nothing known yet (not connected, or still loading): try again in a few seconds");
+    }
+    let q = text.trim().to_lowercase();
+    if q.is_empty() {
+        return err("give a text to look for");
+    }
+    let mut out = Vec::new();
+    for r in h.rels.iter().filter(|r| !r.written) {
+        let hit_t = r.name.to_lowercase().contains(&q);
+        let cols: Vec<String> = r.cols.iter().filter(|(n, _)| n.to_lowercase().contains(&q)).map(|(n, t)| format!("{n} {t}")).collect();
+        if hit_t {
+            out.push(format!("table {}.{} ({} columns)", r.schema, r.name, r.cols.len()));
+        }
+        for c in cols {
+            out.push(format!("column {}.{}.{c}", r.schema, r.name));
+        }
+    }
+    for f in h.routines.iter().filter(|f| f.name.to_lowercase().contains(&q) || f.package.to_lowercase().contains(&q)) {
+        let args: Vec<String> = f.args.iter().map(|a| format!("{}{} {}{}", if a.mode.is_empty() || a.mode.eq_ignore_ascii_case("in") { String::new() } else { format!("{} ", a.mode.to_lowercase()) }, a.name, a.ty.to_lowercase(), if a.default { " = …" } else { "" })).collect();
+        let pkg = if f.package.is_empty() { String::new() } else { format!("{}.", f.package) };
+        out.push(format!("function {}.{pkg}{}({})", f.schema, f.name, args.join(", ")));
+    }
+    let n = out.len();
+    out.truncate(200);
+    if n > 200 {
+        out.push(format!("… and {} more: narrow the text", n - 200));
+    }
+    Exec::Done(if out.is_empty() { "None.".into() } else { out.join("\n") })
 }
 
 fn describe(app: &App, conn: Option<&str>, schema: Option<&str>, table: &str) -> Exec {
@@ -512,10 +624,151 @@ fn read_dashboard(app: &mut App, id: &str) -> Exec {
     let Some(d) = app.dashes.get(id).cloned() else { return err("no such dashboard") };
     let mut out = format!("{}\n", d.name);
     for tl in &d.tiles {
-        let sql = app.session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == tl.source.tab).map(|tb| tb.full_text()).unwrap_or_default();
-        out.push_str(&format!("- \"{}\" {:?} {}x{}: {}\n", tl.title, tl.chart, tl.w, tl.h, sql.trim()));
+        out.push_str(&format!(
+            "- tile_id {}: \"{}\" {:?} {}x{} every {}s{}{}{}\n  {}\n",
+            tl.id,
+            tl.title,
+            tl.chart,
+            tl.w,
+            tl.h,
+            tl.every,
+            if tl.x_col.is_empty() { String::new() } else { format!(" x_col {}", tl.x_col) },
+            if tl.y_cols.is_empty() { String::new() } else { format!(" y_cols {}", tl.y_cols.join(",")) },
+            if tl.held { " (waits for the user to run it)" } else { "" },
+            tile_sql(app, &tl.source).trim()
+        ));
     }
     Exec::Done(out)
+}
+
+fn tile_sql(app: &App, s: &crate::dash::Source) -> String {
+    let Some(tb) = app.session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == s.tab) else { return String::new() };
+    match &s.cell {
+        Some(c) => tb.notebook.as_ref().and_then(|n| n.cells.iter().find(|x| x.id == *c)).map(|x| x.text.clone()).unwrap_or_default(),
+        None => tb.full_text(),
+    }
+}
+
+/// Changes a dashboard: tiles' look and interval as they are; a new query
+/// (into the tile's tab) held till the user runs it unless it may run
+/// queries; tiles added and removed.
+fn edit_dashboard(app: &mut App, c: &Call) -> Exec {
+    let id = arg(c, "dashboard_id").unwrap_or("").to_string();
+    // (New tiles on the connection of its first one, unless said.)
+    let Some(first_tab) = app.dashes.get(&id).map(|d| d.tiles.first().map(|tl| tl.source.tab.clone()).unwrap_or_default()) else { return err("no such dashboard (list_dashboards)") };
+    let conn = match arg(c, "conn") {
+        Some(_) => conn_of(app, arg(c, "conn")),
+        None => app.session.workspaces.iter().find_map(|ws| ws.tabs.iter().find(|tb| tb.id == first_tab).and_then(|tb| app.tab_conn(ws, tb))).or_else(|| conn_of(app, None)),
+    };
+    let d = app.dialect_of(conn.as_deref());
+    let edits: Vec<Value> = c.args.get("tiles").and_then(Value::as_array).cloned().unwrap_or_default();
+    // (All checked first: nothing changed by half.)
+    for e in &edits {
+        if let Some(sql) = e.get("sql").and_then(Value::as_str) {
+            if let Err(x) = crate::dash::one_select(sql, d) {
+                return err(format!("{x} (nothing changed)"));
+            }
+        }
+        if let Some(t) = e.get("tile_id").and_then(Value::as_u64) {
+            if app.dashes.get(&id).and_then(|dd| dd.tile(t)).is_none() {
+                return err(format!("no tile {t} (read_dashboard; nothing changed)"));
+            }
+        } else if e.get("sql").is_none() {
+            return err("a new tile needs its sql (nothing changed)");
+        }
+    }
+    let run = app.settings.ai_run;
+    let mut said = Vec::new();
+    for e in &edits {
+        let s_ = |k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
+        match e.get("tile_id").and_then(Value::as_u64) {
+            Some(t) if e.get("remove").and_then(Value::as_bool) == Some(true) => {
+                if let Some(dd) = app.dashes.get(&id) {
+                    dd.tiles.retain(|x| x.id != t);
+                    dd.rise(None);
+                }
+                app.rt.remove(&crate::dash::key(&id, t));
+                said.push(format!("tile {t} removed"));
+            }
+            Some(t) => {
+                // A new query: into its source.
+                let mut held = false;
+                if let Some(sql) = s_("sql") {
+                    let src = app.dashes.get(&id).and_then(|dd| dd.tile(t)).map(|x| x.source.clone()).unwrap_or_default();
+                    if tile_sql(app, &src).trim() != sql.trim() {
+                        if let Some(tb) = app.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).find(|tb| tb.id == src.tab) {
+                            match (&mut tb.notebook, &src.cell) {
+                                (Some(nb), Some(cid)) => {
+                                    if let Some(x) = nb.cells.iter_mut().find(|x| x.id == *cid) {
+                                        x.text = sql.clone();
+                                    }
+                                }
+                                _ => tb.text = sql.clone(),
+                            }
+                        }
+                        held = !run;
+                    }
+                }
+                let Some(tl) = app.dashes.get(&id).and_then(|dd| dd.tile_mut(t)) else { continue };
+                if let Some(v) = s_("title") {
+                    tl.title = v;
+                }
+                if let Some(v) = s_("chart") {
+                    tl.chart = chart(&v);
+                }
+                if let Some(v) = e.get("every").and_then(Value::as_u64) {
+                    tl.every = v as u32;
+                }
+                if let Some(v) = s_("x_col") {
+                    tl.x_col = v;
+                }
+                if let Some(v) = e.get("y_cols").and_then(Value::as_array) {
+                    tl.y_cols = v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                }
+                if let Some(v) = e.get("w").and_then(Value::as_i64) {
+                    tl.w = v.clamp(1, 12) as i32;
+                }
+                if let Some(v) = e.get("h").and_then(Value::as_i64) {
+                    tl.h = v.clamp(1, 12) as i32;
+                }
+                tl.held |= held;
+                said.push(format!("tile {t} changed{}", if held { " (its new query waits for the user to run it)" } else { "" }));
+            }
+            None => {
+                let title = s_("title").unwrap_or_default();
+                let before = app.session.workspaces[app.session.active].active;
+                app.new_tab(Some(format!("📊 {}", if title.is_empty() { "AI" } else { &title })), s_("sql").unwrap_or_default(), conn.clone());
+                let tab = app.tab().id.clone();
+                app.session.workspaces[app.session.active].active = before;
+                let tile = crate::dash::Tile {
+                    w: e.get("w").and_then(Value::as_i64).unwrap_or(6).clamp(1, 12) as i32,
+                    h: e.get("h").and_then(Value::as_i64).unwrap_or(4).clamp(1, 12) as i32,
+                    title,
+                    source: crate::dash::Source { tab, cell: None },
+                    chart: chart(&s_("chart").unwrap_or_else(|| "line".into())),
+                    every: e.get("every").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    x_col: s_("x_col").unwrap_or_default(),
+                    y_cols: e.get("y_cols").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                    held: !run,
+                    ..Default::default()
+                };
+                let n = app.dashes.get(&id).map(|dd| dd.add(tile)).unwrap_or_default();
+                said.push(format!("tile {n} added{}", if run { "" } else { " (waits for the user to run it)" }));
+            }
+        }
+    }
+    if let Some(dd) = app.dashes.get(&id) {
+        let _ = crate::dash::save(dd);
+    }
+    if let Some(n) = arg(c, "name") {
+        if let Some(dd) = app.dashes.get(&id) {
+            dd.name = n.to_string();
+            let _ = crate::dash::save(dd);
+        }
+        app.dashes.list = crate::dash::list();
+    }
+    app.touch();
+    Exec::Done(if said.is_empty() { "Nothing changed.".into() } else { said.join("; ") })
 }
 
 fn chart(s: &str) -> crate::dash::Chart {
@@ -566,6 +819,7 @@ fn create_dashboard(app: &mut App, c: &Call) -> Exec {
             every: tl.get("every").and_then(Value::as_u64).unwrap_or(0) as u32,
             x_col: tl.get("x_col").and_then(Value::as_str).unwrap_or("").to_string(),
             y_cols: tl.get("y_cols").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            held: !app.settings.ai_run,
             ..Default::default()
         };
         if let Some(dd) = app.dashes.get(&id) {
@@ -578,7 +832,8 @@ fn create_dashboard(app: &mut App, c: &Call) -> Exec {
     }
     app.dashes.reindex();
     app.open_dash(&id);
-    Exec::Done(format!("Made and opened: dashboard_id {id} ({} tiles; their queries are in tabs \"📊 …\")", tiles.len()))
+    let wait = if app.settings.ai_run { "" } else { " They wait for the user to look at the queries and run them (you may not run queries)." };
+    Exec::Done(format!("Made and opened: dashboard_id {id} ({} tiles; their queries are in tabs \"📊 …\").{wait}", tiles.len()))
 }
 
 // --- Notes ---

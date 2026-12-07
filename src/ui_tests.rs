@@ -5430,3 +5430,82 @@ fn ai_live_ollama() {
     std::fs::remove_dir_all(&docs).ok();
     assert!(fixed, "the typo not fixed (or the rest lost)");
 }
+
+/// The AI's dashboards while it may not run queries: made and changed
+/// queries wait for the user; the look and interval change at once. And
+/// what the hints know, given to it.
+#[test]
+fn ai_dashboards_wait_and_schema() {
+    use crate::ai::tools::{self, Exec};
+    let (mut h, _g) = harness("ai-dash", "select 1;\n", false);
+    let call = |name: &str, args: serde_json::Value| crate::ai::Call { id: "c".into(), name: name.into(), args };
+    let done = |e: Exec| match e {
+        Exec::Done(s) => s,
+        Exec::Wait(_) => panic!("waits"),
+    };
+    // The hints loaded.
+    let conn = h.state().tab_conn(h.state().ws(), h.state().tab()).unwrap();
+    for _ in 0..300 {
+        h.step();
+        if !h.state().hints_of(Some(&conn)).rels.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let brief = tools::schema_brief(h.state(), &conn, 6000).expect("a brief");
+    assert!(brief.contains("main.orders(id integer, customer_id int") && brief.contains("fk(customer_id)->customers.id"), "{brief}");
+    assert!(tools::schema_brief(h.state(), &conn, 20).is_none(), "too long: none");
+    let found = done(tools::run(h.state_mut(), &call("search_schema", serde_json::json!({"text": "customer"}))));
+    assert!(found.contains("table main.customers") && found.contains("column main.orders.customer_id"), "{found}");
+    // Made: waits, nothing run.
+    assert!(!h.state().settings.ai_run);
+    let made = done(tools::run(h.state_mut(), &call("create_dashboard", serde_json::json!({"name": "D", "tiles": [{"title": "N", "sql": "select count(*) n from orders", "chart": "number"}]}))));
+    assert!(made.contains("wait for the user"), "{made}");
+    let id = h.state().dashes.list.iter().find(|(_, n)| n == "D").unwrap().0.clone();
+    for _ in 0..20 {
+        h.step();
+    }
+    let tile = h.state_mut().dashes.get(&id).unwrap().tiles[0].clone();
+    let key = crate::dash::key(&id, tile.id);
+    assert!(tile.held && !h.state().rt.contains_key(&key), "not run");
+    h.run();
+    shot(&mut h, "ai-dash-held");
+    assert!(h.query_by_label_contains("ждёт проверки").is_some());
+    // Run by the user: from then on as usual.
+    h.get_by_label("▶ Запустить").click();
+    for _ in 0..200 {
+        h.step();
+        if h.state().rt.get(&key).is_some_and(|r| r.run.is_none() && !r.results.is_empty()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!h.state_mut().dashes.get(&id).unwrap().tiles[0].held);
+    assert!(h.state().rt.get(&key).is_some_and(|r| !r.results.is_empty()), "ran");
+    // Its look and interval: changed, still not held.
+    let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": id, "tiles": [{"tile_id": tile.id, "chart": "gauge", "every": 60, "title": "Заказы"}]}))));
+    let t2 = h.state_mut().dashes.get(&id).unwrap().tiles[0].clone();
+    assert!(!t2.held && t2.every == 60 && t2.chart == crate::dash::Chart::Gauge && t2.title == "Заказы", "{said}");
+    // Its query: held again, the tab holding the new one.
+    let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": id, "tiles": [{"tile_id": tile.id, "sql": "select sum(total) from orders"}]}))));
+    assert!(said.contains("waits"), "{said}");
+    assert!(h.state_mut().dashes.get(&id).unwrap().tiles[0].held);
+    let src = h.state().session.workspaces.iter().flat_map(|w| w.tabs.iter()).find(|tb| tb.id == tile.source.tab).unwrap().text.clone();
+    assert_eq!(src, "select sum(total) from orders");
+    // Not one SELECT: refused, nothing changed.
+    let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": id, "tiles": [{"tile_id": tile.id, "chart": "table"}, {"tile_id": tile.id, "sql": "delete from orders"}]}))));
+    assert!(said.starts_with("Error") && h.state_mut().dashes.get(&id).unwrap().tiles[0].chart == crate::dash::Chart::Gauge, "{said}");
+    // Through edit_tab on its tab: held too.
+    h.state_mut().dashes.get(&id).unwrap().tiles[0].held = false;
+    h.state_mut().ai.seen.insert(tile.source.tab.clone(), src.clone());
+    let said = done(tools::run(h.state_mut(), &call("edit_tab", serde_json::json!({"tab_id": tile.source.tab, "edits": [{"find": "sum(total)", "replace": "max(total)"}]}))));
+    assert!(said.contains("dashboard tile") && h.state_mut().dashes.get(&id).unwrap().tiles[0].held, "{said}");
+    // Allowed to run: a new one runs at once.
+    h.state_mut().settings.ai_run = true;
+    done(tools::run(h.state_mut(), &call("create_dashboard", serde_json::json!({"name": "E", "tiles": [{"sql": "select 1 x", "chart": "number"}]}))));
+    let e = h.state().dashes.list.iter().find(|(_, n)| n == "E").unwrap().0.clone();
+    assert!(!h.state_mut().dashes.get(&e).unwrap().tiles[0].held);
+    // A new tile by edit_dashboard while allowed: not held.
+    let said = done(tools::run(h.state_mut(), &call("edit_dashboard", serde_json::json!({"dashboard_id": e, "tiles": [{"sql": "select 2 y", "chart": "number", "title": "Y"}]}))));
+    assert!(said.contains("added") && h.state_mut().dashes.get(&e).unwrap().tiles.len() == 2, "{said}");
+}
