@@ -5157,6 +5157,27 @@ fn inlays_and_hidden_hint_marks() {
         assert!(shown.iter().any(|(at, l)| at == want.0 && l == want.1), "{want:?} in {shown:?}");
     }
     shot(&mut h, "inlays");
+    // A UNION side's names take no room: the text under them doesn't move.
+    let id_ = id.clone();
+    let union_room = |h: &Harness<'static, App>| h.state().rt[&id_].ed.inlays_shown.iter().filter(|i| i.call.is_none()).count();
+    assert!(union_room(&h) >= 2);
+    // The caret in a call: its parameters' names hidden; typing there shows
+    // them in a hint over the caret instead.
+    let inner = src.find("1, 5)").unwrap() + 1;
+    focus_editor(&mut h, inner);
+    h.run();
+    let shown: Vec<String> = h.state().rt[&id].ed.inlays_shown.iter().filter(|i| i.call.is_some()).map(|i| src[i.at..].chars().take(6).collect()).collect();
+    assert!(!shown.iter().any(|s| s == "1, 5)\n"), "{shown:?}");
+    assert!(shown.iter().any(|s| s == "2, 10)"), "{shown:?}");
+    type_text(&mut h, " ");
+    h.run();
+    let sig = h.state().rt[&id].ed.sig.clone().expect("a hint while typing");
+    assert_eq!((sig.name.as_str(), sig.cur), ("substr", 1));
+    shot(&mut h, "inlays-typing");
+    // Esc closes it.
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.state().rt[&id].ed.sig.is_none());
     // Turned off: none.
     h.state_mut().settings.inlay_union = false;
     h.state_mut().settings.inlay_params = false;

@@ -81,8 +81,14 @@ pub struct EditorState {
     /// Dimmed words between the text's (UNION sides' names, parameters'),
     /// as of the text with this hash.
     inlays: Option<(u64, Vec<crate::sql::inlay::Inlay>)>,
-    /// Those given room in the last layout (not folded away).
+    /// Those shown in the last layout (not folded away; a parameter's not
+    /// while the caret or the mouse is in its call).
     pub(crate) inlays_shown: Vec<crate::sql::inlay::Inlay>,
+    /// Calls the mouse is over: their parameters' names hidden (till the
+    /// mouse leaves their lines, so the text moved under it stays still).
+    hover_calls: Vec<Range<usize>>,
+    /// The parameters' hint shown while typing in a call.
+    pub(crate) sig: Option<crate::sql::inlay::Sig>,
     /// The text's brackets, CASEs and blocks, as of `job`.
     blocks: Vec<crate::sql::bands::Block>,
     /// The rainbow bands as of `job` (painted under the text).
@@ -702,7 +708,27 @@ fn paint_inlays(ui: &egui::Ui, text: &str, st: &EditorState, output: &egui::text
     let fill = if cx.dark { Color32::from_white_alpha(14) } else { Color32::from_black_alpha(12) };
     let painter = ui.painter().with_clip_rect(output.text_clip_rect);
     let clip = output.text_clip_rect;
-    for i in list {
+    // A UNION side's names: past their line's end, as a dim note.
+    let mut ends: Vec<(usize, Vec<&str>)> = Vec::new();
+    for i in list.iter().filter(|i| i.call.is_none() && i.at <= text.len()) {
+        let e = text[i.at..].find('\n').map_or(text.len(), |k| i.at + k);
+        match ends.last_mut() {
+            Some((x, v)) if *x == e => v.push(&i.label),
+            _ => ends.push((e, vec![&i.label])),
+        }
+    }
+    for (e, names) in ends {
+        let at = output.galley.pos_from_cursor(egui::text::CCursor::new(char_of(text, e))).translate(output.galley_pos.to_vec2());
+        if at.max.y < clip.min.y || at.min.y > clip.max.y {
+            continue;
+        }
+        let label = format!("→ {}", names.join(", "));
+        let w = inlay_width(&label, char_w);
+        let r = egui::Rect::from_min_max(egui::pos2(at.min.x + char_w * 2.0, at.min.y + 1.0), egui::pos2(at.min.x + char_w * 2.0 + w - 8.0, at.max.y - 1.0));
+        painter.rect_filled(r, 3.0, fill);
+        painter.text(egui::pos2(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), color);
+    }
+    for i in list.iter().filter(|i| i.call.is_some()) {
         if i.at > text.len() || !text.is_char_boundary(i.at) {
             continue;
         }
@@ -718,6 +744,30 @@ fn paint_inlays(ui: &egui::Ui, text: &str, st: &EditorState, output: &egui::text
         }
         painter.rect_filled(r, 3.0, fill);
         painter.text(egui::pos2(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, &i.label, font.clone(), color);
+    }
+}
+
+/// The calls the mouse is over: their parameters' names hidden next frame;
+/// kept so while the mouse stays on their lines.
+fn hover_calls(ui: &egui::Ui, text: &str, st: &mut EditorState, output: &egui::text_edit::TextEditOutput) {
+    let before = st.hover_calls.len();
+    let p = ui.ctx().pointer_hover_pos().filter(|p| output.text_clip_rect.contains(*p) && output.response.hovered());
+    match (p, st.inlays.as_ref()) {
+        (Some(p), Some((_, list))) if output.galley.text() == text => {
+            let b = byte_of(text, output.galley.cursor_from_pos(p - output.galley_pos).index.0);
+            let line = |x: usize| text[..x.min(text.len())].matches('\n').count();
+            let here = line(b);
+            st.hover_calls.retain(|c| c.end <= text.len() && line(c.start) <= here && here <= line(c.end));
+            for c in list.iter().filter_map(|i| i.call.as_ref()) {
+                if c.start <= b && b <= c.end && !st.hover_calls.contains(c) {
+                    st.hover_calls.push(c.clone());
+                }
+            }
+        }
+        _ => st.hover_calls.clear(),
+    }
+    if st.hover_calls.len() != before {
+        ui.ctx().request_repaint();
     }
 }
 
@@ -1736,10 +1786,14 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         if st.inlays.as_ref().is_none_or(|(x, _)| *x != th) {
             st.inlays = Some((th, crate::sql::inlay::find(s, cx.dialect, cx.routines, want)));
         }
-        let shown: Vec<crate::sql::inlay::Inlay> = st.inlays.as_ref().map_or(Vec::new(), |(_, v)| v.iter().filter(|i| !hidden.iter().chain(&veiled).any(|r| r.start < i.at && i.at <= r.end)).cloned().collect());
-        let room: Vec<(usize, f32)> = shown.iter().map(|i| (i.at, inlay_width(&i.label, char_w))).collect();
+        // (A parameter's name not while the caret or the mouse is in its
+        // call: typed at, the text would jump.)
+        let in_call = |c: &Range<usize>| caret_shown.is_some_and(|x| c.start <= x && x <= c.end) || st.hover_calls.contains(c);
+        let shown: Vec<crate::sql::inlay::Inlay> = st.inlays.as_ref().map_or(Vec::new(), |(_, v)| v.iter().filter(|i| !hidden.iter().chain(&veiled).any(|r| r.start < i.at && i.at <= r.end) && !i.call.as_ref().is_some_and(in_call)).cloned().collect());
+        // (A UNION side's name takes no room: it's drawn past its line's end.)
+        let room: Vec<(usize, f32)> = shown.iter().filter(|i| i.call.is_some()).map(|i| (i.at, inlay_width(&i.label, char_w))).collect();
         st.inlays_shown = shown;
-        (key, s, &hidden, &veiled, th).hash(&mut h);
+        (key, s, &hidden, &veiled, th, &room.iter().map(|r| r.0).collect::<Vec<_>>()).hash(&mut h);
         let k = h.finish();
         let job = match &st.job {
             Some((kk, j)) if *kk == k => j.clone(),
@@ -1890,6 +1944,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     }
     block_mouse_and_paint(ui, &ctx, id, text, st, &output, alt_press, under_block, char_w);
     paint_inlays(ui, text, st, &output, char_w, cx);
+    hover_calls(ui, text, st, &output);
     follow_links(ui, &ctx, id, text, st, &output, cx, &mut out);
 
     // Line numbers, error dots.
@@ -2420,6 +2475,42 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
     }
     st.cursor = now;
+    // The parameters' hint: while typing in a call (where its names in the
+    // text are hidden), till the caret leaves it or Esc.
+    let one_caret = output.cursor_range.filter(|r| r.primary == r.secondary).map(|r| byte_of(text, r.primary.index.0));
+    match one_caret.filter(|_| focused && cx.settings.inlay_params) {
+        Some(_) if ctx.input(|i| i.key_pressed(Key::Escape)) => st.sig = None,
+        Some(c) if out.changed => st.sig = crate::sql::inlay::signature_at(text, cx.dialect, cx.routines, c),
+        Some(c) if st.sig.is_some() => {
+            let now = crate::sql::inlay::signature_at(text, cx.dialect, cx.routines, c);
+            st.sig = now.filter(|n| st.sig.as_ref().is_some_and(|o| o.open == n.open));
+        }
+        _ => st.sig = None,
+    }
+    if let (Some(sig), Some(cr), None) = (st.sig.as_ref(), output.cursor_range, st.popup.as_ref()) {
+        let at = output.galley.pos_from_cursor(cr.primary).translate(output.galley_pos.to_vec2());
+        egui::Area::new(id.with("sig")).order(egui::Order::Foreground).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(at.left_top() - egui::vec2(0.0, 2.0)).interactable(false).show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let mono = |t: &str| egui::RichText::new(t).monospace();
+                    ui.label(mono(&format!("{}(", sig.name)));
+                    for (k, p) in sig.params.iter().enumerate() {
+                        if k > 0 {
+                            ui.label(mono(", "));
+                        }
+                        let p = if sig.arrow { format!("{p} =>") } else { p.clone() };
+                        if k == sig.cur {
+                            ui.label(mono(&p).strong().color(ui.visuals().strong_text_color()).underline());
+                        } else {
+                            ui.label(mono(&p).weak());
+                        }
+                    }
+                    ui.label(mono(")"));
+                });
+            });
+        });
+    }
     let mut picked: Option<usize> = None;
     if let (Some(pop), Some(cr)) = (st.popup.as_ref(), output.cursor_range) {
         let at = output.galley.pos_from_cursor(cr.primary).translate(output.galley_pos.to_vec2());

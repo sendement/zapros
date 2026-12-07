@@ -14,6 +14,10 @@ pub struct Inlay {
     /// Shown right before this byte.
     pub at: usize,
     pub label: String,
+    /// A parameter's: inside its call's brackets (hidden while the caret or
+    /// the mouse is there). None: a UNION side's name (shown at its line's
+    /// end, taking no room).
+    pub call: Option<Range<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,7 +42,7 @@ pub fn find(src: &str, d: Dialect, routines: &[Routine], w: Want) -> Vec<Inlay> 
         if w.params {
             calls(part, &toks, d, routines, &mut here);
         }
-        out.extend(here.into_iter().map(|i| Inlay { at: r.start + i.at, label: i.label }));
+        out.extend(here.into_iter().map(|i| Inlay { at: r.start + i.at, label: i.label, call: i.call.map(|c| r.start + c.start..r.start + c.end) }));
     }
     if w.params && src.contains('@') {
         directive_calls(src, d, &mut out);
@@ -207,7 +211,7 @@ fn union_names(src: &str, toks: &[Tok], out: &mut Vec<Inlay>) {
                 if it.name.as_ref().is_some_and(|m| same(m, n)) {
                     continue;
                 }
-                out.push(Inlay { at: it.range.end, label: n.clone() });
+                out.push(Inlay { at: it.range.end, label: n.clone(), call: None });
             }
         }
     }
@@ -317,21 +321,12 @@ fn calls(src: &str, toks: &[Tok], d: Dialect, routines: &[Routine], out: &mut Ve
         if given.is_empty() {
             continue;
         }
-        // The database's own routines first (named: p => x), then built-ins.
-        let found = routines_named(routines, qual.as_deref(), &name);
-        let (params, arrow): (Vec<String>, bool) = if !found.is_empty() {
-            let pick = found.iter().find(|r| passed(r, d, call_stmt).len() == given.len()).or_else(|| found.iter().find(|r| passed(r, d, call_stmt).len() >= given.len())).copied();
-            let Some(r) = pick else { continue };
-            (passed(r, d, call_stmt), matches!(d, Dialect::Postgres | Dialect::Oracle))
-        } else if qual.is_none() && name_t.kind != Tk::Quoted {
-            let p = builtin_params(&name, d);
-            if p.len() < 2 {
-                continue;
-            }
-            (p, false)
-        } else {
+        let Some((params, arrow)) = params_of(&name, qual.as_deref(), name_t.kind == Tk::Quoted, given.len(), d, routines, call_stmt) else { continue };
+        // (A built-in's one parameter says nothing.)
+        if params.len() < 2 && routines_named(routines, qual.as_deref(), &name).is_empty() {
             continue;
-        };
+        }
+        let call = close_of(toks, k).map(|c| toks[k].end..c);
         for (a, p) in given.iter().zip(&params) {
             if p.is_empty() || !arrow && !telling(p) {
                 continue;
@@ -342,9 +337,139 @@ fn calls(src: &str, toks: &[Tok], d: Dialect, routines: &[Routine], out: &mut Ve
             if same(last, p) {
                 continue;
             }
-            out.push(Inlay { at: a.start, label: if arrow { format!("{p} =>") } else { format!("{p}:") } });
+            out.push(Inlay { at: a.start, label: if arrow { format!("{p} =>") } else { format!("{p}:") }, call: call.clone() });
         }
     }
+}
+
+/// A call's parameters: the database's own routine's first (named: p => x,
+/// the one taking `n` arguments if there are several), then a built-in's.
+fn params_of(name: &str, qual: Option<&str>, quoted: bool, n: usize, d: Dialect, routines: &[Routine], call_stmt: bool) -> Option<(Vec<String>, bool)> {
+    let found = routines_named(routines, qual, name);
+    if !found.is_empty() {
+        let pick = found.iter().find(|r| passed(r, d, call_stmt).len() == n).or_else(|| found.iter().find(|r| passed(r, d, call_stmt).len() >= n)).or(found.first()).copied()?;
+        return Some((passed(pick, d, call_stmt), matches!(d, Dialect::Postgres | Dialect::Oracle)));
+    }
+    if qual.is_none() && !quoted {
+        let p = builtin_params(name, d);
+        if !p.is_empty() {
+            return Some((p, false));
+        }
+    }
+    None
+}
+
+/// The start of the bracket closing the one at `toks[open]`.
+fn close_of(toks: &[Tok], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    for t in &toks[open + 1..] {
+        match t.kind {
+            Tk::Open => depth += 1,
+            Tk::Close if depth == 0 => return Some(t.start),
+            Tk::Close => depth -= 1,
+            Tk::Semi => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The call the caret is in, for the parameters' hint while typing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sig {
+    /// Its "(".
+    pub open: usize,
+    pub name: String,
+    pub params: Vec<String>,
+    /// Named as "p =>" (PostgreSQL, Oracle routines) or "p:".
+    pub arrow: bool,
+    /// The parameter the caret is at.
+    pub cur: usize,
+}
+
+/// The innermost call around `caret` whose parameters are known.
+pub fn signature_at(src: &str, d: Dialect, routines: &[Routine], caret: usize) -> Option<Sig> {
+    if caret > src.len() || src.len() > 400_000 {
+        return None;
+    }
+    // In a directive's comment: the script's own @fun.
+    if let Some(t) = lex::lex(src, d).into_iter().find(|t| t.kind == Tk::LineComment && t.start + 2 <= caret && caret <= t.end) {
+        let c = t.text(src);
+        if !c.contains('@') || !crate::script::alone(src, t.start) {
+            return None;
+        }
+        let funs = script_funs(src, d);
+        let base = t.start + 2;
+        let code = &src[base..caret];
+        let toks: Vec<Tok> = lex::lex(code, Dialect::Generic).into_iter().filter(|t| !t.trivia()).collect();
+        return innermost(code, &toks, |name, _qual, _q, _n| funs.iter().find(|(f, _)| same(f, name)).map(|(_, p)| (p.clone(), false))).map(|mut s| {
+            s.open += base;
+            s
+        });
+    }
+    let r = super::split(src, d, false).into_iter().take_while(|r| r.start <= caret).last()?;
+    let part = &src[r.start..caret];
+    let toks: Vec<Tok> = lex::lex(part, d).into_iter().filter(|t| !t.trivia()).collect();
+    let call_stmt = toks.first().is_some_and(|t| t.is_word(part, "call") || t.is_word(part, "exec") || t.is_word(part, "execute") || t.is_word(part, "begin"));
+    innermost(part, &toks, |name, qual, quoted, n| params_of(name, qual, quoted, n, d, routines, call_stmt)).map(|mut s| {
+        s.open += r.start;
+        s
+    })
+}
+
+/// The unclosed brackets at the end of `toks`, innermost first, the first
+/// that's a call `lookup` knows.
+fn innermost(src: &str, toks: &[Tok], lookup: impl Fn(&str, Option<&str>, bool, usize) -> Option<(Vec<String>, bool)>) -> Option<Sig> {
+    // (Its "(" and the commas in it so far.)
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for (j, t) in toks.iter().enumerate() {
+        match t.kind {
+            Tk::Open => stack.push((j, 0)),
+            Tk::Close => {
+                stack.pop();
+            }
+            Tk::Comma => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 += 1;
+                }
+            }
+            Tk::Semi => stack.clear(),
+            _ => {}
+        }
+    }
+    for &(k, commas) in stack.iter().rev() {
+        if k == 0 {
+            continue;
+        }
+        let name_t = &toks[k - 1];
+        if !matches!(name_t.kind, Tk::Word | Tk::Quoted | Tk::Keyword) || name_t.end != toks[k].start && name_t.kind == Tk::Keyword {
+            continue;
+        }
+        let Some(name) = ident_text(src, name_t) else { continue };
+        let qual = (k >= 3 && toks[k - 2].kind == Tk::Dot).then(|| ident_text(src, &toks[k - 3])).flatten();
+        if let Some((params, arrow)) = lookup(&name, qual.as_deref(), name_t.kind == Tk::Quoted, commas + 1) {
+            if params.is_empty() {
+                return None;
+            }
+            return Some(Sig { open: toks[k].start, name, params, arrow, cur: commas });
+        }
+        // (A bracket that's no call: the call around it.)
+        if !matches!(name_t.kind, Tk::Keyword) && name_t.kind != Tk::Quoted {
+            return None;
+        }
+    }
+    None
+}
+
+/// A script's @fun names and their parameters.
+fn script_funs(src: &str, d: Dialect) -> Vec<(String, Vec<String>)> {
+    crate::script::fun_names(src, d)
+        .into_iter()
+        .map(|(n, p)| {
+            let p = p.trim().trim_start_matches('(').trim_end_matches(')');
+            (n, p.split(',').map(|x| x.split('=').next().unwrap_or("").trim().to_string()).filter(|x| !x.is_empty()).collect())
+        })
+        .collect()
 }
 
 /// A routine's parameters a call gives (PostgreSQL's functions: not their OUT ones).
@@ -354,13 +479,7 @@ fn passed(r: &Routine, d: Dialect, call_stmt: bool) -> Vec<String> {
 
 /// A script's own @fun called in its directives: part(‹t:›'calls', ‹n:›7).
 fn directive_calls(src: &str, d: Dialect, out: &mut Vec<Inlay>) {
-    let funs: Vec<(String, Vec<String>)> = crate::script::fun_names(src, d)
-        .into_iter()
-        .map(|(n, p)| {
-            let p = p.trim().trim_start_matches('(').trim_end_matches(')');
-            (n, p.split(',').map(|x| x.split('=').next().unwrap_or("").trim().to_string()).filter(|x| !x.is_empty()).collect())
-        })
-        .collect();
+    let funs = script_funs(src, d);
     if funs.is_empty() {
         return;
     }
@@ -385,11 +504,12 @@ fn directive_calls(src: &str, d: Dialect, out: &mut Vec<Inlay>) {
             let name = toks[k - 1].text(c);
             let Some((_, params)) = funs.iter().find(|(n, _)| same(n, name)) else { continue };
             let Some((given, _)) = args(c, &toks, k) else { continue };
+            let call = close_of(&toks, k).map(|e| base + toks[k].end..base + e);
             for (a, p) in given.iter().zip(params) {
                 if same(&c[a.clone()], p) {
                     continue;
                 }
-                out.push(Inlay { at: base + a.start, label: format!("{p}:") });
+                out.push(Inlay { at: base + a.start, label: format!("{p}:"), call: call.clone() });
             }
         }
     }
@@ -443,6 +563,34 @@ mod tests {
         assert_eq!(union_name_at(q, Dialect::Postgres, q.len() - 2), None);
         let q = "select o.id, o.total as am";
         assert_eq!(union_name_at(q, Dialect::Postgres, q.len() - 2), None);
+    }
+
+    #[test]
+    fn the_call_the_caret_is_in() {
+        let r = vec![Routine { schema: "public".into(), package: String::new(), name: "add_order".into(), args: vec![Arg { name: "p_user".into(), ..Default::default() }, Arg { name: "p_total".into(), ..Default::default() }] }];
+        let q = "select add_order(42, ";
+        let s = signature_at(q, Dialect::Postgres, &r, q.len()).unwrap();
+        assert_eq!((s.name.as_str(), s.cur, s.arrow, s.open), ("add_order", 1, true, 16));
+        assert_eq!(s.params, vec!["p_user", "p_total"]);
+        // Inside a bracket in it, inside a built-in in it.
+        let q = "select add_order((1 + 2), substr(x, ";
+        assert_eq!(signature_at(q, Dialect::Postgres, &r, q.len()).map(|s| (s.name, s.cur)), Some(("substr".into(), 1)));
+        let q = "select add_order((1 + ";
+        assert_eq!(signature_at(q, Dialect::Postgres, &r, q.len()).map(|s| (s.name, s.cur)), Some(("add_order".into(), 0)));
+        // Closed already, or no call.
+        let q = "select add_order(1, 2) ";
+        assert_eq!(signature_at(q, Dialect::Postgres, &r, q.len()), None);
+        assert_eq!(signature_at("select (1 + ", Dialect::Postgres, &r, 12), None);
+        // A script's @fun in a directive.
+        let q = "-- @fun part(t, n = 1)\n-- @end fun\n-- @print(part('x', ";
+        assert_eq!(signature_at(q, Dialect::Postgres, &[], q.len()).map(|s| (s.name, s.cur, s.params)), Some(("part".into(), 1, vec!["t".to_string(), "n".to_string()])));
+    }
+
+    #[test]
+    fn calls_inlays_know_their_brackets() {
+        let q = "select substr(name, 2, 3) from t";
+        let v = find(q, Dialect::Postgres, &[], Want { union_names: true, params: true });
+        assert!(v.iter().all(|i| i.call == Some(14..24)), "{v:?}");
     }
 
     #[test]
