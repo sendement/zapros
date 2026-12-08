@@ -5884,3 +5884,59 @@ fn ai_live_rag() {
     std::fs::remove_dir_all(&docs).ok();
     eprintln!("searched in {asked}/2");
 }
+
+/// With a real model (ZAPROS_TEST_OLLAMA): a script explained by what it's
+/// for, in Russian though its code and comments are English.
+#[test]
+fn ai_live_explain() {
+    let Ok(model) = std::env::var("ZAPROS_TEST_OLLAMA") else { return };
+    let src = "-- monthly retention snapshot, used by the finance dashboard\n\
+-- @set m = '2026-11'\n\
+-- @set min_orders = 2\n\
+drop table if exists tmp_active;\n\
+create temp table tmp_active as\n\
+select customer_id, count(*) n, sum(total) spent\n\
+from orders\n\
+where strftime('%Y-%m', created) = '&m'\n\
+group by customer_id\n\
+having count(*) >= &min_orders;\n\
+\n\
+-- customers active last month but not this month\n\
+select c.id, c.name, p.spent prev_spent\n\
+from customers c\n\
+join (select customer_id, sum(total) spent from orders\n\
+      where strftime('%Y-%m', created) = strftime('%Y-%m', date('&m' || '-01', '-1 month'))\n\
+      group by customer_id) p on p.customer_id = c.id\n\
+left join tmp_active a on a.customer_id = c.id\n\
+where a.customer_id is null\n\
+order by p.spent desc;\n\
+\n\
+delete from big_orders where created < date('&m' || '-01', '-12 month');\n";
+    let (mut h, _g) = harness("ai-live-explain", src, false);
+    let docs = std::env::temp_dir().join(format!("zapros-ai-live-explain-{}", std::process::id()));
+    {
+        let app = h.state_mut();
+        app.settings.ai_providers = vec![crate::ai::Provider { id: "o".into(), name: "Ollama".into(), api: crate::ai::Api::Ollama, url: String::new(), model }];
+        app.settings.ai_provider = "o".into();
+        app.settings.ai_docs = Some(docs.clone());
+    }
+    let mut total_ru = 0.0;
+    for q in ["Что делает эта вкладка?", "Объясни, что делает этот скрипт и зачем он нужен"] {
+        h.state_mut().ai.history.clear();
+        crate::ai_ui::send(h.state_mut(), q.into());
+        let t0 = std::time::Instant::now();
+        while h.state().ai.busy() && t0.elapsed().as_secs() < 300 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let answer = h.state().ai.history.last().map(|m| m.text.clone()).unwrap_or_default();
+        // Russian among the letters out of code.
+        let prose: String = answer.split("```").step_by(2).collect::<Vec<_>>().join(" ").split('`').step_by(2).collect();
+        let letters: Vec<char> = prose.chars().filter(|c| c.is_alphabetic()).collect();
+        let ru = letters.iter().filter(|c| ('\u{400}'..='\u{4ff}').contains(*c)).count() as f32 / letters.len().max(1) as f32;
+        total_ru += ru;
+        eprintln!("Q: {q} ({:.1}s, Russian {:.0}%)\n{answer}\n", t0.elapsed().as_secs_f32(), ru * 100.0);
+    }
+    std::fs::remove_dir_all(&docs).ok();
+    assert!(total_ru / 2.0 > 0.8, "{total_ru}");
+}

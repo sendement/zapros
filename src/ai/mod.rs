@@ -192,6 +192,21 @@ pub struct Turn {
     pub system: String,
     pub history: Vec<Msg>,
     pub tools: Vec<ToolDef>,
+    /// Said after the user's last message each time it's sent (not kept):
+    /// the language to answer in, as code and tools' answers in English
+    /// turn small models to it.
+    pub remind: String,
+}
+
+/// The history as sent: the user's last message with the reminder after it.
+fn reminded(history: &[Msg], remind: &str) -> Vec<Msg> {
+    let mut h = history.to_vec();
+    if !remind.is_empty() {
+        if let Some(m) = h.iter_mut().rev().find(|m| m.role == Role::User) {
+            m.text = format!("{}\n\n({remind})", m.text);
+        }
+    }
+    h
 }
 
 /// The longest a turn goes back and forth with tools.
@@ -315,6 +330,7 @@ fn ask(turn: &Turn, history: &[Msg], tx: &Sender<Ev>, stop: &AtomicBool, ctx: &e
     if p.model.trim().is_empty() {
         return Err(crate::i18n::t("Не выбрана модель — выберите её в настройках ИИ", "No model chosen: pick one in the AI settings").into());
     }
+    let history = &reminded(history, &turn.remind);
     let (url, body) = match p.api {
         Api::Ollama => (format!("{}/api/chat", p.base()), ollama_body(turn, history, &ollama_show(p))),
         Api::OpenAi => (format!("{}/chat/completions", p.base()), openai_body(turn, history)),
@@ -849,7 +865,7 @@ mod tests {
         let img = Image { name: "a.png".into(), mime: "image/png".into(), data: "QUJD".into() };
         let mut m = Msg::user("что тут?");
         m.images.push(img);
-        let turn = Turn { provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
+        let turn = Turn { remind: String::new(), provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
         let h = vec![m];
         let b = ollama_body(&turn, &h, &Shown { vision: Some(true), ..Default::default() });
         assert_eq!(b["messages"][1]["images"][0], "QUJD");
@@ -873,7 +889,7 @@ mod tests {
         let j = json!({"model_info": {"qwen2.context_length": 32768, "qwen2.block_count": 28}, "capabilities": ["completion", "tools"]});
         let sh = shown(&j);
         assert_eq!(sh, Shown { ctx: Some(32768), tools: Some(true), vision: Some(false) });
-        let turn = Turn { provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: vec![ToolDef { name: "read_tab", about: "x", params: json!({}) }] };
+        let turn = Turn { remind: String::new(), provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: vec![ToolDef { name: "read_tab", about: "x", params: json!({}) }] };
         let b = ollama_body(&turn, &[], &sh);
         assert_eq!((b["options"]["num_ctx"].as_u64(), b["tools"].as_array().map(Vec::len)), (Some(16384), Some(1)));
         let b = ollama_body(&turn, &[], &Shown { ctx: Some(8192), tools: Some(false), vision: None });
@@ -912,7 +928,7 @@ mod tests {
     fn tool_answers_go_together_for_anthropic() {
         let call = Call { id: "t1".into(), name: "a".into(), args: json!({}) };
         let call2 = Call { id: "t2".into(), name: "b".into(), args: json!({}) };
-        let turn = Turn { provider: Provider { api: Api::Anthropic, model: "m".into(), ..Default::default() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
+        let turn = Turn { remind: String::new(), provider: Provider { api: Api::Anthropic, model: "m".into(), ..Default::default() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
         let h = vec![Msg::user("q"), Msg { role: Role::Assistant, text: String::new(), calls: vec![call.clone(), call2.clone()], call_id: String::new(), name: String::new(), images: Vec::new(), docs: Vec::new() }, Msg::tool(&call, "1"), Msg::tool(&call2, "2")];
         let b = anthropic_body(&turn, &h);
         let msgs = b["messages"].as_array().unwrap();

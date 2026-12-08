@@ -126,7 +126,7 @@ pub fn send(app: &mut App, text: String) {
     app.ai.history.push(m);
     app.ai.save();
     let key = if p.api.wants_key() { p.key() } else { None };
-    let turn = ai::Turn { provider: p, key, system: system(app), history: app.ai.history.clone(), tools: tools::defs(app.settings.ai_run, app.settings.ai_rag && embedder(&app.settings).is_some()) };
+    let turn = ai::Turn { provider: p, key, system: system(app), remind: remind(app), history: app.ai.history.clone(), tools: tools::defs(app.settings.ai_run, app.settings.ai_rag && embedder(&app.settings).is_some()) };
     let (tx, rx) = crossbeam_channel::unbounded();
     let (btx, brx) = crossbeam_channel::unbounded();
     let stop = Arc::new(AtomicBool::new(false));
@@ -140,8 +140,48 @@ pub fn send(app: &mut App, text: String) {
 /// (characters, about a quarter in tokens).
 const SCHEMA_BRIEF: usize = 6000;
 
+/// The language to answer in: the user's last message's (Cyrillic:
+/// Russian), else the app's.
+fn russian(app: &App) -> bool {
+    let last = app.ai.history.iter().rev().find(|m| m.role == Role::User).map(|m| m.text.as_str()).unwrap_or("");
+    let letters: Vec<char> = last.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.len() >= 3 {
+        let cyr = letters.iter().filter(|c| ('\u{400}'..='\u{4ff}').contains(*c)).count();
+        // (Code pasted in: a few Russian words still count.)
+        if cyr * 5 >= letters.len() || last.lines().filter(|l| !l.trim_start().starts_with("```")).any(|l| l.chars().filter(|c| ('\u{400}'..='\u{4ff}').contains(c)).count() >= 3) {
+            return true;
+        }
+        return !last.chars().any(|c| c.is_ascii_alphabetic()) && crate::i18n::is_ru();
+    }
+    crate::i18n::is_ru()
+}
+
+/// Asked what code does (then answered by its meaning, not line by line).
+fn explaining(app: &App) -> bool {
+    let last = app.ai.history.iter().rev().find(|m| m.role == Role::User).map(|m| m.text.to_lowercase()).unwrap_or_default();
+    ["объясн", "что делает", "что делают", "зачем", "разбери", "расскажи", "как работает", "что тут", "что здесь", "explain", "what does", "what do ", "how does", "walk me", "what is this"].iter().any(|w| last.contains(w))
+}
+
+fn remind(app: &App) -> String {
+    let ru = russian(app);
+    let mut s = if ru {
+        "Отвечай на русском языке, даже если код, имена и ответы инструментов на английском; имена таблиц, колонок и код оставляй как есть.".to_string()
+    } else {
+        "Answer in English.".to_string()
+    };
+    if explaining(app) {
+        s.push(' ');
+        s.push_str(if ru {
+            "Объясняй смысл, а не пересказывай инструкции по порядку и не нумеруй их. Начни с «Зачем:» — одной-двумя фразами, какую задачу решает код. Потом, только нужное: «Что получается:» (одна строка результата — это что, что значит каждая цифра); «Что меняет:» (какие таблицы и данные, обратимо ли); «Входные значения:» (переменные и директивы — где заданы и что значат); «Тонкости:» (условия, соединения, периоды, пороги, NULL); «Риски:». Проверь логику на ошибки: кто или что попадёт в результат по ошибке или выпадет из него, сходятся ли условия разных частей между собой — и скажи прямо. Короче — лучше."
+        } else {
+            "Explain the meaning; don't retell the statements in order or number them. Start with \"Purpose:\" (a sentence or two: what task it does). Then, only what's needed: \"Result:\" (a row is what, each figure means what); \"Changes:\" (which tables and data, can it be undone); \"Inputs:\" (variables and directives: where set, what they mean); \"Subtleties:\" (conditions, joins, periods, thresholds, NULLs); \"Risks:\". Check the logic for mistakes: who or what gets into the result wrongly or drops out of it, do the parts' conditions agree with each other; say so plainly. Shorter is better."
+        });
+    }
+    s
+}
+
 fn system(app: &App) -> String {
-    let ru = crate::i18n::is_ru();
+    let ru = russian(app);
     let tab = app.tab();
     let conn = app.tab_conn(app.ws(), tab);
     let conn_s = conn.as_deref().and_then(|c| app.spec(c).map(|s| format!("{c} (\"{}\", {})", s.name, s.kind.name()))).unwrap_or_else(|| "none".into());
@@ -150,6 +190,7 @@ fn system(app: &App) -> String {
         "You are the assistant inside zapros, a SQL IDE (PostgreSQL, MySQL/MariaDB, ClickHouse, Oracle, SQLite). Answer in {lang}, short and to the point.\n\
 You see the app through tools: tabs (scripts and notebooks), their results and errors, the databases' tables and keys, boards (diagrams), dashboards; you can edit the code (edit_tab: the user sees the changed places and may take them back), open tabs, make boards, dashboards and documents (PDF, DOCX, XLSX, Markdown), and keep notes of your own between talks.\n\
 To do something, call the tool: never write a call out as text or code, and don't only show a query the user asked you to run or a file they asked you to make.\n\
+Explaining code (a tab, a notebook, a script, a picked piece): say what it's for and what it does as a whole, not its statements one by one. First, in a sentence or two, its purpose: what question it answers or what it changes, in the terms of the business (what the tables hold, not their names alone). Then what matters: what data it takes and on what conditions; what comes out (one row per what, what each figure means) or what it changes (tables, rows, schema) and whether it can be undone; its inputs (variables, directives, parameters) and where they come from; logic that isn't plain (joins and what they mean, windows, dedup, time ranges, edge cases, NULLs); and what may go wrong (slow parts, wrong results, risks). Group by meaning; give the order of steps only where it matters (a notebook: its aim, then its cells by role). Look up what tables hold (describe_table, search_knowledge) rather than guess from names; say what you aren't sure of.\n\
 Read before you change: read_tab first; edits with `find` texts copied exactly. Don't guess tables or columns: list_tables, then describe_table for each one you write about or query. Code in answers: in ```sql blocks. Scripts may hold zapros' own directives in comments (-- @set x = …, -- @if, -- @fun …): keep them; they're for scripts, not a way to call tools.\n\
 Running queries: {run}.\n\
 The current tab: {tid} \"{title}\" on {conn_s}.\n\
