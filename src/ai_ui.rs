@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText};
+use serde::{Deserialize, Serialize};
 
 use crate::ai::{self, tools, Api, Call, Ev, Msg, Provider, Role};
 use crate::app::App;
@@ -49,6 +50,34 @@ pub struct AiState {
     pub rag_at: Option<Instant>,
     /// Its window shown.
     pub rag_window: bool,
+    /// The talk shown (its id) and all of them, newest first.
+    pub chat_id: String,
+    pub chats: Vec<ChatMeta>,
+    /// The talks' list shown in place of the talk.
+    pub list_open: bool,
+    /// A talk being renamed (id, the name as typed); one asked to delete.
+    rename: Option<(String, String)>,
+    del_ask: Option<String>,
+}
+
+/// A talk as listed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatMeta {
+    pub id: String,
+    /// "" — named by its first message.
+    pub title: String,
+    /// Local "YYYY-MM-DD HH:MM".
+    pub updated: String,
+    pub count: usize,
+}
+
+/// The talks' list, kept apart from the talks.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Chats {
+    current: String,
+    list: Vec<ChatMeta>,
 }
 
 /// A turn going on.
@@ -61,17 +90,147 @@ struct Live {
     since: Instant,
 }
 
-fn chat_path() -> PathBuf {
+/// Where the one talk of before was kept (taken in as the first one).
+fn old_chat_path() -> PathBuf {
     crate::config::data_dir().join("ai").join("chat.json")
+}
+
+fn chats_path() -> PathBuf {
+    crate::config::data_dir().join("ai").join("chats.json")
+}
+
+fn chat_path(id: &str) -> PathBuf {
+    crate::config::data_dir().join("ai").join("chats").join(format!("{id}.json"))
+}
+
+fn now() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M").to_string()
+}
+
+/// A talk's name: as given, else its first message's first line.
+pub fn chat_title(m: &ChatMeta, history: Option<&[Msg]>) -> String {
+    if !m.title.trim().is_empty() {
+        return m.title.clone();
+    }
+    history
+        .and_then(|h| h.iter().find(|m| m.role == Role::User && !m.text.trim().is_empty()))
+        .map(|m| crate::app::head(m.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim(), 48))
+        .unwrap_or_else(|| t("Новый диалог", "A new talk").to_string())
 }
 
 impl AiState {
     pub fn load() -> AiState {
-        AiState { history: crate::config::load(&chat_path()), ..Default::default() }
+        let mut c: Chats = crate::config::load(&chats_path());
+        // (The one talk of before: the first of the list.)
+        if c.list.is_empty() {
+            let old: Vec<Msg> = crate::config::load(&old_chat_path());
+            if !old.is_empty() {
+                let id = crate::db::new_id();
+                let meta = ChatMeta { id: id.clone(), title: chat_title(&ChatMeta::default(), Some(&old)), updated: now(), count: old.len() };
+                if crate::config::save(&chat_path(&id), &old).is_ok() {
+                    c = Chats { current: id, list: vec![meta] };
+                    crate::config::save(&chats_path(), &c).ok();
+                    std::fs::remove_file(old_chat_path()).ok();
+                }
+            }
+        }
+        let history = if c.list.iter().any(|m| m.id == c.current) { crate::config::load(&chat_path(&c.current)) } else { Vec::new() };
+        let chat_id = if c.list.iter().any(|m| m.id == c.current) { c.current } else { crate::db::new_id() };
+        AiState { history, chat_id, chats: c.list, ..Default::default() }
     }
 
-    fn save(&self) {
-        crate::config::save(&chat_path(), &self.history).ok();
+    /// The talk shown written, and the list (it first, named if it wasn't).
+    fn save(&mut self) {
+        if self.chat_id.is_empty() {
+            self.chat_id = crate::db::new_id();
+        }
+        if self.history.is_empty() && !self.chats.iter().any(|m| m.id == self.chat_id) {
+            return;
+        }
+        crate::config::save(&chat_path(&self.chat_id), &self.history).ok();
+        let at = self.chats.iter().position(|m| m.id == self.chat_id);
+        let mut meta = at.map(|k| self.chats.remove(k)).unwrap_or_else(|| ChatMeta { id: self.chat_id.clone(), ..Default::default() });
+        if meta.count != self.history.len() {
+            meta.updated = now();
+        }
+        meta.count = self.history.len();
+        if meta.title.is_empty() && self.history.iter().any(|m| m.role == Role::User) {
+            meta.title = chat_title(&meta, Some(&self.history));
+        }
+        self.chats.insert(0, meta);
+        self.save_list();
+    }
+
+    fn save_list(&self) {
+        crate::config::save(&chats_path(), &Chats { current: self.chat_id.clone(), list: self.chats.clone() }).ok();
+    }
+
+    /// What's of the talk shown only (not kept with it) forgotten.
+    fn leave(&mut self) {
+        self.notes.clear();
+        self.files.clear();
+        self.seen.clear();
+        self.seen_new.clear();
+        self.streaming.clear();
+        // (An empty talk isn't kept.)
+        if self.history.is_empty() {
+            let id = self.chat_id.clone();
+            self.chats.retain(|m| m.id != id);
+            std::fs::remove_file(chat_path(&id)).ok();
+        }
+    }
+
+    /// A new, empty talk shown (the one shown kept).
+    pub fn new_chat(&mut self) {
+        if self.busy() {
+            return;
+        }
+        if self.history.is_empty() {
+            self.list_open = false;
+            self.focus = true;
+            return;
+        }
+        self.leave();
+        self.history.clear();
+        self.chat_id = crate::db::new_id();
+        self.list_open = false;
+        self.focus = true;
+        self.save_list();
+    }
+
+    /// Another talk shown.
+    pub fn open_chat(&mut self, id: &str) {
+        if self.busy() || id == self.chat_id {
+            self.list_open = false;
+            return;
+        }
+        self.leave();
+        self.history = crate::config::load(&chat_path(id));
+        self.chat_id = id.to_string();
+        self.list_open = false;
+        self.save_list();
+    }
+
+    /// A talk gone for good (the one shown: an empty one in its place).
+    pub fn delete_chat(&mut self, id: &str) {
+        if self.busy() && id == self.chat_id {
+            return;
+        }
+        std::fs::remove_file(chat_path(id)).ok();
+        self.chats.retain(|m| m.id != id);
+        if id == self.chat_id {
+            self.history.clear();
+            self.leave();
+            self.chat_id = crate::db::new_id();
+        }
+        self.save_list();
+    }
+
+    pub fn rename_chat(&mut self, id: &str, title: &str) {
+        if let Some(m) = self.chats.iter_mut().find(|m| m.id == id) {
+            m.title = title.trim().to_string();
+        }
+        self.save_list();
     }
 
     pub fn busy(&self) -> bool {
@@ -397,13 +556,17 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
             if crate::ui::close_cross(ui).on_hover_text(t("Скрыть панель", "Hide the panel")).clicked() {
                 app.ai.open = false;
             }
-            if ui.add_enabled(!app.ai.busy() && !app.ai.history.is_empty(), egui::Button::new("🗑").frame(false)).on_hover_text(t("Новый разговор (этот забудется)", "A new talk (this one's forgotten)")).clicked() {
-                app.ai.history.clear();
-                app.ai.notes.clear();
-                app.ai.files.clear();
-                app.ai.seen.clear();
-                app.ai.seen_new.clear();
-                app.ai.save();
+            let n = app.ai.chats.len();
+            let list_tip = format!("{} ({n})", t("Диалоги", "Talks"));
+            let r = ui.add(egui::Button::new(RichText::new("☰")).frame(false).selected(app.ai.list_open));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Диалоги"));
+            if r.on_hover_text(list_tip).clicked() {
+                app.ai.list_open = !app.ai.list_open;
+            }
+            let r = ui.add_enabled(!app.ai.busy(), egui::Button::new("➕").frame(false));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Новый диалог"));
+            if r.on_hover_text(t("Новый диалог (этот останется в списке ☰)", "A new talk (this one stays in the list ☰)")).on_disabled_hover_text(t("Модель ещё отвечает", "The model is still answering")).clicked() {
+                app.ai.new_chat();
             }
             if ui.add(egui::Button::new("⚙").frame(false)).on_hover_text(t("Настройки ИИ", "AI settings")).clicked() {
                 open_settings(app, ui.ctx());
@@ -439,6 +602,18 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new(t("⚠ Модели разрешено выполнять запросы", "⚠ The model may run queries")).small().color(crate::ui::RED));
     }
     ui.separator();
+    if app.ai.list_open {
+        chats_list(app, ui);
+        return;
+    }
+    // The talk's name over it (more than one kept).
+    if app.ai.chats.len() > 1 || app.ai.chats.iter().any(|m| m.id != app.ai.chat_id) {
+        let meta = app.ai.chats.iter().find(|m| m.id == app.ai.chat_id).cloned().unwrap_or_default();
+        let name = chat_title(&meta, Some(&app.ai.history));
+        if ui.add(egui::Label::new(RichText::new(format!("🗨 {name}")).small().weak()).truncate().sense(egui::Sense::click())).on_hover_text(t("Щелчок — список диалогов", "Click: the talks' list")).clicked() {
+            app.ai.list_open = true;
+        }
+    }
     // The input at the bottom; the talk above it.
     // (Taller by a row of the files put to the next message.)
     let input_h = 110.0 + if app.ai.attached.is_empty() { 0.0 } else { 30.0 };
@@ -1100,5 +1275,105 @@ fn rag_window(app: &mut App, ctx: &egui::Context) {
     }
     if st.left > 0 {
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+}
+
+/// The talks, newest first: one opened, renamed or deleted; a new one.
+fn chats_list(app: &mut App, ui: &mut egui::Ui) {
+    let busy = app.ai.busy();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t("Диалоги", "Talks")).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add_enabled(!busy, egui::Button::new(format!("➕ {}", t("Новый диалог", "New talk")))).clicked() {
+                app.ai.new_chat();
+            }
+        });
+    });
+    if busy {
+        ui.label(RichText::new(t("Пока модель отвечает, переключиться нельзя", "No switching while the model answers")).small().weak());
+    }
+    ui.add_space(4.0);
+    let mut list = app.ai.chats.clone();
+    // (The one shown, not kept yet — it's empty: at the top too.)
+    if !list.iter().any(|m| m.id == app.ai.chat_id) {
+        list.insert(0, ChatMeta { id: app.ai.chat_id.clone(), updated: now(), ..Default::default() });
+    }
+    let mut open: Option<String> = None;
+    let mut del: Option<String> = None;
+    let mut renamed: Option<(String, String)> = None;
+    egui::ScrollArea::vertical().id_salt("ai-chats").auto_shrink([false, false]).show(ui, |ui| {
+        for m in &list {
+            let current = m.id == app.ai.chat_id;
+            let title = chat_title(m, if current { Some(&app.ai.history) } else { None });
+            let fill = if current { ui.visuals().selection.bg_fill.gamma_multiply(0.35) } else { Color32::TRANSPARENT };
+            egui::Frame::NONE.fill(fill).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some((id, text)) = app.ai.rename.as_mut().filter(|(id, _)| *id == m.id) {
+                    let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+                    r.request_focus();
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) || r.lost_focus() {
+                        renamed = Some((id.clone(), text.clone()));
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        renamed = Some((String::new(), String::new()));
+                    }
+                    return;
+                }
+                if app.ai.del_ask.as_deref() == Some(&m.id) {
+                    ui.label(format!("{} «{}»?", t("Удалить диалог", "Delete the talk"), title));
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new(t("Удалить", "Delete")).color(crate::ui::RED)).clicked() {
+                            del = Some(m.id.clone());
+                        }
+                        if ui.button(t("Отмена", "Cancel")).clicked() {
+                            app.ai.del_ask = None;
+                        }
+                    });
+                    return;
+                }
+                let row = ui.horizontal(|ui| {
+                    let mut txt = RichText::new(&title);
+                    if current {
+                        txt = txt.strong();
+                    }
+                    let r = ui.add(egui::Label::new(txt).truncate().sense(egui::Sense::click()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!(busy && current), egui::Button::new("🗑").frame(false)).on_hover_text(t("Удалить диалог", "Delete the talk")).clicked() {
+                            app.ai.del_ask = Some(m.id.clone());
+                        }
+                        if ui.add(egui::Button::new("✏").frame(false)).on_hover_text(t("Переименовать", "Rename")).clicked() {
+                            app.ai.rename = Some((m.id.clone(), title.clone()));
+                        }
+                    });
+                    r
+                });
+                let meta = if m.count == 0 { t("пустой", "empty").to_string() } else { format!("{} · {} {}", m.updated, m.count, t("сообщ.", "msgs")) };
+                ui.label(RichText::new(meta).small().weak());
+                if row.inner.clicked() && !busy {
+                    open = Some(m.id.clone());
+                }
+                if row.inner.double_clicked() {
+                    app.ai.rename = Some((m.id.clone(), title.clone()));
+                }
+            });
+            ui.add_space(2.0);
+        }
+    });
+    if let Some((id, text)) = renamed {
+        if !id.is_empty() {
+            // (The shown one renamed before it was kept: kept now.)
+            if id == app.ai.chat_id && !app.ai.chats.iter().any(|m| m.id == id) {
+                app.ai.chats.insert(0, ChatMeta { id: id.clone(), updated: now(), ..Default::default() });
+            }
+            app.ai.rename_chat(&id, &text);
+        }
+        app.ai.rename = None;
+    }
+    if let Some(id) = del {
+        app.ai.delete_chat(&id);
+        app.ai.del_ask = None;
+    }
+    if let Some(id) = open {
+        app.ai.open_chat(&id);
     }
 }

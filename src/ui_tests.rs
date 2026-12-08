@@ -5967,3 +5967,64 @@ fn ai_english_answer_translated() {
     assert!(h.state().ai.history.last().unwrap().text.starts_with("This query returns"));
     assert_eq!(got.lock().unwrap().len(), 3);
 }
+
+/// Several talks: a new one beside the one before, each with its own
+/// history, listed, opened, renamed, deleted; kept on disk; the one talk of
+/// before taken in as the first.
+#[test]
+fn ai_several_talks() {
+    let (mut h, _g) = harness("ai-talks", "select 1;\n", false);
+    // The one talk of before.
+    let ai_dir = crate::config::data_dir().join("ai");
+    std::fs::create_dir_all(&ai_dir).unwrap();
+    std::fs::write(ai_dir.join("chat.json"), serde_json::to_string(&vec![crate::ai::Msg::user("Старый вопрос про индексы")]).unwrap()).unwrap();
+    h.state_mut().ai = crate::ai_ui::AiState::load();
+    assert!(!ai_dir.join("chat.json").exists(), "taken in");
+    assert_eq!(h.state().ai.chats.len(), 1);
+    assert_eq!(h.state().ai.history[0].text, "Старый вопрос про индексы");
+    let first = h.state().ai.chat_id.clone();
+    let reply = |s: &str| format!("{{\"message\":{{\"content\":\"{s}\"}},\"done\":true}}\n");
+    let (url, _got) = fake_model(vec![reply("Ответ про отчёт"), reply("Ответ про миграцию")]);
+    h.state_mut().settings.ai_providers = vec![crate::ai::Provider { id: "p".into(), name: "Local".into(), api: crate::ai::Api::Ollama, url, model: "test".into() }];
+    h.state_mut().settings.ai_provider = "p".into();
+    h.state_mut().ai.open = true;
+    h.run();
+    // A new talk: empty, the old one kept.
+    h.get_by_label("Новый диалог").click();
+    h.run();
+    assert!(h.state().ai.history.is_empty() && h.state().ai.chat_id != first);
+    crate::ai_ui::send(h.state_mut(), "Сделай отчёт по выручке".into());
+    ai_wait(&mut h);
+    // Again: one more.
+    h.get_by_label("Новый диалог").click();
+    h.run();
+    crate::ai_ui::send(h.state_mut(), "Напиши миграцию".into());
+    ai_wait(&mut h);
+    let third = h.state().ai.chat_id.clone();
+    // An empty new one isn't kept when left.
+    h.get_by_label("Новый диалог").click();
+    h.run();
+    h.get_by_label("Диалоги").click();
+    h.run();
+    shot(&mut h, "ai-talks");
+    assert!(h.query_by_label("Сделай отчёт по выручке").is_some() && h.query_by_label("Напиши миграцию").is_some() && h.query_by_label("Старый вопрос про индексы").is_some());
+    h.get_by_label("Старый вопрос про индексы").click();
+    h.run();
+    assert_eq!(h.state().ai.chat_id, first);
+    assert_eq!(h.state().ai.history.len(), 1);
+    assert_eq!(h.state().ai.chats.len(), 3, "the empty one not kept: {:?}", h.state().ai.chats);
+    // Renamed, then the third deleted.
+    h.state_mut().ai.rename_chat(&first, "Про индексы");
+    h.state_mut().ai.delete_chat(&third);
+    // On disk, as left.
+    let again = crate::ai_ui::AiState::load();
+    assert_eq!(again.chat_id, first);
+    assert_eq!(again.chats.len(), 2);
+    assert_eq!(again.chats.iter().find(|m| m.id == first).unwrap().title, "Про индексы");
+    assert!(again.chats.iter().any(|m| m.title == "Сделай отчёт по выручке" && m.count == 2));
+    assert!(!again.chats.iter().any(|m| m.id == third));
+    h.get_by_label("Диалоги").click();
+    h.run();
+    shot(&mut h, "ai-talks-list");
+    assert!(h.query_by_label("Про индексы").is_some() && h.query_by_label("Напиши миграцию").is_none());
+}
