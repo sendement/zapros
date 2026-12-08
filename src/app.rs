@@ -2585,7 +2585,7 @@ impl eframe::App for App {
 
 /// Touchpad scrolling (points, not lines) times `k`, but under Ctrl/Cmd.
 pub fn scale_touchpad(raw: &mut egui::RawInput, k: f32) {
-    let k = if k.is_finite() && k > 0.0 { k.clamp(0.5, 20.0) } else { crate::config::TOUCHPAD_SCROLL };
+    let k = if k.is_finite() && k > 0.0 { k.clamp(0.5, 16.0) } else { crate::config::TOUCHPAD_SCROLL };
     for e in &mut raw.events {
         if let egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers, .. } = e {
             if !modifiers.command {
