@@ -196,7 +196,44 @@ pub struct Turn {
     /// the language to answer in, as code and tools' answers in English
     /// turn small models to it.
     pub remind: String,
+    /// The answer's wanted in Russian: one that came in English (out of its
+    /// code) is translated by the same model.
+    pub russian: bool,
 }
+
+/// Prose of an answer: its code (blocks and `spans`) and links left out.
+fn prose(text: &str) -> String {
+    text.split("```").step_by(2).collect::<Vec<_>>().join("\n").split('`').step_by(2).collect::<Vec<_>>().join(" ")
+}
+
+/// An answer wanted in Russian that has English in its prose: a paragraph
+/// (or a line of a list) of English words without Russian, or mostly
+/// English all told.
+pub fn english_slip(text: &str) -> bool {
+    let p = prose(text);
+    let cyr = |c: char| ('\u{400}'..='\u{4ff}').contains(&c);
+    let letters = p.chars().filter(|c| c.is_alphabetic()).count();
+    let ru = p.chars().filter(|c| cyr(*c)).count();
+    // (Mostly English, and in sentences: not names alone.)
+    let small = p.split_whitespace().filter(|w| SMALL.contains(&w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str())).count();
+    if letters >= 40 && (ru as f32) < letters as f32 * 0.6 && small >= 3 {
+        return true;
+    }
+    p.lines().any(|l| {
+        if l.chars().any(cyr) {
+            return false;
+        }
+        // (A sentence, not names listed: English words, small ones among them.)
+        let words: Vec<String> = l.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic())).collect();
+        let small = words.iter().filter(|w| SMALL.contains(&w.as_str())).count();
+        words.len() >= 6 && small >= 2
+    })
+}
+
+/// English's small words (a sentence has them; a list of names doesn't).
+const SMALL: [&str; 24] = ["the", "and", "is", "of", "to", "in", "this", "that", "it", "for", "with", "from", "are", "will", "be", "by", "as", "on", "an", "or", "which", "if", "not", "then"];
+
+const TRANSLATE: &str = "Переведи этот ответ на русский язык целиком. Код в блоках ``` и в `обратных кавычках`, имена таблиц, колонок, функций, файлов и команды оставь как есть, разметку Markdown сохрани. Если часть уже по-русски — оставь её. Выведи только перевод, без пояснений.";
 
 /// The history as sent: the user's last message with the reminder after it.
 fn reminded(history: &[Msg], remind: &str) -> Vec<Msg> {
@@ -252,6 +289,15 @@ pub fn start(turn: Turn, tx: Sender<Ev>, back: Receiver<Vec<Msg>>, stop: Arc<Ato
                         } else {
                             said.text = clean;
                         }
+                    }
+                }
+                // (In English though wanted in Russian: translated.)
+                if said.calls.is_empty() && turn.russian && english_slip(&said.text) && !stop.load(Ordering::Relaxed) {
+                    tx.send(Ev::Again).ok();
+                    let t = Turn { provider: turn.provider.clone(), key: turn.key.clone(), system: TRANSLATE.into(), history: Vec::new(), tools: Vec::new(), remind: String::new(), russian: false };
+                    match ask(&t, &[Msg::user(said.text.clone())], &tx, &stop, &ctx) {
+                        Ok(m) if !m.text.trim().is_empty() => said.text = m.text,
+                        _ => {}
                     }
                 }
                 let calls = !said.calls.is_empty();
@@ -818,6 +864,18 @@ fn anthropic_body(turn: &Turn, history: &[Msg]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn english_in_russian_answers() {
+        use super::english_slip;
+        assert!(!english_slip("Зачем: скрипт считает выручку по месяцам из `orders`."));
+        assert!(!english_slip("Вот исправление:\n```sql\nselect customer_id, sum(total) from orders group by customer_id order by 2 desc;\n-- this is the total of the orders for each customer\n```\nТеперь всё сходится."));
+        assert!(!english_slip("Колонки:\nid name email phone created total\nВсё верно."));
+        assert!(!english_slip("Таблица orders содержит customer_id и total, а customers — name."));
+        assert!(english_slip("This script creates a temporary table of active customers and then selects the ones who left."));
+        assert!(english_slip("Зачем: снимок удержания клиентов.\n\nThe delete at the end removes old rows from big_orders, and it is not reversible.\n\nРиски: удаление."));
+        assert!(!english_slip("Ок"));
+    }
+
     use super::*;
 
     #[test]
@@ -865,7 +923,7 @@ mod tests {
         let img = Image { name: "a.png".into(), mime: "image/png".into(), data: "QUJD".into() };
         let mut m = Msg::user("что тут?");
         m.images.push(img);
-        let turn = Turn { remind: String::new(), provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
+        let turn = Turn { remind: String::new(), russian: false, provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
         let h = vec![m];
         let b = ollama_body(&turn, &h, &Shown { vision: Some(true), ..Default::default() });
         assert_eq!(b["messages"][1]["images"][0], "QUJD");
@@ -889,7 +947,7 @@ mod tests {
         let j = json!({"model_info": {"qwen2.context_length": 32768, "qwen2.block_count": 28}, "capabilities": ["completion", "tools"]});
         let sh = shown(&j);
         assert_eq!(sh, Shown { ctx: Some(32768), tools: Some(true), vision: Some(false) });
-        let turn = Turn { remind: String::new(), provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: vec![ToolDef { name: "read_tab", about: "x", params: json!({}) }] };
+        let turn = Turn { remind: String::new(), russian: false, provider: Provider { id: "o".into(), name: "o".into(), api: Api::Ollama, url: String::new(), model: "m".into() }, key: None, system: "s".into(), history: Vec::new(), tools: vec![ToolDef { name: "read_tab", about: "x", params: json!({}) }] };
         let b = ollama_body(&turn, &[], &sh);
         assert_eq!((b["options"]["num_ctx"].as_u64(), b["tools"].as_array().map(Vec::len)), (Some(16384), Some(1)));
         let b = ollama_body(&turn, &[], &Shown { ctx: Some(8192), tools: Some(false), vision: None });
@@ -928,7 +986,7 @@ mod tests {
     fn tool_answers_go_together_for_anthropic() {
         let call = Call { id: "t1".into(), name: "a".into(), args: json!({}) };
         let call2 = Call { id: "t2".into(), name: "b".into(), args: json!({}) };
-        let turn = Turn { remind: String::new(), provider: Provider { api: Api::Anthropic, model: "m".into(), ..Default::default() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
+        let turn = Turn { remind: String::new(), russian: false, provider: Provider { api: Api::Anthropic, model: "m".into(), ..Default::default() }, key: None, system: "s".into(), history: Vec::new(), tools: Vec::new() };
         let h = vec![Msg::user("q"), Msg { role: Role::Assistant, text: String::new(), calls: vec![call.clone(), call2.clone()], call_id: String::new(), name: String::new(), images: Vec::new(), docs: Vec::new() }, Msg::tool(&call, "1"), Msg::tool(&call2, "2")];
         let b = anthropic_body(&turn, &h);
         let msgs = b["messages"].as_array().unwrap();

@@ -5940,3 +5940,30 @@ delete from big_orders where created < date('&m' || '-01', '-12 month');\n";
     std::fs::remove_dir_all(&docs).ok();
     assert!(total_ru / 2.0 > 0.8, "{total_ru}");
 }
+
+/// Asked in Russian, answered in English: translated by a second ask, the
+/// code kept; asked in English, left as it is.
+#[test]
+fn ai_english_answer_translated() {
+    let (mut h, _g) = harness("ai-lang", "select 1;\n", false);
+    let en = "{\"message\":{\"content\":\"This query returns the number one. It is used to check that the connection works.\\n```sql\\nselect 1;\\n```\"},\"done\":true}\n";
+    let ru = "{\"message\":{\"content\":\"Этот запрос возвращает единицу. Им проверяют, что подключение работает.\\n```sql\\nselect 1;\\n```\"},\"done\":true}\n";
+    let (url, got) = fake_model(vec![en.into(), ru.into(), en.into()]);
+    h.state_mut().settings.ai_providers = vec![crate::ai::Provider { id: "p".into(), name: "Local".into(), api: crate::ai::Api::Ollama, url, model: "test".into() }];
+    h.state_mut().settings.ai_provider = "p".into();
+    crate::ai_ui::send(h.state_mut(), "Что делает этот запрос?".into());
+    ai_wait(&mut h);
+    let last = h.state().ai.history.last().unwrap().text.clone();
+    assert!(last.starts_with("Этот запрос возвращает единицу") && last.contains("```sql\nselect 1;\n```"), "{last}");
+    {
+        let g = got.lock().unwrap();
+        assert_eq!(g.len(), 2);
+        assert!(g[1].contains("Переведи этот ответ") && g[1].contains("This query returns") && !g[1].contains("\"tools\""), "{}", g[1]);
+    }
+    // In English: as it is.
+    h.state_mut().ai.history.clear();
+    crate::ai_ui::send(h.state_mut(), "What does this query do?".into());
+    ai_wait(&mut h);
+    assert!(h.state().ai.history.last().unwrap().text.starts_with("This query returns"));
+    assert_eq!(got.lock().unwrap().len(), 3);
+}

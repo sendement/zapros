@@ -126,7 +126,7 @@ pub fn send(app: &mut App, text: String) {
     app.ai.history.push(m);
     app.ai.save();
     let key = if p.api.wants_key() { p.key() } else { None };
-    let turn = ai::Turn { provider: p, key, system: system(app), remind: remind(app), history: app.ai.history.clone(), tools: tools::defs(app.settings.ai_run, app.settings.ai_rag && embedder(&app.settings).is_some()) };
+    let turn = ai::Turn { provider: p, key, system: system(app), remind: remind(app), russian: russian(app), history: app.ai.history.clone(), tools: tools::defs(app.settings.ai_run, app.settings.ai_rag && embedder(&app.settings).is_some()) };
     let (tx, rx) = crossbeam_channel::unbounded();
     let (btx, brx) = crossbeam_channel::unbounded();
     let stop = Arc::new(AtomicBool::new(false));
