@@ -2461,6 +2461,12 @@ pub fn fmt_took(d: Duration) -> String {
 }
 
 impl eframe::App for App {
+    /// A touchpad's scrolling sped up (the wheel's lines stay as they are;
+    /// with Ctrl it's zooming, left alone too).
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        scale_touchpad(raw, self.settings.touchpad_scroll);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // At most ~120 frames a second when they come back to back (a
         // caret, a running query's clock): without vsync nothing else holds them.
@@ -2574,5 +2580,33 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tree();
         self.sync.leave(&mut self.session);
+    }
+}
+
+/// Touchpad scrolling (points, not lines) times `k`, but under Ctrl/Cmd.
+pub fn scale_touchpad(raw: &mut egui::RawInput, k: f32) {
+    let k = if k.is_finite() && k > 0.0 { k.clamp(0.5, 20.0) } else { crate::config::TOUCHPAD_SCROLL };
+    for e in &mut raw.events {
+        if let egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers, .. } = e {
+            if !modifiers.command {
+                *delta *= k;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod touchpad_tests {
+    #[test]
+    fn touchpad_scroll_sped_up_wheel_and_zoom_not() {
+        let ev = |unit, command| egui::Event::MouseWheel { unit, delta: egui::vec2(0.0, -4.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers { command, ctrl: command, ..Default::default() } };
+        let mut raw = egui::RawInput { events: vec![ev(egui::MouseWheelUnit::Point, false), ev(egui::MouseWheelUnit::Line, false), ev(egui::MouseWheelUnit::Point, true)], ..Default::default() };
+        super::scale_touchpad(&mut raw, 3.0);
+        let d: Vec<f32> = raw.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).collect();
+        assert_eq!(d, [-12.0, -4.0, -4.0]);
+        // (A broken setting: the default.)
+        let mut raw = egui::RawInput { events: vec![ev(egui::MouseWheelUnit::Point, false)], ..Default::default() };
+        super::scale_touchpad(&mut raw, f32::NAN);
+        assert!(matches!(raw.events[0], egui::Event::MouseWheel { delta, .. } if delta.y == -4.0 * crate::config::TOUCHPAD_SCROLL));
     }
 }

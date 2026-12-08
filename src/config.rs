@@ -14,6 +14,9 @@ pub fn config_dir() -> PathBuf {
     std::env::var_os("ZAPROS_CONFIG").map(PathBuf::from).unwrap_or_else(|| dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("zapros"))
 }
 
+/// The touchpad's scrolling by default (times what it gives).
+pub const TOUCHPAD_SCROLL: f32 = 3.0;
+
 pub fn data_dir() -> PathBuf {
     std::env::var_os("ZAPROS_DATA").map(PathBuf::from).unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("zapros"))
 }
@@ -253,6 +256,9 @@ pub struct Settings {
     pub ai_rag_off: Vec<String>,
     /// The script tabs' ✕: always there, or only under the pointer.
     pub close_always: bool,
+    /// A touchpad's scrolling (given in points, not wheel lines) times so
+    /// much: as it comes it's a few points a move.
+    pub touchpad_scroll: f32,
     /// A colour scheme's id ("" — the standard look, by `theme`).
     pub scheme: String,
     /// The backdrop (round the sheet) as a gradient.
@@ -339,6 +345,7 @@ impl Default for Settings {
             inlay_union: true,
             inlay_params: true,
             close_always: false,
+            touchpad_scroll: TOUCHPAD_SCROLL,
             scheme: String::new(),
             backdrop: crate::themes::Backdrop::default(),
             icons: "lucide".into(),

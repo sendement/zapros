@@ -1482,6 +1482,14 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                     }
                 });
                 ui.horizontal(|ui| {
+                    ui.label(t("Прокрутка тачпадом", "Touchpad scrolling"));
+                    ui.add(egui::Slider::new(&mut s.touchpad_scroll, 1.0..=8.0).step_by(0.5).suffix("×"))
+                        .on_hover_text(t("Во сколько раз быстрее, чем тачпад сообщает сам (колесо мыши не меняется)", "How many times faster than the touchpad itself gives (the mouse wheel stays as it is)"));
+                    if (s.touchpad_scroll - crate::config::TOUCHPAD_SCROLL).abs() > 0.01 && ui.small_button(t("как было", "default")).clicked() {
+                        s.touchpad_scroll = crate::config::TOUCHPAD_SCROLL;
+                    }
+                });
+                ui.horizontal(|ui| {
                     ui.label(t("Крестик закрытия вкладки", "Tab's close button"));
                     ui.radio_value(&mut s.close_always, true, t("всегда", "always"));
                     ui.radio_value(&mut s.close_always, false, t("при наведении", "on hover"));
