@@ -190,7 +190,7 @@ fn mysql() {
     assert!(e.message.starts_with("ERROR 1064"), "{}", e.message);
     assert_eq!(e.at, sql.find(" an ").map(|i| i + 1), "{e:?}");
     let e = s.run_limit("select * from ordrs", 10, &mut |_| {}).unwrap_err();
-    let (pl, r) = crate::db::errors::understand(&e.message, e.at, "select * from ordrs", &rels, crate::sql::Dialect::MySql);
+    let (pl, r) = crate::db::errors::understand(&e.message, e.at, "select * from ordrs", &rels, &[], crate::sql::Dialect::MySql);
     assert!(pl.text.contains("ordrs") && pl.meant.contains(&"orders".to_string()), "{pl:?}");
     assert_eq!(r, Some(14..19));
     let e = s.run_limit("insert into customers (id, name) values (1, 'x')", 10, &mut |_| {}).unwrap_err();
@@ -610,7 +610,7 @@ fn names_in_context_on_real_servers() {
         ];
         for (q, sentence, under) in list {
             let f = s.run_limit(q, 10, &mut |_| {}).unwrap_err();
-            let (p, r) = understand(&f.message, f.at, q, &rels, *d);
+            let (p, r) = understand(&f.message, f.at, q, &rels, &[], *d);
             eprintln!("{kind:?} {q}\n  {}\n  {}\n  {:?} → {:?}", f.message.lines().next().unwrap_or(""), p.sentence(), p.hint, r.clone().map(|r| &q[r]));
             assert_eq!(p.sentence(), *sentence, "{kind:?} {q}: {}", f.message);
             assert_eq!(r.map(|r| &q[r]), Some(*under), "{kind:?} {q}: {}", f.message);
@@ -1329,5 +1329,144 @@ fn keys_from_real_servers() {
         let k = open(&sp, &pw).unwrap().keys().unwrap();
         eprintln!("clickhouse: {:?}", k.iter().take(4).collect::<Vec<_>>());
         assert!(k.iter().all(|c| !c.is_fk() && !c.cols.is_empty()), "{k:?}");
+    }
+}
+
+/// Errors made plain with what the code and the schema say, on real
+/// servers (each made to happen); one not made plain passed on as it is.
+#[test]
+fn plain_hints_on_real_servers() {
+    use crate::db::errors::understand;
+    use crate::sql::Dialect;
+    crate::i18n::set_ru(true);
+    let dir = std::env::temp_dir().join(format!("zapros-hints-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lite = Spec { kind: Kind::Sqlite, database: dir.join("h.db").to_string_lossy().into_owned(), ..Default::default() };
+    // (setup, [(statement, words the hint (or, "=" first, the whole text) must hold)])
+    type Case<'a> = (&'a str, &'a [&'a str]);
+    // (… and the statements putting it all away after: other tests see
+    // the same schemas.)
+    let away: [(Kind, &[&str]); 4] = [
+        (Kind::Postgres, &["drop table if exists zh_c, zh_p, zh_d"]),
+        (Kind::Oracle, &["begin for t in (select table_name from user_tables where table_name in ('ZH_C', 'ZH_P', 'ZH_D')) loop execute immediate 'drop table ' || t.table_name || ' cascade constraints'; end loop; for s in (select sequence_name from user_sequences where sequence_name = 'ZH_S') loop execute immediate 'drop sequence zh_s'; end loop; end;"]),
+        (Kind::MySql, &["set foreign_key_checks = 0", "drop table if exists zh_c, zh_p, zh_d", "set foreign_key_checks = 1"]),
+        (Kind::ClickHouse, &["drop table if exists zh_d", "drop table if exists zh_e"]),
+    ];
+    let all: Vec<(Option<(Spec, String)>, Dialect, Vec<&str>, Vec<Case>)> = vec![
+        (
+            spec("ZAPROS_TEST_PG", Kind::Postgres),
+            Dialect::Postgres,
+            vec!["drop table if exists zh_c, zh_p, zh_d", "create table zh_p(id int primary key)", "create table zh_c(id int primary key, p_id int constraint zh_c_fk references zh_p(id), name text not null, code varchar(3))", "create table zh_d(a int, b int, c int)"],
+            vec![
+                ("select a, b, count(*) from zh_d group by a", &["Не в GROUP BY", "b"]),
+                ("select id from zh_c c join zh_p p on p.id = c.p_id", &["«c» (zh_c)", "«p» (zh_p)"]),
+                ("insert into zh_d (a, b) select 1, 2, 3", &["В списке колонок 2", "значений 3"]),
+                ("insert into zh_c (id, p_id) values (1, null)", &["«name» нет в списке INSERT"]),
+                ("insert into zh_c (id, name, code) values (2, 'x', 'abcd')", &["вмещает 3"]),
+                ("create table zh_d(x int)", &["IF NOT EXISTS"]),
+                ("set statement_timeout = 'abc'", &["=22023"]),
+            ],
+        ),
+        (
+            spec("ZAPROS_TEST_ORA", Kind::Oracle),
+            Dialect::Oracle,
+            vec![
+                "begin for t in (select table_name from user_tables where table_name in ('ZH_C', 'ZH_P', 'ZH_D')) loop execute immediate 'drop table ' || t.table_name || ' cascade constraints'; end loop; end;",
+                "create table zh_p(id number primary key)",
+                "create table zh_c(id number primary key, p_id number, name varchar2(10) not null, code varchar2(3), constraint zh_c_fk foreign key (p_id) references zh_p(id))",
+                "create table zh_d(a number, b number, c number)",
+            ],
+            vec![
+                ("select a, b, count(*) from zh_d group by a", &["Не в GROUP BY", "b"]),
+                ("select id from zh_c c join zh_p p on p.id = c.p_id", &["«c» (zh_c)", "«p» (zh_p)"]),
+                ("insert into zh_d select 1, 2 from dual", &["3", "2", "Не хватает: C"]),
+                ("insert into zh_c (id, p_id, name) values (1, 99, 'x')", &["ZH_C.P_ID → ZH_P.ID", "нет строки"]),
+                ("insert into zh_c (id, p_id) values (2, null)", &["«NAME» нет в списке INSERT"]),
+                ("insert into zh_c (id, name, code) values (3, 'x', 'abcd')", &["Длина значения 4", "вмещает 3"]),
+                ("create table zh_d(x number)", &["CREATE OR REPLACE"]),
+                ("create sequence zh_s increment by 0", &["=ORA-04002"]),
+            ],
+        ),
+        (
+            spec("ZAPROS_TEST_MY", Kind::MySql),
+            Dialect::MySql,
+            vec!["set foreign_key_checks = 0", "drop table if exists zh_c, zh_p, zh_d", "set foreign_key_checks = 1", "create table zh_p(id int primary key)", "create table zh_c(id int primary key, p_id int, name varchar(10) not null, code varchar(3), constraint zh_c_fk foreign key (p_id) references zh_p(id))", "create table zh_d(a int, b int, c int)", "set session sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES'"],
+            vec![
+                ("select a, b, count(*) from zh_d group by a", &["Не в GROUP BY", "b"]),
+                ("select id from zh_c c join zh_p p on p.id = c.p_id", &["«c» (zh_c)", "«p» (zh_p)"]),
+                ("insert into zh_d select 1, 2", &["3", "2", "Не хватает: c"]),
+                ("insert into zh_c (id, p_id) values (1, null)", &["«name» нет в списке INSERT"]),
+                ("create table zh_d(x int)", &["IF NOT EXISTS"]),
+            ],
+        ),
+        (
+            spec("ZAPROS_TEST_CH", Kind::ClickHouse),
+            Dialect::ClickHouse,
+            vec!["drop table if exists zh_d", "drop table if exists zh_e", "create table zh_d(a UInt32, b UInt32, c UInt32) engine = Memory", "create table zh_e(a UInt32, name String) engine = Memory"],
+            vec![
+                ("select a, name, count() from zh_e group by a", &["name"]),
+                ("insert into zh_d select 1, 2", &["3", "2", "Не хватает: c"]),
+            ],
+        ),
+        (
+            Some((lite, String::new())),
+            Dialect::Sqlite,
+            vec!["pragma foreign_keys = on", "create table zh_p(id integer primary key)", "create table zh_c(id integer primary key, p_id int references zh_p(id), name text not null)", "create table zh_d(a int, b int, c int)"],
+            vec![
+                ("select id from zh_c c join zh_p p on p.id = c.p_id", &["«c» (zh_c)", "«p» (zh_p)"]),
+                ("insert into zh_d values (1, 2)", &["3", "2"]),
+                ("insert into zh_c (id, p_id, name) values (1, 99, 'x')", &["zh_c.p_id → zh_p.id"]),
+                ("insert into zh_c (id, p_id) values (2, null)", &["«name» нет в списке INSERT"]),
+                ("create table zh_d(x int)", &["IF NOT EXISTS"]),
+            ],
+        ),
+    ];
+    for (sp, d, setup, cases) in all {
+        let Some((sp, pw)) = sp else { continue };
+        let kind = sp.kind;
+        let mut s = open(&sp, &pw).unwrap();
+        for q in &setup {
+            s.run_limit(q, 10, &mut |_| {}).unwrap_or_else(|e| panic!("{kind:?} {q}: {e:?}"));
+        }
+        let rels = s.relations(&[]).unwrap();
+        let keys = s.keys().unwrap_or_default();
+        let clean = |s: &mut Box<dyn Session>| {
+            for (k, qs) in &away {
+                if *k == kind {
+                    for q in qs.iter() {
+                        let _ = s.run_limit(q, 10, &mut |_| {});
+                    }
+                }
+            }
+        };
+        let mut failed = None;
+        for (q, want) in &cases {
+            let f = match s.run_limit(q, 10, &mut |_| {}) {
+                Err(f) => f,
+                Ok(o) => {
+                    failed = Some(format!("{kind:?} {q}: no error ({o:?})"));
+                    break;
+                }
+            };
+            let (p, _) = understand(&f.message, f.at, q, &rels, &keys, d);
+            for w in want.iter() {
+                let ok = match w.strip_prefix('=') {
+                    // Not made plain: the server's own first line.
+                    Some(start) => !p.known && p.text.contains(start) && p.hint.is_none(),
+                    None => p.known && p.hint.as_deref().is_some_and(|h| h.contains(w)),
+                };
+                if !ok {
+                    failed = Some(format!("{kind:?} {q}: wanted «{w}» in {p:?}\n{}", f.message));
+                }
+            }
+            if failed.is_some() {
+                break;
+            }
+        }
+        clean(&mut s);
+        if let Some(f) = failed {
+            panic!("{f}");
+        }
+        eprintln!("plain hints: {kind:?}, {} cases", cases.len());
     }
 }

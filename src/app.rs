@@ -1978,6 +1978,7 @@ impl App {
                 What::Result { run, index: _, at, sql, outcome, took } => {
                     let dialect = self.dialect_of(Some(&ev.conn));
                     let rels = self.live.get(&ev.conn).map(|l| l.rels.clone()).unwrap_or_default();
+                    let keys = self.live.get(&ev.conn).map(|l| l.keys.clone()).unwrap_or_default();
                     let ddl = matches!(sql::first_word(&sql).to_ascii_uppercase().as_str(), "CREATE" | "DROP" | "ALTER" | "RENAME" | "TRUNCATE" | "COMMENT");
                     if let Some(rt) = self.runs.get(&run).and_then(|t| self.rt.get_mut(t)) {
                         let ms = fmt_took(took);
@@ -2013,7 +2014,7 @@ impl App {
                             }
                             Err(f) => {
                                 // In plain words, the name it's about underlined.
-                                let (plain, place) = crate::db::errors::understand(&f.message, f.at, &sql, &rels, dialect);
+                                let (plain, place) = crate::db::errors::understand(&f.message, f.at, &sql, &rels, &keys, dialect);
                                 let place = place.map(|r| at + r.start..at + r.end);
                                 let tip = match &plain.hint {
                                     Some(h) => format!("{}\n{h}", plain.sentence()),

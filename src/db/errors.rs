@@ -38,6 +38,8 @@ pub struct Plain {
     pub unknown: bool,
     /// The statement ends too early.
     pub at_end: bool,
+    /// One of the errors made plain (else the server's text as it is).
+    pub known: bool,
     /// A cluster's server it came from (a shard, a replica): "ch-2:9000".
     pub host: Option<String>,
     /// A table each shard was to JOIN by itself (no GLOBAL) and lacks: its
@@ -80,6 +82,14 @@ pub fn explain(raw: &str, d: Dialect) -> Plain {
         }
     });
     let mut p = p.unwrap_or_else(|| Plain { text: first_line(raw), ..Default::default() });
+    // Not one made plain: the server's own words, as they are (no guess).
+    if !p.known {
+        p.text = first_line(raw);
+        p.hint = None;
+        p.name = None;
+        p.meant.clear();
+        return p;
+    }
     if p.text.is_empty() {
         p.text = first_line(raw);
     }
@@ -120,6 +130,12 @@ fn msg(ru: &str, en: &str, name: &str) -> String {
     t_owned(ru, en).replace("{}", name)
 }
 
+/// The sentence without its name (the server named none).
+fn bare(ru: &str, en: &str) -> String {
+    let s = t_owned(ru, en).replace(" «{}»", "").replace("«{}» ", "").replace("«{}»", "");
+    s.trim_end_matches(':').trim().to_string()
+}
+
 fn t_owned(ru: &str, en: &str) -> String {
     if crate::i18n::is_ru() { ru.to_string() } else { en.to_string() }
 }
@@ -143,6 +159,8 @@ fn pg(raw: &str) -> Option<Plain> {
         if let Some(n) = n {
             p.text = msg(ru, en, &n);
             p.name = Some((n, thing));
+        } else {
+            p.text = bare(ru, en);
         }
     };
     match code {
@@ -164,6 +182,11 @@ fn pg(raw: &str) -> Option<Plain> {
                 p.hint = Some(t("Может понадобиться приведение типа (x::int)", "A cast (x::int) may be needed").into());
             }
         }
+        // (In the server's language: "INSERT has more target columns than
+        // expressions", "INSERT содержит больше целевых столбцов, чем выражений".)
+        "42601" if head.starts_with("INSERT ") && (head.contains(" more ") || head.contains(" больше ")) => {
+            p.text = if head.contains("more target columns") || head.contains("больше целевых") { t("Значений меньше, чем колонок, в которые их вставляют", "Fewer values than the columns they go into").into() } else { t("Значений больше, чем колонок, в которые их вставляют", "More values than the columns they go into").into() };
+        }
         "42601" => {
             if let Some(n) = q {
                 named(&mut p, "Синтаксическая ошибка у «{}»", "Syntax error at «{}»", Thing::Other, Some(n));
@@ -177,6 +200,9 @@ fn pg(raw: &str) -> Option<Plain> {
         "42702" => {
             named(&mut p, "Неоднозначное поле «{}»: оно есть в нескольких таблицах", "Ambiguous column «{}»: more than one table has it", Thing::Column, q);
             p.hint = Some(t("Укажите таблицу: t.поле", "Say which table: t.column").into());
+        }
+        "42803" if head.contains("not allowed in") || head.contains("нельзя применять") => {
+            p.text = t("Агрегатная функция здесь не к месту", "An aggregate function doesn't belong here").into();
         }
         "42803" => {
             let n = q.map(|n| last_part(&n));
@@ -235,6 +261,7 @@ fn pg(raw: &str) -> Option<Plain> {
         "28P01" | "28000" => p.text = t("Неверный логин или пароль", "Wrong user name or password").into(),
         _ => {}
     }
+    p.known = !p.text.is_empty();
     if p.text.is_empty() {
         p.text = head.to_string();
         if p.hint.is_none() {
@@ -268,6 +295,8 @@ fn ora(raw: &str) -> Option<Plain> {
         if let Some(n) = n {
             p.text = msg(ru, en, &n);
             p.name = Some((n, thing));
+        } else {
+            p.text = bare(ru, en);
         }
     };
     match code {
@@ -307,7 +336,12 @@ fn ora(raw: &str) -> Option<Plain> {
         }
         "ORA-00979" => p.text = t("Выражение не входит в GROUP BY", "The expression isn't in GROUP BY").into(),
         "ORA-00918" => {
-            p.text = t("Неоднозначное поле: оно есть в нескольких таблицах", "Ambiguous column: more than one table has it").into();
+            // 23ai: "ID: column ambiguously specified - appears in …"
+            let n = head.split_once(": ").map(|(a, _)| a.trim().replace('"', "")).filter(|a| !a.is_empty() && !a.contains(' '));
+            match n {
+                Some(n) => named(&mut p, "Неоднозначное поле «{}»: оно есть в нескольких таблицах", "Ambiguous column «{}»: more than one table has it", Thing::Column, Some(n)),
+                None => p.text = t("Неоднозначное поле: оно есть в нескольких таблицах", "Ambiguous column: more than one table has it").into(),
+            }
             p.hint = Some(t("Укажите таблицу: t.поле", "Say which table: t.column").into());
         }
         "ORA-01722" => {
@@ -332,7 +366,11 @@ fn ora(raw: &str) -> Option<Plain> {
         }
         "ORA-12899" => {
             let col = head.split_whitespace().find(|w| w.contains('"')).map(|w| last_part(&w.replace('"', "")));
-            let size = head.split('(').nth(1).map(|r| r.trim_end_matches(')').to_string());
+            // "(actual: 30, maximum: 20)"
+            let size = head.split('(').nth(1).map(|r| r.trim_end_matches(')').to_string()).map(|r| {
+                let n: Vec<&str> = r.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).collect();
+                if n.len() == 2 { format!("{} {}, {} {}", t("Длина значения", "The value's length is"), n[0], t("а поле вмещает", "the column holds"), n[1]) } else { r }
+            });
             match col {
                 Some(c) => named(&mut p, "Значение слишком длинное для поля «{}»", "The value is too long for column «{}»", Thing::Column, Some(c)),
                 None => p.text = t("Значение слишком длинное для поля", "The value is too long for the column").into(),
@@ -374,6 +412,7 @@ fn ora(raw: &str) -> Option<Plain> {
         }
         _ => {}
     }
+    p.known = !p.text.is_empty();
     if p.text.is_empty() {
         p.text = head.to_string();
     }
@@ -562,6 +601,8 @@ fn ch(raw: &str) -> Option<Plain> {
         if let Some(n) = n {
             p.text = msg(ru, en, &n);
             p.name = Some((n, thing));
+        } else {
+            p.text = bare(ru, en);
         }
     };
     match name {
@@ -606,6 +647,7 @@ fn ch(raw: &str) -> Option<Plain> {
                 }
             }
         }
+        "NUMBER_OF_COLUMNS_DOESNT_MATCH" => p.text = t("Число значений не совпадает с числом колонок", "The number of values doesn't match the columns").into(),
         "NOT_AN_AGGREGATE" => {
             named(&mut p, "Поле «{}» не в GROUP BY и не внутри агрегатной функции", "Column «{}» isn't in GROUP BY or inside an aggregate", Thing::Column, q.map(|n| last_part(&n)));
             p.hint = Some(t("Добавьте его в GROUP BY или оберните: any(…), max(…), count()", "Add it to GROUP BY or wrap it: any(…), max(…), count()").into());
@@ -735,6 +777,7 @@ fn ch(raw: &str) -> Option<Plain> {
         }
         _ => {}
     }
+    p.known = !p.text.is_empty();
     if p.text.is_empty() {
         p.text = s.to_string();
     }
@@ -758,6 +801,8 @@ fn lite(raw: &str) -> Option<Plain> {
         if let Some(n) = n {
             p.text = msg(ru, en, &n);
             p.name = Some((n, thing));
+        } else {
+            p.text = bare(ru, en);
         }
     };
     if let Some(n) = after("no such column:") {
@@ -800,7 +845,11 @@ fn lite(raw: &str) -> Option<Plain> {
         p.text = t("База только для чтения", "The database is read-only").into();
     } else if head.contains("datatype mismatch") {
         p.text = t("Не тот тип данных", "Data type mismatch").into();
-    } else {
+    } else if let Some((v, c)) = lite_counts(head) {
+        p.text = if v < c { t("Значений меньше, чем колонок, в которые их вставляют", "Fewer values than the columns they go into").into() } else { t("Значений больше, чем колонок, в которые их вставляют", "More values than the columns they go into").into() };
+    }
+    p.known = !p.text.is_empty();
+    if p.text.is_empty() {
         p.text = head.to_string();
     }
     Some(p)
@@ -809,6 +858,19 @@ fn lite(raw: &str) -> Option<Plain> {
 // --------------------------------------------------------------------- MySQL
 
 /// The text quoted after `pre` ("for column 'x'" → x).
+/// SQLite's "table t has 9 columns but 8 values were supplied" and "8
+/// values for 9 columns": (values, columns).
+fn lite_counts(head: &str) -> Option<(usize, usize)> {
+    let nums: Vec<usize> = head.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect();
+    if head.contains("values were supplied") && nums.len() >= 2 {
+        return Some((nums[1], nums[0]));
+    }
+    if head.contains(" values for ") && head.ends_with(" columns") && nums.len() >= 2 {
+        return Some((nums[0], nums[1]));
+    }
+    None
+}
+
 fn quoted_after(s: &str, pre: &str) -> Option<String> {
     let i = s.find(pre)? + pre.len();
     let rest = s[i..].trim_start();
@@ -829,6 +891,8 @@ fn my(raw: &str) -> Option<Plain> {
         if let Some(n) = n {
             p.text = msg(ru, en, &n);
             p.name = Some((n, thing));
+        } else {
+            p.text = bare(ru, en);
         }
     };
     let hint = |p: &mut Plain, ru: &str, en: &str| p.hint = Some(t_owned(ru, en));
@@ -951,8 +1015,9 @@ fn my(raw: &str) -> Option<Plain> {
             hint(&mut p, "(SELECT …) AS x", "(SELECT …) AS x");
         }
         1153 => p.text = t_owned("Пакет больше max_allowed_packet", "The packet is bigger than max_allowed_packet"),
-        _ => p.text = head.to_string(),
+        _ => {}
     }
+    p.known = !p.text.is_empty();
     if p.text.is_empty() {
         p.text = head.to_string();
     }
@@ -1162,9 +1227,13 @@ fn distance(a: &str, b: &str) -> usize {
 /// said, then — for a name it doesn't know — what the code around the
 /// name says it is (an alias before a dot, a call, a table after FROM)
 /// and what was meant.
-pub fn understand(raw: &str, at: Option<usize>, sql: &str, rels: &[super::Relation], d: Dialect) -> (Plain, Option<Range<usize>>) {
+pub fn understand(raw: &str, at: Option<usize>, sql: &str, rels: &[super::Relation], keys: &[super::Constraint], d: Dialect) -> (Plain, Option<Range<usize>>) {
     let mut p = explain(raw, d);
     let mut r = place(sql, at, &p, d);
+    // Not one made plain: as the server said it, nothing guessed.
+    if !p.known {
+        return (p, r);
+    }
     // The same name more than once (a UNION's sides, subqueries): where the
     // tables it's seen with lack it, not where they have it.
     if p.unknown && !rels.is_empty() {
@@ -1188,6 +1257,49 @@ pub fn understand(raw: &str, at: Option<usize>, sql: &str, rels: &[super::Relati
             r = r.or(Some(at));
         }
     }
+    let code = p.code.clone().unwrap_or_default();
+    let has = |c: &[&str]| c.iter().any(|x| code == *x || code.ends_with(&format!(" {x}")));
+    let low = raw.to_lowercase();
+    // Not in GROUP BY: which of the list's columns aren't.
+    if has(&["ORA-00979", "ORA-00937", "42803", "ERROR 1055", "NOT_AN_AGGREGATE"]) {
+        if let Some(h) = group_by_missing(sql, r.as_ref().map(|r| r.start), d) {
+            p.hint = Some(h);
+        }
+    }
+    // Ambiguous: which of the query's tables have it.
+    if has(&["ORA-00918", "42702", "ERROR 1052", "AMBIGUOUS_IDENTIFIER", "AMBIGUOUS_COLUMN_NAME"]) || low.contains("ambiguous column name") {
+        let name = p.name.as_ref().map(|n| last_part(&n.0)).or_else(|| r.as_ref().and_then(|r| sql.get(r.clone())).map(|x| last_part(&x.replace('"', ""))));
+        if let Some(n) = name {
+            if let Some(h) = ambiguous_where(sql, &n, r.as_ref().map_or(0, |r| r.start), rels, d) {
+                p.hint = Some(h);
+            }
+        }
+    }
+    // Keys: which columns, referring where.
+    if let Some(h) = keys_said(&p, raw, sql, keys, d) {
+        p.hint = Some(h);
+    }
+    // An empty value for a NOT NULL column an INSERT doesn't list.
+    if has(&["ORA-01400", "23502", "ERROR 1364", "ERROR 1048"]) || low.contains("not null constraint failed") {
+        if let Some((n, _)) = &p.name {
+            if let Some(h) = not_listed(sql, &last_part(n), d) {
+                p.hint = Some(h);
+            }
+        }
+    }
+    // Already there: the way round it here.
+    if p.hint.is_none() && (has(&["ORA-00955", "42P07", "ERROR 1050", "TABLE_ALREADY_EXISTS"]) || low.contains("already exists") && d == Dialect::Sqlite) {
+        p.hint = Some(match d {
+            Dialect::Oracle => t("Возьмите другое имя или сначала DROP; представления и код — CREATE OR REPLACE", "Take another name or DROP it first; views and code: CREATE OR REPLACE").into(),
+            _ => t("Напишите CREATE … IF NOT EXISTS или сначала DROP", "Write CREATE … IF NOT EXISTS, or DROP it first").into(),
+        });
+    }
+    // A value too long: how long the column is.
+    if has(&["22001"]) && p.hint.is_none() {
+        if let Some(n) = raw.split('(').nth(1).and_then(|x| x.split(')').next()).filter(|x| x.chars().all(|c| c.is_ascii_digit())) {
+            p.hint = Some(format!("{} {n} {}", t("Поле вмещает", "The column holds"), t("символов", "characters")));
+        }
+    }
     // A clause word put for another (ON for WHERE…): said, the one at the
     // error's place (or the only one) first.
     if !p.unknown {
@@ -1203,10 +1315,158 @@ pub fn understand(raw: &str, at: Option<usize>, sql: &str, rels: &[super::Relati
     (p, r)
 }
 
+/// Aggregate functions' names (lower case; ClickHouse's start so too).
+const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max", "listagg", "string_agg", "array_agg", "group_concat", "stddev", "variance", "var_", "median", "any", "uniq", "grouparray", "groupuniqarray", "json_agg", "jsonb_agg", "json_object_agg", "bool_and", "bool_or", "every", "argmin", "argmax", "quantile", "corr", "covar", "percentile", "mode", "xmlagg", "collect", "bit_and", "bit_or", "bit_xor", "first_value", "last_value", "topk"];
+
+/// A SELECT's list and GROUP BY (as token ranges), for the SELECT at `at`
+/// (else the first with a GROUP BY): the list's items not grouped nor
+/// aggregated, said.
+fn group_by_missing(sql: &str, at: Option<usize>, d: Dialect) -> Option<String> {
+    let toks: Vec<Tok> = lex::lex(sql, d).into_iter().filter(|t| !t.trivia()).collect();
+    let up = |k: usize| toks.get(k).map(|t| t.text(sql).to_ascii_uppercase()).unwrap_or_default();
+    // Depth of each token.
+    let mut depth = vec![0i32; toks.len()];
+    let mut dd = 0;
+    for (k, t) in toks.iter().enumerate() {
+        if t.kind == Tk::Close {
+            dd -= 1;
+        }
+        depth[k] = dd;
+        if t.kind == Tk::Open {
+            dd += 1;
+        }
+    }
+    struct Sel {
+        items: Vec<(usize, usize)>,
+        group: Vec<(usize, usize)>,
+        span: (usize, usize),
+    }
+    let mut sels = Vec::new();
+    for k in 0..toks.len() {
+        if up(k) != "SELECT" {
+            continue;
+        }
+        let dz = depth[k];
+        // Its end: the bracket closing it, or the text's end.
+        let end = (k + 1..toks.len()).find(|&j| depth[j] < dz || (depth[j] == dz && j > k && matches!(up(j).as_str(), "UNION" | "INTERSECT" | "EXCEPT" | "MINUS"))).unwrap_or(toks.len());
+        let at_kw = |w: &str| (k + 1..end).find(|&j| depth[j] == dz && up(j) == w);
+        let from = at_kw("FROM").unwrap_or(end);
+        let cut = |a: usize, b: usize| -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            let mut s0 = a;
+            for j in a..b {
+                if depth[j] == dz && toks[j].kind == Tk::Comma {
+                    out.push((s0, j));
+                    s0 = j + 1;
+                }
+            }
+            if s0 < b {
+                out.push((s0, b));
+            }
+            out
+        };
+        let mut a = k + 1;
+        if matches!(up(a).as_str(), "DISTINCT" | "ALL" | "UNIQUE") {
+            a += 1;
+        }
+        let items = cut(a, from);
+        let group = match at_kw("GROUP") {
+            Some(g) if up(g + 1) == "BY" => {
+                let stop = (g + 2..end).find(|&j| depth[j] == dz && matches!(up(j).as_str(), "HAVING" | "ORDER" | "LIMIT" | "WINDOW" | "QUALIFY" | "FETCH" | "OFFSET" | "SETTINGS" | "FORMAT")).unwrap_or(end);
+                cut(g + 2, stop)
+            }
+            _ => Vec::new(),
+        };
+        sels.push(Sel { items, group, span: (toks[k].start, toks.get(end.saturating_sub(1)).map_or(sql.len(), |t| t.end)) });
+    }
+    let text = |a: usize, b: usize| -> String { toks[a..b].iter().map(|t| t.text(sql).to_lowercase()).collect::<Vec<_>>().join(" ") };
+    let sel = at
+        .and_then(|p| sels.iter().filter(|s| s.span.0 <= p && p <= s.span.1).min_by_key(|s| s.span.1 - s.span.0))
+        .or_else(|| sels.iter().find(|s| !s.group.is_empty()))
+        .or(sels.first())?;
+    let grouped: Vec<String> = sel.group.iter().map(|&(a, b)| text(a, b)).collect();
+    let mut missing = Vec::new();
+    for (n, &(a, b)) in sel.items.iter().enumerate() {
+        // Without its alias.
+        let mut e = b;
+        if b >= a + 2 && matches!(toks[b - 1].kind, Tk::Word | Tk::Quoted) {
+            if up(b - 2) == "AS" {
+                e = b - 2;
+            } else if matches!(toks[b - 2].kind, Tk::Word | Tk::Quoted | Tk::Close | Tk::Number | Tk::Str) {
+                e = b - 1;
+            }
+        }
+        let alias = (e < b).then(|| toks[b - 1].text(sql).to_lowercase());
+        let agg = (a..e).any(|j| matches!(toks[j].kind, Tk::Word | Tk::Keyword) && toks.get(j + 1).is_some_and(|t| t.kind == Tk::Open) && AGGREGATES.iter().any(|g| toks[j].text(sql).to_lowercase().starts_with(g)));
+        let window = (a..e).any(|j| up(j) == "OVER");
+        let constant = (a..e).all(|j| matches!(toks[j].kind, Tk::Number | Tk::Str | Tk::Op | Tk::Open | Tk::Close | Tk::Param)) || (e == a + 1 && toks[a].text(sql) == "*");
+        let expr = text(a, e);
+        let pos = (n + 1).to_string();
+        let in_group = grouped.iter().any(|g| *g == expr || Some(g) == alias.as_ref() || *g == pos);
+        if !agg && !window && !constant && !in_group {
+            missing.push(sql[toks[a].start..toks[e - 1].end].to_string());
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} {} — {}",
+        t("Не в GROUP BY и не внутри агрегата:", "Neither in GROUP BY nor inside an aggregate:"),
+        missing.join(", "),
+        t("добавьте их в GROUP BY или оберните: max(…), count(…)", "add them to GROUP BY or wrap them: max(…), count(…)")
+    ))
+}
+
+/// Which of the query's tables (at `at`) have column `name`.
+fn ambiguous_where(sql: &str, name: &str, at: usize, rels: &[super::Relation], d: Dialect) -> Option<String> {
+    let srcs = crate::sql::follow::sources_at(sql, d, at);
+    let with: Vec<&(String, String)> = srcs.iter().filter(|(_, tb)| cols_of(rels, tb).is_some_and(|c| c.iter().any(|x| eq(x, name)))).collect();
+    if with.len() < 2 {
+        return None;
+    }
+    let own: Vec<(String, String)> = with.iter().map(|x| (*x).clone()).collect();
+    Some(format!("«{name}» {} {} — {} {}.{name}", t("есть в", "is in"), listed(&own), t("напишите, например,", "write, say,"), own[0].0))
+}
+
+/// A key broken: which columns, referring where (from the schema's keys).
+fn keys_said(p: &Plain, raw: &str, sql: &str, keys: &[super::Constraint], d: Dialect) -> Option<String> {
+    let code = p.code.as_deref().unwrap_or("");
+    // Oracle names it: "(SCHEMA.NAME)".
+    let named = || raw.split('(').nth(1).and_then(|r| r.split(')').next()).map(|n| last_part(n)).and_then(|n| keys.iter().find(|k| eq(&k.name, &n)));
+    let fk = |k: &super::Constraint| format!("{}.{} → {}.{}", k.table, k.cols.join(", "), k.ref_table, k.ref_cols.join(", "));
+    match code {
+        "ORA-02291" => named().filter(|k| !k.ref_table.is_empty()).map(|k| format!("{} {} — {} {} {}", t("Связь", "The key"), fk(k), t("в", "in"), k.ref_table, t("нет строки с таким значением", "there's no row with that value"))),
+        "ORA-02292" => named().filter(|k| !k.ref_table.is_empty()).map(|k| format!("{} {} — {}", t("Связь", "The key"), fk(k), t("удалите сначала ссылающиеся строки (или ON DELETE CASCADE)", "delete the rows referring to it first (or ON DELETE CASCADE)"))),
+        "ORA-00001" => named().map(|k| format!("{} {} ({})", t("Ключ", "The key"), k.name, k.cols.join(", "))),
+        _ if raw.contains("FOREIGN KEY constraint failed") => {
+            // SQLite names none: the changed table's keys.
+            let toks: Vec<Tok> = lex::lex(sql, d).into_iter().filter(|t| !t.trivia()).collect();
+            let up = |k: usize| toks.get(k).map(|t| t.text(sql).to_ascii_uppercase()).unwrap_or_default();
+            let k = (0..toks.len()).find(|&k| matches!(up(k).as_str(), "INTO" | "UPDATE" | "FROM") )?;
+            let table = toks.get(k + 1)?.text(sql).trim_matches('"').to_string();
+            let fks: Vec<String> = keys.iter().filter(|c| !c.ref_table.is_empty() && (eq(&c.table, &table) || eq(&c.ref_table, &table))).map(|c| fk(c)).collect();
+            (!fks.is_empty()).then(|| format!("{} {}", t("Связи:", "Keys:"), fks.join("; ")))
+        }
+        _ => None,
+    }
+}
+
+/// An INSERT's column list without `col`: said.
+fn not_listed(sql: &str, col: &str, d: Dialect) -> Option<String> {
+    let toks: Vec<Tok> = lex::lex(sql, d).into_iter().filter(|t| !t.trivia()).collect();
+    let up = |k: usize| toks.get(k).map(|t| t.text(sql).to_ascii_uppercase()).unwrap_or_default();
+    let ins = (0..toks.len()).find(|&k| up(k) == "INSERT")?;
+    let open = (ins..toks.len().min(ins + 8)).find(|&k| toks[k].kind == Tk::Open && !matches!(up(k + 1).as_str(), "SELECT" | "WITH"))?;
+    let close = (open..toks.len()).find(|&k| toks[k].kind == Tk::Close)?;
+    let listed: Vec<String> = toks[open + 1..close].iter().filter(|t| matches!(t.kind, Tk::Word | Tk::Quoted | Tk::Keyword)).map(|t| crate::sql::unquote(t.text(sql)).to_string()).collect();
+    (!listed.iter().any(|x| eq(x, col))).then(|| format!("{} «{col}» {}", t("Колонки", "Column"), t("нет в списке INSERT, а значения по умолчанию у неё нет — добавьте её со значением", "isn't in the INSERT's list and has no default: add it with a value")))
+}
+
 /// The error is an INSERT's values not matching its columns.
 fn counts_mismatch(p: &Plain, raw: &str) -> bool {
     let low = raw.to_lowercase();
-    matches!(p.code.as_deref(), Some("ORA-00947" | "ORA-00913" | "ERROR 1136")) || low.contains("insert has more target columns than expressions") || low.contains("insert has more expressions than target columns") || low.contains("column count doesn't match value count")
+    matches!(p.code.as_deref(), Some("ORA-00947" | "ORA-00913" | "ERROR 1136")) || p.code.as_deref().is_some_and(|c| c.ends_with("NUMBER_OF_COLUMNS_DOESNT_MATCH")) || p.code.as_deref() == Some("42601") && (low.contains("insert has more") || low.contains("insert содержит больше")) || low.contains("column count doesn't match value count") || lite_counts(&low).is_some()
 }
 
 /// An INSERT's columns against its values: "the table has 9 columns, the
@@ -1364,13 +1624,15 @@ fn insert_counts(sql: &str, rels: &[super::Relation], d: Dialect) -> Option<(Str
     let mut h = if listed {
         format!("{whose} {n}, {} {v}", t("а значений", "values:"))
     } else {
-        format!("{whose} {target} {n} {}, {} {v} {}", t("колонок", "columns"), t("а запрос даёт", "the query gives"), t("значений", "values"))
+        format!("{whose} {target} {} {n}, {} {v}", t("колонок", "columns:"), t("а значений в запросе", "values in the query:"))
     };
     if v < n {
         // Which aren't given (by name, where the values are named).
         let got: Vec<String> = values.iter().map(|x| x.to_lowercase()).collect();
-        let missing: Vec<&String> = target_cols.iter().filter(|c| !got.contains(&c.to_lowercase())).collect();
-        if !missing.is_empty() && missing.len() <= n - v + 2 && values.iter().any(|x| !x.is_empty()) {
+        let named_any = target_cols.iter().any(|c| got.contains(&c.to_lowercase()));
+        // (Named alike: by name; else in order, the last ones left.)
+        let missing: Vec<&String> = if named_any { target_cols.iter().filter(|c| !got.contains(&c.to_lowercase())).collect() } else { target_cols[v..].iter().collect() };
+        if !missing.is_empty() && missing.len() <= n - v + 2 {
             h += &format!(". {} {}", t("Не хватает:", "Missing:"), missing.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "));
         }
         h += &format!(". {}", t("Добавьте значения или перечислите колонки: INSERT INTO t (кол1, кол2, …) SELECT …", "Add the values, or list the columns: INSERT INTO t (col1, col2, …) SELECT …"));
@@ -1636,17 +1898,17 @@ mod tests {
         };
         let rels = vec![table];
         let sql = "INSERT INTO nasikov.details\n  SELECT /*+ PARALLEL(4)*/ *\n    FROM (\n      SELECT bc.main_clnt_id clnt_id, bc.subs_id, bc.amount, bc.start_time, rp.name_e, bc.rtpl_id, ch.brnc_id, ch.ctyp_id\n        FROM calls bc JOIN rp ON 1 = 1\n      UNION ALL\n      SELECT c.clnt_id, c.subs_id, c.amount, c.navi_date, rp.name_e, sh.rtpl_id, ch.brnc_id, ch.ctyp_id FROM charges c\n    )";
-        let (p, r) = super::understand("ORA-00947: not enough values", None, sql, &rels, crate::sql::Dialect::Oracle);
+        let (p, r) = super::understand("ORA-00947: not enough values", None, sql, &rels, &[], crate::sql::Dialect::Oracle);
         assert!(p.text.starts_with("Значений меньше") || p.text.starts_with("Fewer values"), "{}", p.text);
         let h = p.hint.unwrap();
-        assert!(h.contains("9") && h.contains("8") && h.contains("MNTH_ID") && !h.contains("CLNT_ID,"), "{h}");
+        assert!(h.contains("9") && h.contains("8") && h.contains("Не хватает: MNTH_ID.") || h.contains("Missing: MNTH_ID."), "{h}");
         assert_eq!(&sql[r.unwrap()], "nasikov.details");
         // Its own column list, too many values.
-        let (p, _) = super::understand("ORA-00913: too many values", None, "insert into details (mnth_id, clnt_id) values (1, 2, 3)", &rels, crate::sql::Dialect::Oracle);
+        let (p, _) = super::understand("ORA-00913: too many values", None, "insert into details (mnth_id, clnt_id) values (1, 2, 3)", &rels, &[], crate::sql::Dialect::Oracle);
         let h = p.hint.unwrap();
         assert!(h.contains("2") && h.contains("3"), "{h}");
         // PostgreSQL's words, a table's "*".
-        let (p, _) = super::understand("ERROR: INSERT has more target columns than expressions", None, "insert into details select * from (select 1 a, 2 b) x", &rels, crate::sql::Dialect::Postgres);
+        let (p, _) = super::understand("42601: INSERT has more target columns than expressions", None, "insert into details select * from (select 1 a, 2 b) x", &rels, &[], crate::sql::Dialect::Postgres);
         assert!(p.hint.is_some_and(|h| h.contains("9") && h.contains("2")));
         // Counts alike (another error): nothing said.
         assert!(super::insert_counts("insert into details (mnth_id) values (1)", &rels, crate::sql::Dialect::Oracle).is_none());
@@ -1667,14 +1929,14 @@ mod tests {
         // A shard without the local table: said with the shard, the
         // Distributed table in the statement underlined.
         let sql = "select count() from orders o where o.total > 1";
-        let (p, r) = understand("Code: 60. DB::Exception: Received from ch-2:9000. DB::Exception: Table default.orders_local does not exist. (UNKNOWN_TABLE)", None, sql, &[], d);
+        let (p, r) = understand("Code: 60. DB::Exception: Received from ch-2:9000. DB::Exception: Table default.orders_local does not exist. (UNKNOWN_TABLE)", None, sql, &[], &[], d);
         assert_eq!(p.host.as_deref(), Some("ch-2:9000"));
         assert!(p.text.starts_with("No table «default.orders_local»") && p.text.contains("ch-2:9000"), "{p:?}");
         assert!(p.hint.as_deref().is_some_and(|h| h.contains("ON CLUSTER")), "{p:?}");
         assert_eq!(at(sql, r).as_deref(), Some("orders"));
         // A column one shard lacks.
         let sql = "select id, discount from orders";
-        let (p, r) = understand("Code: 47. DB::Exception: Received from ch-3:9000. DB::Exception: Missing columns: 'discount' while processing query: 'SELECT id, discount FROM default.orders_local', required columns: 'id' 'discount'. (UNKNOWN_IDENTIFIER)", None, sql, &[], d);
+        let (p, r) = understand("Code: 47. DB::Exception: Received from ch-3:9000. DB::Exception: Missing columns: 'discount' while processing query: 'SELECT id, discount FROM default.orders_local', required columns: 'id' 'discount'. (UNKNOWN_IDENTIFIER)", None, sql, &[], &[], d);
         assert!(p.text.contains("discount") && p.text.contains("ch-3:9000") && p.hint.as_deref().is_some_and(|h| h.contains("ADD COLUMN")), "{p:?}");
         assert!(!p.unknown);
         assert_eq!(at(sql, r).as_deref(), Some("discount"));
@@ -1683,7 +1945,7 @@ mod tests {
         assert!(p.text.starts_with("Table «default.t» already exists") && p.host.as_deref() == Some("ch-2:9000") && p.hint.as_deref().is_some_and(|h| h.contains("IF NOT EXISTS")), "{p:?}");
         // A shard without the table, as a server says it.
         let sql = "select * from remote('ch-2:9000', default, orders_local)";
-        let (p, r) = understand("Code: 519. DB::NetException: All attempts to get table structure failed. Log: \n\nCode: 279. DB::NetException: All connection tries failed. Log: \n\nThere is no table `default`.`orders_local` on server: ch-2:9000\n\n. (ALL_CONNECTION_TRIES_FAILED) (version 26.10.3.7 (official build))\n\n. (NO_REMOTE_SHARD_AVAILABLE) (version 26.10.3.7 (official build))", None, sql, &[], d);
+        let (p, r) = understand("Code: 519. DB::NetException: All attempts to get table structure failed. Log: \n\nCode: 279. DB::NetException: All connection tries failed. Log: \n\nThere is no table `default`.`orders_local` on server: ch-2:9000\n\n. (ALL_CONNECTION_TRIES_FAILED) (version 26.10.3.7 (official build))\n\n. (NO_REMOTE_SHARD_AVAILABLE) (version 26.10.3.7 (official build))", None, sql, &[], &[], d);
         assert!(p.text == "No table «default.orders_local» (on server ch-2:9000)" && p.hint.as_deref().is_some_and(|h| h.contains("ON CLUSTER")), "{p:?}");
         assert_eq!(at(sql, r).as_deref(), Some("orders_local"));
         // Not let in on a shard.
@@ -1697,11 +1959,11 @@ mod tests {
         assert!(p.text == "No cluster «prod»" && p.hint.as_deref().is_some_and(|h| h.contains("system.clusters")), "{p:?}");
         // A distributed IN without GLOBAL: that IN underlined.
         let sql = "select * from events where a global in (select 1) and user_id in (select id from users_dist)";
-        let (p, r) = understand("Code: 288. DB::Exception: Double-distributed IN/JOIN subqueries is denied (distributed_product_mode = 'deny'). You may rewrite query to use local tables in subqueries, or use GLOBAL keyword, or set distributed_product_mode to suitable value. (DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED)", None, sql, &[], d);
+        let (p, r) = understand("Code: 288. DB::Exception: Double-distributed IN/JOIN subqueries is denied (distributed_product_mode = 'deny'). You may rewrite query to use local tables in subqueries, or use GLOBAL keyword, or set distributed_product_mode to suitable value. (DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED)", None, sql, &[], &[], d);
         assert!(p.hint.as_deref().is_some_and(|h| h.contains("GLOBAL IN")), "{p:?}");
         assert_eq!(r, Some(sql.rfind(" in ").unwrap() + 1..sql.rfind(" in ").unwrap() + 3));
         let sql = "select * from events e left any join users_dist u on u.id = e.uid";
-        let (_, r) = understand("Code: 288. DB::Exception: Double-distributed IN/JOIN subqueries is denied. (DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED)", None, sql, &[], d);
+        let (_, r) = understand("Code: 288. DB::Exception: Double-distributed IN/JOIN subqueries is denied. (DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED)", None, sql, &[], &[], d);
         assert_eq!(at(sql, r).as_deref(), Some("left any join"));
         // Replicas, Keeper, macros.
         assert!(explain("Code: 242. DB::Exception: Table is in readonly mode (replica path: /clickhouse/tables/01/t/replicas/r1). (TABLE_IS_READ_ONLY)", d).hint.is_some_and(|h| h.contains("RESTART REPLICA")));
@@ -1715,11 +1977,11 @@ mod tests {
         let d = Dialect::ClickHouse;
         // A column: not the table of that name, not its qualifier.
         let sql = "select g.id from price join goods g on g.price_id = price.id where price > 1";
-        let (_, r) = understand("Code: 47. DB::Exception: Unknown expression identifier `price` in scope … (UNKNOWN_IDENTIFIER)", None, sql, &[], d);
+        let (_, r) = understand("Code: 47. DB::Exception: Unknown expression identifier `price` in scope … (UNKNOWN_IDENTIFIER)", None, sql, &[], &[], d);
         assert_eq!(r.map(|r| r.start), Some(sql.rfind("price").unwrap()));
         // A table: where tables go.
         let sql = "select users.id, users from users";
-        let (_, r) = understand("Code: 60. DB::Exception: Unknown table expression identifier 'users' in scope … (UNKNOWN_TABLE)", None, sql, &[], d);
+        let (_, r) = understand("Code: 60. DB::Exception: Unknown table expression identifier 'users' in scope … (UNKNOWN_TABLE)", None, sql, &[], &[], d);
         assert_eq!(r.map(|r| r.start), Some(sql.rfind("users").unwrap()));
     }
 
@@ -1727,14 +1989,14 @@ mod tests {
     fn slips_said() {
         crate::i18n::set_ru(false);
         let sql = "select a, count(*) from t where count(*) > 1 group by a";
-        let (p, r) = understand("42803: aggregate functions are not allowed in WHERE", Some(32), sql, &[], Dialect::Postgres);
+        let (p, r) = understand("42803: aggregate functions are not allowed in WHERE", Some(32), sql, &[], &[], Dialect::Postgres);
         assert!(p.hint.as_deref().is_some_and(|h| h.contains("HAVING")), "{p:?}");
         assert_eq!(r.map(|r| &sql[r]), Some("count"));
         let sql = "select * from orders on total > 1";
-        let (p, _) = understand("42601: syntax error at or near \"on\"", Some(21), sql, &[], Dialect::Postgres);
+        let (p, _) = understand("42601: syntax error at or near \"on\"", Some(21), sql, &[], &[], Dialect::Postgres);
         assert!(p.hint.as_deref().is_some_and(|h| h.contains("WHERE")), "{p:?}");
         let sql = "select case when x = 1 then 'a' else 'b' and as k from dual";
-        let (p, _) = understand("ORA-00905: missing keyword", None, sql, &[], Dialect::Oracle);
+        let (p, _) = understand("ORA-00905: missing keyword", None, sql, &[], &[], Dialect::Oracle);
         assert!(p.hint.as_deref().is_some_and(|h| h.contains("END")), "{p:?}");
     }
 
@@ -1807,7 +2069,7 @@ mod tests {
         crate::i18n::set_ru(true);
         let sql = "select totl from orders";
         let rels = rels();
-        let (p, at) = understand("no such column: totl in select totl from orders at offset 7", Some(7), sql, &rels, Dialect::Sqlite);
+        let (p, at) = understand("no such column: totl in select totl from orders at offset 7", Some(7), sql, &rels, &[], Dialect::Sqlite);
         assert_eq!(p.sentence(), "Нет такого поля «totl» — может быть, «total»?");
         assert_eq!(at, Some(r(sql, "totl")));
         let p = explain("no such column: totl in select totl from orders at offset 7", Dialect::Sqlite);
@@ -1835,28 +2097,28 @@ mod tests {
         };
         let sql = "select t.id, t.total from orders t\nunion all\nselect t.id, t.total from customers t";
         let at = sql.rfind("t.total").unwrap();
-        let (p, r) = understand("42703: column t.total does not exist", Some(at), sql, &rels, Dialect::Postgres);
+        let (p, r) = understand("42703: column t.total does not exist", Some(at), sql, &rels, &[], Dialect::Postgres);
         assert_eq!(p.sentence(), "У таблицы «customers» (t) нет поля «total»");
         assert_eq!(r, Some(second(sql, "total")));
         // No place given: the first «total» would be the upper one.
         let sql = "select o.id, o.note from orders o union all select o.id, o.note from customers o";
-        let (p, r) = understand("no such column: o.note", None, sql, &rels, Dialect::Sqlite);
+        let (p, r) = understand("no such column: o.note", None, sql, &rels, &[], Dialect::Sqlite);
         assert_eq!(p.sentence(), "У таблицы «customers» (o) нет поля «note»");
         assert_eq!(r, Some(second(sql, "note")));
         // MySQL points at the first name it finds.
         let sql = "select id, total from orders union all select id, total from customers";
-        let (p, r) = understand("ERROR 1054 (42S22): Unknown column 'total' in 'field list'", Some(11), sql, &rels, Dialect::MySql);
+        let (p, r) = understand("ERROR 1054 (42S22): Unknown column 'total' in 'field list'", Some(11), sql, &rels, &[], Dialect::MySql);
         assert_eq!(p.sentence(), "Нет такого поля «total»");
         assert_eq!(p.hint.as_deref(), Some("Такое поле есть у таблицы «orders» — но она в другой части запроса (UNION, подзапрос)"));
         assert_eq!(r, Some(second(sql, "total")));
         // A subquery's table isn't seen outside it.
         let sql = "select x.amount from (select p.amount from payments p) x join orders o on o.id = x.amount where o.amount > 1";
-        let (p, r) = understand("42703: column o.amount does not exist", Some(sql.rfind("o.amount").unwrap()), sql, &rels, Dialect::Postgres);
+        let (p, r) = understand("42703: column o.amount does not exist", Some(sql.rfind("o.amount").unwrap()), sql, &rels, &[], Dialect::Postgres);
         assert_eq!(p.text, "У таблицы «orders» (o) нет поля «amount»");
         assert_eq!(r, Some(second(sql, "amount")));
         // Both sides fine where the server says: left as it is.
         let sql = "select id from orders union select id from customers";
-        let (_, r) = understand("ERROR 1054 (42S22): Unknown column 'id' in 'field list'", Some(7), sql, &rels, Dialect::MySql);
+        let (_, r) = understand("ERROR 1054 (42S22): Unknown column 'id' in 'field list'", Some(7), sql, &rels, &[], Dialect::MySql);
         assert_eq!(r, Some(7..9));
     }
 
@@ -1868,13 +2130,13 @@ mod tests {
         let d = Dialect::ClickHouse;
         let raw = "Code: 60. DB::Exception: Received from clickhouse-2-bigdata:9000. DB::Exception: Unknown table expression identifier 'default.call_credits' in scope SELECT 1 AS n, __table1.CALL_ID AS id, __table8.dcpl_dcpl_id AS discount_id FROM default.CALLS_ALL_local AS __table1 GLOBAL ALL INNER JOIN _data_1178_4332 AS __table2 ON __table2.subs_id = __table1.SUBS_SUBS_ID GLOBAL ALL LEFT JOIN _data_5660_9622 AS __table6 ON (__table6.clnt_clnt_id = __table2.clnt_clnt_id) ALL INNER JOIN default.call_credits AS __table8 ON __table8.clcr_id = __table1.CLCR_CLCR_ID WHERE (__table1.IN_BALANCE__USD > 0). (UNKNOWN_TABLE)";
         let sql = "select 1 as n, c.CALL_ID as id, cc.dcpl_dcpl_id as discount_id\nfrom CALLS_ALL c\nglobal join subs s on s.subs_id = c.SUBS_SUBS_ID\nglobal left join clients k on k.clnt_clnt_id = s.clnt_clnt_id\njoin call_credits cc on cc.clcr_id = c.CLCR_CLCR_ID\nwhere c.IN_BALANCE__USD > 0\nunion all\nselect 2, 3, 4";
-        let (p, r) = understand(raw, None, sql, &[], d);
+        let (p, r) = understand(raw, None, sql, &[], &[], d);
         assert_eq!(p.text, "Таблицы «call_credits» нет на сервере clickhouse-2-bigdata:9000 — а JOIN к ней без GLOBAL выполняет каждый шард сам");
         assert!(p.hint.as_deref().unwrap().starts_with("Напишите GLOBAL JOIN") && p.hint.as_deref().unwrap().contains("уже GLOBAL: 2"), "{:?}", p.hint);
         assert_eq!(r.map(|r| &sql[r]), Some("join call_credits"));
         // With its words and schema.
         let sql2 = "select * from CALLS_ALL c global join s on 1 = 1 all inner join default.call_credits cc on cc.clcr_id = c.CLCR_CLCR_ID";
-        let (_, r) = understand(raw, None, sql2, &[], d);
+        let (_, r) = understand(raw, None, sql2, &[], &[], d);
         assert_eq!(r.map(|r| &sql2[r]), Some("all inner join default.call_credits"));
         // Joined GLOBAL already: the shard's missing table as before.
         let g = raw.replace("ALL INNER JOIN default.call_credits", "GLOBAL ALL INNER JOIN default.call_credits");
@@ -1919,7 +2181,7 @@ mod tests {
             (Dialect::Postgres, "select * from customers where name = \"Bob\"", "42703: column \"Bob\" does not exist", Some(37), "Нет такого поля «Bob»", Some("Строки пишутся в одинарных кавычках: 'Bob'"), "\"Bob\""),
         ];
         for (d, sql, raw, at, sentence, hint, under) in cases {
-            let (p, place) = understand(raw, *at, sql, &rels, *d);
+            let (p, place) = understand(raw, *at, sql, &rels, &[], *d);
             assert_eq!(p.sentence(), *sentence, "{d:?} {sql}");
             assert_eq!(p.hint.as_deref(), *hint, "{d:?} {sql}");
             assert_eq!(place.map(|r| &sql[r]), Some(*under), "{d:?} {sql}");
