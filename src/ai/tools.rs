@@ -38,8 +38,13 @@ pub fn defs(run: bool, rag: bool) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "new_tab",
-            about: "Opens a new script tab with this code (on the connection given, else the workspace's).",
-            params: s(json!({"type": "object", "properties": {"title": {"type": "string"}, "text": {"type": "string"}, "conn": {"type": "string", "description": "a connection's id"}}, "required": ["text"]})),
+            about: "Opens a new tab and writes into it: a script (text), or a notebook (cells: SQL and Markdown). Use it whenever asked to put something into a tab: the tables a script uses as a list or a `select * from t;` each, a subquery moved out into its own tab, a draft. Code taken from a tab is copied exactly as read_tab gave it (not rewritten); the tab it came from stays as it is unless the user asks to change it too. On the connection given, else the workspace's. Shown to the user at once.",
+            params: s(json!({"type": "object", "properties": {"title": {"type": "string"}, "text": {"type": "string", "description": "a script's code"}, "cells": {"type": "array", "description": "a notebook's cells instead of text", "items": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["sql", "markdown"]}, "text": {"type": "string"}}, "required": ["text"]}}, "conn": {"type": "string", "description": "a connection's id"}}})),
+        },
+        ToolDef {
+            name: "show_in_app",
+            about: "Opens something and points at it on the user's screen (framed for a few seconds): a tab (tab_id; cell: a notebook's cell number), a board (board_id), a dashboard (dashboard_id), a connection in the side tree (conn), a setting of zapros (setting: a few words of what it does, e.g. \"прокрутка тачпада\", \"шрифт редактора\"; matched loosely over all the settings' pages, which open on the one found), or any text on the screen (text: a button's or a label's words). Answers whether it was found.",
+            params: s(json!({"type": "object", "properties": {"tab_id": {"type": "string"}, "cell": {"type": "integer"}, "board_id": {"type": "string"}, "dashboard_id": {"type": "string"}, "conn": {"type": "string"}, "setting": {"type": "string"}, "text": {"type": "string"}}})),
         },
         ToolDef { name: "list_connections", about: "The database connections: id, name, kind, whether connected.", params: s(json!({"type": "object", "properties": {}})) },
         ToolDef {
@@ -166,10 +171,31 @@ pub fn run(app: &mut App, c: &Call) -> Exec {
         "read_tab" => read_tab(app, arg(c, "tab_id")),
         "read_results" => read_results(app, arg(c, "tab_id"), c.args.get("max_rows").and_then(Value::as_u64).unwrap_or(50) as usize),
         "edit_tab" => edit_tab(app, c),
+        "show_in_app" => show_in_app(app, c),
         "new_tab" => {
             let text = arg(c, "text").unwrap_or("").to_string();
             let conn = arg(c, "conn").filter(|id| app.spec(id).is_some()).map(str::to_string);
-            app.new_tab(arg(c, "title").map(str::to_string), text, conn);
+            let cells: Vec<crate::config::Cell> = c
+                .args
+                .get("cells")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|x| {
+                    let text = x.get("text").and_then(Value::as_str)?.to_string();
+                    let kind = if x.get("kind").and_then(Value::as_str).is_some_and(|k| k.eq_ignore_ascii_case("markdown") || k.eq_ignore_ascii_case("md")) { crate::config::CellKind::Markdown } else { crate::config::CellKind::Sql };
+                    Some(crate::config::Cell { kind, text, ..Default::default() })
+                })
+                .collect();
+            if text.trim().is_empty() && cells.is_empty() {
+                return err("give its text (a script) or cells (a notebook)");
+            }
+            app.new_tab(arg(c, "title").map(str::to_string), if cells.is_empty() { text } else { String::new() }, conn);
+            if !cells.is_empty() {
+                app.tab_mut().notebook = Some(crate::config::Notebook { on: true, cells });
+            }
+            let title = crate::ui::tab_title(app.tab());
+            app.spot = Some(crate::spot::Spot::new(&title, None));
             Exec::Done(format!("Opened: tab_id {}", app.tab().id))
         }
         "list_connections" => Exec::Done(list_connections(app)),
@@ -304,6 +330,25 @@ fn read_results(app: &App, id: Option<&str>, max: usize) -> Exec {
     Exec::Done(rt.results.iter().map(|r| format!("-- {}\n{}", r.sql.trim(), rows_text(&r.table, max))).collect::<Vec<_>>().join("\n\n"))
 }
 
+/// Tables the new text names that aren't in the database (as the hints
+/// know it) nor CTEs, and the old one didn't.
+fn made_up_tables(app: &App, w: usize, k: usize, before: &str, after: &str) -> Vec<String> {
+    let ws = &app.session.workspaces[w];
+    let Some(conn) = app.tab_conn(ws, &ws.tabs[k]) else { return Vec::new() };
+    let h = app.hints_of(Some(&conn));
+    if h.rels.is_empty() {
+        return Vec::new();
+    }
+    let d = app.dialect_of(Some(&conn));
+    let known = crate::sql::check::Known::new(&h.rels);
+    let no_table = t("Такой таблицы нет в базе", "No such table in the database");
+    let missing = |text: &str| -> std::collections::BTreeSet<String> {
+        crate::sql::check::check(text, d, Some(&known)).into_iter().filter(|i| i.msg == no_table).filter_map(|i| text.get(i.range.clone()).map(|x| x.trim_matches('"').to_lowercase())).collect()
+    };
+    let was = missing(before);
+    missing(after).into_iter().filter(|x| !was.contains(x)).collect()
+}
+
 fn edit_tab(app: &mut App, c: &Call) -> Exec {
     let Some((w, k)) = find(app, arg(c, "tab_id")) else { return err("no such tab") };
     let cell = c.args.get("cell").and_then(Value::as_u64).map(|n| n as usize);
@@ -331,8 +376,11 @@ fn edit_tab(app: &mut App, c: &Call) -> Exec {
         }
         t.to_string()
     } else {
+        let Some(edits) = c.args.get("edits").and_then(Value::as_array) else {
+            return err("give `edits`: an array of {\"find\": …, \"replace\": …} objects (not a string), or `text` (nothing changed)");
+        };
         let mut s = before.clone();
-        for e in c.args.get("edits").and_then(Value::as_array).into_iter().flatten() {
+        for e in edits {
             let f = e.get("find").and_then(Value::as_str).unwrap_or("");
             let r = e.get("replace").and_then(Value::as_str).unwrap_or("");
             match s.matches(f).count() {
@@ -346,6 +394,15 @@ fn edit_tab(app: &mut App, c: &Call) -> Exec {
     };
     if after == before {
         return Exec::Done("Nothing changed.".into());
+    }
+    // (A table that doesn't exist put in — a part moved out and named,
+    // say: the script would no longer run.)
+    let made_up = made_up_tables(app, w, k, &before, &after);
+    if !made_up.is_empty() {
+        return err(format!(
+            "refused, nothing changed: {} — no such table or view in the database, nor a CTE of the script: it wouldn't run. Leave the script as it was; to use a part moved out, put it in a WITH (CTE) in the script, or create a view first (said to the user)",
+            made_up.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ")
+        ));
     }
     app.ai.seen_new.insert(seen_key, after.clone());
     let tb = &mut app.session.workspaces[w].tabs[k];
@@ -909,6 +966,66 @@ fn create_dashboard(app: &mut App, c: &Call) -> Exec {
     let wait = if app.settings.ai_run { "" } else { " They wait for the user to look at the queries and run them (you may not run queries)." };
     let again = if reused.is_empty() { String::new() } else { format!(" Queries already written were used again: {}.", reused.join(", ")) };
     Exec::Done(format!("Made and opened: dashboard_id {id} ({} tiles; their new queries are cells of the notebook \"📊 {name}\").{again}{wait}", tiles.len()))
+}
+
+/// Something opened and pointed at on the screen; told once found or not.
+fn show_in_app(app: &mut App, c: &Call) -> Exec {
+    use crate::spot::Spot;
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let wait = |rx| Exec::Wait(Wait { later: Some(rx), key: String::new(), since: Instant::now(), max_rows: 0, from: 0 });
+    if let Some(id) = arg(c, "tab_id") {
+        let Some((w, k)) = find(app, Some(id)) else { return err("no such tab (list_tabs)") };
+        app.session.active = w;
+        app.session.workspaces[w].active = k;
+        app.touch();
+        let tb = app.session.workspaces[w].tabs[k].clone();
+        if let Some(n) = c.args.get("cell").and_then(Value::as_u64) {
+            let Some(cell) = tb.notebook.as_ref().and_then(|nb| nb.cells.get((n as usize).wrapping_sub(1))) else { return err("no such cell") };
+            let rt = app.rt.entry(tb.id.clone()).or_default();
+            rt.nb_goto = Some(cell.id.clone());
+            rt.cell_focus = Some(cell.id.clone());
+            app.spot = Some(Spot::new(&format!("cell {n}"), Some(tx)).at(egui::Id::new(("cell-rect", &cell.id))));
+        } else {
+            app.spot = Some(Spot::new(&crate::ui::tab_title(&tb), Some(tx)));
+        }
+        return wait(rx);
+    }
+    if let Some(id) = arg(c, "board_id") {
+        if !app.boards.list.iter().any(|(k, _)| k == id) {
+            return err("no such board (list_boards)");
+        }
+        app.open_board(id);
+        app.spot = Some(Spot::new(&crate::ui::tab_title(app.tab()), Some(tx)));
+        return wait(rx);
+    }
+    if let Some(id) = arg(c, "dashboard_id") {
+        if !app.dashes.list.iter().any(|(k, _)| k == id) {
+            return err("no such dashboard (list_dashboards)");
+        }
+        app.open_dash(id);
+        app.spot = Some(Spot::new(&crate::ui::tab_title(app.tab()), Some(tx)));
+        return wait(rx);
+    }
+    if let Some(id) = arg(c, "conn") {
+        let Some(spec) = app.spec(id) else { return err("no such connection (list_connections)") };
+        let title = spec.title();
+        app.session.side_hidden = false;
+        app.session.side_files = false;
+        app.session.side_boards = false;
+        app.session.side_sessions = false;
+        app.spot = Some(Spot::new(&title, Some(tx)));
+        return wait(rx);
+    }
+    if let Some(s) = arg(c, "setting") {
+        app.settings_open = true;
+        app.spot = Some(Spot::new(s, Some(tx)).in_settings());
+        return wait(rx);
+    }
+    if let Some(s) = arg(c, "text") {
+        app.spot = Some(Spot::new(s, Some(tx)));
+        return wait(rx);
+    }
+    err("say what: tab_id, board_id, dashboard_id, conn, setting or text")
 }
 
 /// By meaning, in the index (on its thread; waited for).

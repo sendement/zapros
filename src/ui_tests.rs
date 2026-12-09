@@ -6028,3 +6028,155 @@ fn ai_several_talks() {
     shot(&mut h, "ai-talks-list");
     assert!(h.query_by_label("Про индексы").is_some() && h.query_by_label("Напиши миграцию").is_none());
 }
+
+/// The model shows things: a tab, a notebook's cell, a setting on another
+/// page of the settings, text not there; and writes a notebook of cells.
+#[test]
+fn ai_shows_things_and_writes_tabs() {
+    use crate::ai::tools::{self, Exec};
+    let (mut h, _g) = harness("ai-show", "select 1;\n", false);
+    let call = |name: &str, args: serde_json::Value| crate::ai::Call { id: "c".into(), name: name.into(), args };
+    let wait = |h: &mut Harness<'static, App>, ex: Exec| -> String {
+        let Exec::Wait(w) = ex else { panic!("waited for") };
+        for _ in 0..200 {
+            h.step();
+            if let Some(s) = tools::waited(h.state(), &w) {
+                return s;
+            }
+        }
+        panic!("no answer")
+    };
+    // A notebook written by it: its cells, shown.
+    let ex = tools::run(h.state_mut(), &call("new_tab", serde_json::json!({"title": "Таблицы скрипта", "cells": [{"kind": "markdown", "text": "## Таблицы"}, {"kind": "sql", "text": "select * from orders;"}, {"kind": "sql", "text": "select * from customers;"}]})));
+    assert!(matches!(ex, Exec::Done(_)));
+    let nb = h.state().tab().clone();
+    assert!(nb.is_notebook() && nb.notebook.as_ref().unwrap().cells.len() == 3);
+    assert_eq!(nb.notebook.as_ref().unwrap().cells[0].kind, crate::config::CellKind::Markdown);
+    h.run();
+    assert!(h.state().spot.as_ref().is_some_and(|s| s.found.is_some()), "the new tab pointed at");
+    // Another tab chosen; it's shown again: chosen, framed on the tab row.
+    let first = h.state().ws().tabs[0].id.clone();
+    let said = { let ex = tools::run(h.state_mut(), &call("show_in_app", serde_json::json!({"tab_id": nb.id}))); wait(&mut h, ex) };
+    assert!(said.starts_with("Shown"), "{said}");
+    h.state_mut().ws_mut().active = 0;
+    let said = { let ex = tools::run(h.state_mut(), &call("show_in_app", serde_json::json!({"tab_id": nb.id, "cell": 3}))); wait(&mut h, ex) };
+    assert!(said.starts_with("Shown"), "{said}");
+    assert_eq!(h.state().tab().id, nb.id);
+    let r = h.state().spot.as_ref().unwrap().found.unwrap();
+    assert!(r.height() > 20.0 && r.top() > 80.0, "the cell's frame: {r:?}");
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(40));
+        h.step();
+    }
+    shot(&mut h, "ai-show-cell");
+    let said = { let ex = tools::run(h.state_mut(), &call("show_in_app", serde_json::json!({"tab_id": first}))); wait(&mut h, ex) };
+    assert!(said.starts_with("Shown") && h.state().tab().id == first, "{said}");
+    let r = h.state().spot.as_ref().unwrap().found.unwrap();
+    assert!(r.top() < 80.0, "on the tab row: {r:?}");
+    // A setting on the AI page: the settings open there, it's framed.
+    let said = { let ex = tools::run(h.state_mut(), &call("show_in_app", serde_json::json!({"setting": "Индекс для поиска по смыслу"}))); wait(&mut h, ex) };
+    assert!(said.starts_with("Shown"), "{said}");
+    assert!(h.state().settings_open && h.state().spot.as_ref().unwrap().settings_page == Some(crate::dialogs::AI_PAGE));
+    for _ in 0..5 {
+        h.step();
+    }
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(40));
+        h.step();
+    }
+    shot(&mut h, "ai-show-setting");
+    h.state_mut().settings_open = false;
+    h.state_mut().spot = None;
+    // Not there: said so.
+    let said = { let ex = tools::run(h.state_mut(), &call("show_in_app", serde_json::json!({"text": "Кнопка которой нет"}))); wait(&mut h, ex) };
+    assert!(said.starts_with("Not found"), "{said}");
+    assert!(h.state().spot.is_none());
+    // An edit naming a table that doesn't exist: refused; as a CTE: made.
+    let conn = h.state().ws().conn.clone().unwrap();
+    for _ in 0..300 {
+        h.step();
+        if !h.state().hints_of(Some(&conn)).rels.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let done = |ex: Exec| match ex {
+        Exec::Done(s) => s,
+        Exec::Wait(_) => panic!("not waited"),
+    };
+    h.state_mut().new_tab(Some("Скрипт".into()), "select a.id from (select id from customers) a join orders o on o.customer_id = a.id;".into(), Some(conn.clone()));
+    let tab = h.state().tab().id.clone();
+    let said = done(tools::run(h.state_mut(), &call("edit_tab", serde_json::json!({"tab_id": tab, "edits": [{"find": "(select id from customers) a", "replace": "customers_moved_out a"}]}))));
+    assert!(said.starts_with("Error: refused") && said.contains("customers_moved_out"), "{said}");
+    assert!(h.state().tab().text.contains("(select id from customers) a"));
+    let said = done(tools::run(h.state_mut(), &call("edit_tab", serde_json::json!({"tab_id": tab, "edits": [{"find": "select a.id from (select id from customers) a", "replace": "with customers_moved_out as (select id from customers)\nselect a.id from customers_moved_out a"}]}))));
+    assert!(said.starts_with("Changed"), "{said}");
+    // Edits as a string: told so, not "nothing changed".
+    let said = done(tools::run(h.state_mut(), &call("edit_tab", serde_json::json!({"tab_id": tab, "edits": "[{'find': 'a', 'replace': 'b'}]"}))));
+    assert!(said.contains("an array"), "{said}");
+}
+
+/// With a real model (ZAPROS_TEST_OLLAMA): asked to show things and to
+/// write tabs.
+#[test]
+fn ai_live_show_and_write() {
+    let Ok(model) = std::env::var("ZAPROS_TEST_OLLAMA") else { return };
+    let src = "-- sales by city for active customers\nselect a.city, sum(o.total) revenue\nfrom orders o\njoin (\n    select c.id, c.name, 'city ' || (c.id % 3) as city\n    from customers c\n    where exists (select 1 from orders x where x.customer_id = c.id)\n) a on a.id = o.customer_id\ngroup by a.city\norder by revenue desc;\n";
+    let (mut h, _g) = harness("ai-live-show", src, false);
+    let docs = std::env::temp_dir().join(format!("zapros-ai-live-show-{}", std::process::id()));
+    {
+        let app = h.state_mut();
+        app.settings.ai_providers = vec![crate::ai::Provider { id: "o".into(), name: "Ollama".into(), api: crate::ai::Api::Ollama, url: String::new(), model }];
+        app.settings.ai_provider = "o".into();
+        app.settings.ai_docs = Some(docs.clone());
+        app.ai.open = true;
+    }
+    let script_tab = h.state().tab().id.clone();
+    let ask = |h: &mut Harness<'static, App>, q: &str| {
+        h.state_mut().ai.history.clear();
+        crate::ai_ui::send(h.state_mut(), q.into());
+        let t0 = std::time::Instant::now();
+        while h.state().ai.busy() && t0.elapsed().as_secs() < 300 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let hist = &h.state().ai.history;
+        let calls: Vec<String> = hist.iter().flat_map(|m| m.calls.iter().map(|c| format!("{} {}", c.name, c.args))).collect();
+        let answers: Vec<String> = hist.iter().filter(|m| m.role == crate::ai::Role::Tool).map(|m| m.text.chars().take(120).collect()).collect();
+        eprintln!("Q: {q} ({:.1}s)\n  calls: {calls:#?}\n  tools said: {answers:?}\n  A: {}\n", t0.elapsed().as_secs_f32(), hist.last().map(|m| m.text.clone()).unwrap_or_default());
+        calls
+    };
+    let mut good = 0;
+    let c = ask(&mut h, "Где в настройках меняется скорость прокрутки тачпада? Покажи.");
+    let ok = c.iter().any(|c| c.starts_with("show_in_app") && c.contains("setting")) && h.state().settings_open;
+    good += ok as usize;
+    eprintln!("setting shown: {ok}");
+    h.state_mut().settings_open = false;
+    let c = ask(&mut h, "Покажи вкладку «Черновик».");
+    let ok = c.iter().any(|c| c.starts_with("show_in_app")) && crate::ui::tab_title(h.state().tab()) == "Черновик";
+    good += ok as usize;
+    eprintln!("tab shown: {ok}");
+    h.state_mut().ws_mut().active = h.state().ws().tabs.iter().position(|t| t.id == script_tab).unwrap();
+    let had: Vec<String> = h.state().ws().tabs.iter().map(|t| t.id.clone()).collect();
+    ask(&mut h, "Выпиши в новую вкладку все таблицы, которые используются в текущем скрипте, по select * from на каждую.");
+    let text = h.state().ws().tabs.iter().filter(|t| !had.contains(&t.id)).map(|t| t.full_text().to_lowercase()).collect::<Vec<_>>().join("\n");
+    let ok = text.contains("select * from orders") && text.contains("select * from customers");
+    good += ok as usize;
+    eprintln!("tables tab: {ok}\n{text}\n");
+    h.state_mut().ws_mut().active = h.state().ws().tabs.iter().position(|t| t.id == script_tab).unwrap();
+    let had: Vec<String> = h.state().ws().tabs.iter().map(|t| t.id.clone()).collect();
+    ask(&mut h, "Вынеси подзапрос, где формируются клиенты, в отдельную вкладку.");
+    let tabs = h.state().ws().tabs.clone();
+    let new: Vec<String> = tabs.iter().filter(|t| !had.contains(&t.id)).map(|t| t.full_text().to_lowercase()).collect();
+    let copied = new.iter().any(|t| t.contains("from customers c") && t.contains("where exists (select 1 from orders x where x.customer_id = c.id)"));
+    // (The script as it was, or the part as a CTE of it: it still runs.)
+    let now = tabs.iter().find(|t| t.id == script_tab).unwrap().text.to_lowercase();
+    let kept = now == src || now.trim_start_matches(|c: char| c != 'w').starts_with("with ");
+    let ok = copied && kept;
+    good += ok as usize;
+    eprintln!("subquery tab: copied {copied}, script kept {kept}, new tabs {}\n{new:#?}\nthe script now:\n{}\n", new.len(), tabs.iter().find(|t| t.id == script_tab).unwrap().text);
+    h.run();
+    shot(&mut h, "ai-live-show");
+    std::fs::remove_dir_all(&docs).ok();
+    eprintln!("good: {good}/4");
+}

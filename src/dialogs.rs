@@ -23,6 +23,8 @@ pub struct ConnEdit {
 
 /// The settings' AI page.
 pub const AI_PAGE: usize = 8;
+/// The settings' pages.
+pub const SETTINGS_PAGES: usize = 9;
 
 impl ConnEdit {
     pub fn new(spec: Option<Spec>) -> Self {
@@ -1399,6 +1401,24 @@ fn keys_ui(ui: &mut egui::Ui, s: &mut crate::config::Settings, capture: &mut Opt
     });
 }
 
+/// A settings page's name.
+pub fn settings_page_name(p: usize) -> &'static str {
+    [
+        t("Общие", "General"),
+        t("Редактор", "Editor"),
+        t("Анализ и подсказки", "Checks and hints"),
+        t("Стиль кода", "Code style"),
+        t("Подсветка", "Colours"),
+        t("Оформление", "Look"),
+        t("Драйверы", "Drivers"),
+        t("Горячие клавиши", "Shortcuts"),
+        t("ИИ", "AI"),
+    ]
+    .get(p)
+    .copied()
+    .unwrap_or("")
+}
+
 fn settings(app: &mut App, ctx: &egui::Context) {
     if !app.settings_open {
         return;
@@ -1407,6 +1427,11 @@ fn settings(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let id = egui::Id::new("settings-page");
     let mut page: usize = ctx.data(|d| d.get_temp(id)).unwrap_or(0);
+    // (A setting looked for: its page; scrolled to it once found.)
+    if let Some(p) = app.spot.as_ref().and_then(|s| s.settings_page) {
+        page = p.min(SETTINGS_PAGES - 1);
+    }
+    let spot_scroll = app.spot.as_ref().filter(|s| s.settings_page.is_some()).and_then(|s| s.scroll_to);
     // One size whatever the page (a page's content scrolls inside it).
     let size = egui::vec2(900.0, 600.0).min(ctx.content_rect().size() - egui::vec2(40.0, 60.0));
     let pages = [
@@ -1451,7 +1476,11 @@ fn settings(app: &mut App, ctx: &egui::Context) {
         ui.add_space(2.0);
         ui.separator();
         let s = &mut app.settings;
-        egui::ScrollArea::both().id_salt(("settings-page", page)).auto_shrink([false, false]).show(ui, |ui| match page {
+        egui::ScrollArea::both().id_salt(("settings-page", page)).auto_shrink([false, false]).show(ui, |ui| {
+            if let Some(r) = spot_scroll {
+                ui.scroll_to_rect(r, Some(egui::Align::Center));
+            }
+            match page {
             5 => look(ui, s),
             6 => drivers_ui(ui, s),
             7 => keys_ui(ui, s, &mut capture),
@@ -1627,7 +1656,7 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
                 });
             }
-        });
+        }});
         });
     });
         });

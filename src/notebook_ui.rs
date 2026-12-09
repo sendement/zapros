@@ -857,6 +857,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             };
             let framed = ui.scope_builder(egui::UiBuilder::new().layer_id(on), |ui| draw(ui)).inner;
             rects.push(framed.response.rect);
+            crate::spot::put_place(ui.ctx(), egui::Id::new(("cell-rect", &cell.id)), framed.response.rect);
             if goto.as_deref() == Some(cell.id.as_str()) {
                 ui.scroll_to_rect(framed.response.rect.expand(4.0), Some(egui::Align::TOP));
             }

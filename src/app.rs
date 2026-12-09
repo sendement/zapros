@@ -371,6 +371,8 @@ pub struct App {
     pub save_as: Option<(String, String)>,
     pub project_input: Option<String>,
     pub toast: Option<(String, Instant)>,
+    /// Something on the screen pointed at (by the AI), framed a while.
+    pub spot: Option<crate::spot::Spot>,
     /// When the last frame began (frames are paced by hand: see main.rs).
     pub last_frame: Option<Instant>,
     /// The save-a-result window: (tab, result, what).
@@ -526,6 +528,7 @@ impl App {
             save_as: None,
             project_input: None,
             toast: None,
+            spot: None,
             last_frame: None,
             export: None,
             import: None,
@@ -2563,6 +2566,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
         }
+        crate::spot::paint(self, &ctx);
         crate::ui::hand_cursor(&ctx);
         // Other windows open: changes go out at once (they're merged there),
         // theirs are looked for often.

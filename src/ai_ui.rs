@@ -350,6 +350,7 @@ fn system(app: &App) -> String {
 You see the app through tools: tabs (scripts and notebooks), their results and errors, the databases' tables and keys, boards (diagrams), dashboards; you can edit the code (edit_tab: the user sees the changed places and may take them back), open tabs, make boards, dashboards and documents (PDF, DOCX, XLSX, Markdown), and keep notes of your own between talks.\n\
 To do something, call the tool: never write a call out as text or code, and don't only show a query the user asked you to run or a file they asked you to make.\n\
 Explaining code (a tab, a notebook, a script, a picked piece): say what it's for and what it does as a whole, not its statements one by one. First, in a sentence or two, its purpose: what question it answers or what it changes, in the terms of the business (what the tables hold, not their names alone). Then what matters: what data it takes and on what conditions; what comes out (one row per what, what each figure means) or what it changes (tables, rows, schema) and whether it can be undone; its inputs (variables, directives, parameters) and where they come from; logic that isn't plain (joins and what they mean, windows, dedup, time ranges, edge cases, NULLs); and what may go wrong (slow parts, wrong results, risks). Group by meaning; give the order of steps only where it matters (a notebook: its aim, then its cells by role). Look up what tables hold (describe_table, search_knowledge) rather than guess from names; say what you aren't sure of.\n\
+When asked to find or show something in the app (a tab, a notebook's cell, a board, a dashboard, a connection, a setting, a button), call show_in_app: it opens it and points at it on the screen; say where it is too. zapros has many settings of its own (language, fonts, editor, hints, code style, colours, touchpad scrolling, keys, drivers, AI): look for one with show_in_app (setting: a few words) before saying there's none, and don't send the user to the system's settings unless zapros has none. When asked to put something into a tab or notebook (a list of the tables used, a query per table, a part of a script moved out, a draft), make it with new_tab (cells: a notebook) and write it there, rather than only answering with it. A part of a script moved out (\"вынеси в отдельную вкладку\"): read_tab first, copy that part exactly into the new tab (as it is, not rewritten or extended) — and that's all: the script itself stays as it was. Never put in its place a name of a table or view that doesn't exist (nothing made it): the script would no longer run. If the user wants the script changed too, they'll ask; then offer a CTE (WITH) or a view to create, said first.\n\
 Read before you change: read_tab first; edits with `find` texts copied exactly. Don't guess tables or columns: list_tables, then describe_table for each one you write about or query. Code in answers: in ```sql blocks. Scripts may hold zapros' own directives in comments (-- @set x = …, -- @if, -- @fun …): keep them; they're for scripts, not a way to call tools.\n\
 Running queries: {run}.\n\
 The current tab: {tid} \"{title}\" on {conn_s}.\n\
@@ -527,6 +528,13 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         open = true;
     }
     app.ai.open = open;
+    // (Where it is, for what the model points at not to be found in it.)
+    match r.as_ref().filter(|_| open) {
+        Some(r) => ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new("ai-panel-rect"), r.response.rect);
+        }),
+        None => ui.ctx().data_mut(|d| d.remove::<egui::Rect>(egui::Id::new("ai-panel-rect"))),
+    }
     if let Some(r) = r.filter(|_| open) {
         // (Over its card: below the title row, inside the margins.)
         let card = r.response.rect;
