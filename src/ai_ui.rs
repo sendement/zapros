@@ -55,6 +55,8 @@ pub struct AiState {
     pub chats: Vec<ChatMeta>,
     /// The talks' list shown in place of the talk.
     pub list_open: bool,
+    /// Its width as the user pulled it (0: the first one).
+    pub width: f32,
     /// A talk being renamed (id, the name as typed); one asked to delete.
     rename: Option<(String, String)>,
     del_ask: Option<String>,
@@ -502,12 +504,22 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     // again).
     let mut open = app.ai.open;
     let right = ui.available_rect_before_wrap().right();
+    // (A small window: as wide as leaves the sheet room; wider again as it
+    // grows, up to its own width.)
+    let fit = crate::ui::fit(app, ui.ctx());
+    if app.ai.width <= 0.0 {
+        app.ai.width = egui::containers::panel::PanelState::load(ui.ctx(), egui::Id::new("ai-panel")).map_or(360.0, |s| s.size().x);
+    }
+    let want = app.ai.width.clamp(crate::ui::AI_MIN, fit.ai_max);
+    if open {
+        crate::ui::panel_width(ui.ctx(), egui::Id::new("ai-panel"), want, false);
+    }
     let r = egui::Panel::right("ai-panel")
-        .frame(egui::Frame::NONE.fill(crate::ui::backdrop(&v)).inner_margin(egui::Margin { left: 4, right: 6, top: top.round() as i8, bottom: 2 }))
+        .frame(egui::Frame::NONE.fill(crate::ui::backdrop(&v)).inner_margin(egui::Margin { left: 0, right: 6, top: top.round() as i8, bottom: 2 }))
         .show_separator_line(false)
         .resizable(true)
-        .default_size(360.0)
-        .size_range(260.0..=900.0)
+        .default_size(want)
+        .size_range(260.0_f32.min(fit.ai_max)..=fit.ai_max)
         .show_collapsible(ui, &mut open, |ui| {
             ui.set_style(inner);
             egui::Frame::NONE
@@ -528,6 +540,12 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         open = true;
     }
     app.ai.open = open;
+    // (Its width as pulled.)
+    if let Some(r) = r.as_ref().filter(|_| open) {
+        if ui.ctx().read_response(egui::Id::new("ai-panel").with("__resize")).is_some_and(|x| x.dragged() || x.drag_stopped()) {
+            app.ai.width = r.response.rect.width();
+        }
+    }
     // (Where it is, for what the model points at not to be found in it.)
     match r.as_ref().filter(|_| open) {
         Some(r) => ui.ctx().data_mut(|d| {
@@ -538,7 +556,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     if let Some(r) = r.filter(|_| open) {
         // (Over its card: below the title row, inside the margins.)
         let card = r.response.rect;
-        let card = egui::Rect::from_min_max(egui::pos2(card.left() + 4.0, card.top() + top), egui::pos2(card.right() - 6.0, card.bottom() - 2.0));
+        let card = egui::Rect::from_min_max(egui::pos2(card.left(), card.top() + top), egui::pos2(card.right() - 6.0, card.bottom() - 2.0));
         take_drops(app, ui, card);
     }
 }

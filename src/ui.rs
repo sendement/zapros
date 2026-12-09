@@ -238,8 +238,11 @@ pub fn icon_bar(app: &mut App, ui: &mut egui::Ui) {
         // window's corner: see side_rail. As far from the panel's own edge,
         // not the window's: sliding away, its row goes along.)
         ui.add_space(size + 4.0);
-        // Nine squares and the line: narrower when they don't fit.
+        // Nine squares and the line: narrower when they don't fit; then the
+        // menus' five as one "☰" (five squares in all).
         let fit = ((ui.available_width() - 9.0 - 9.0 * 2.0) / 9.0).floor();
+        let compact = fit < 22.0;
+        let fit = if compact { ((ui.available_width() - 9.0 - 5.0 * 2.0) / 5.0).floor() } else { fit };
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("icon-w"), size.min(fit).max(16.0)));
         let start = ui.cursor().left();
         // (Not measured yet: no room before it — the panel mustn't widen.)
@@ -269,7 +272,11 @@ pub fn icon_bar(app: &mut App, ui: &mut egui::Ui) {
             app.session.side_sessions = s;
             app.touch();
         }
-        menus(app, ui);
+        if compact {
+            menus_in_one(app, ui);
+        } else {
+            menus(app, ui);
+        }
         ui.min_rect().right() - start - from
     });
     let w = row.inner;
@@ -295,10 +302,33 @@ fn menus(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// The menus in one "☰" (no room for them each).
+fn menus_in_one(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let (sep, _) = ui.allocate_exact_size(Vec2::new(9.0, ICON_H - 8.0), egui::Sense::hover());
+    ui.painter().vline(sep.center().x, sep.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+    icon_menu(ui, "☰", t("Меню", "Menu"), |ui| {
+        ui.menu_button(format!("🗋  {}", t("Файл", "File")), |ui| file_menu(app, ui));
+        ui.menu_button(format!("🔌  {}", t("Подключения", "Connections")), |ui| conn_menu(app, ui, &ctx));
+        ui.menu_button(format!("▶  {}", t("Запрос", "Query")), |ui| query_menu(app, ui, &ctx));
+        ui.separator();
+        if ui.button(format!("⚙  {}", t("Настройки", "Settings"))).clicked() {
+            app.settings_open = true;
+            ui.close();
+        }
+        if ui.button(format!("?  {}", t("Клавиши и о программе", "Keys and about"))).clicked() {
+            app.about = true;
+            ui.close();
+        }
+    });
+}
+
 /// The row's start, by the workspaces: the side panel's button (and, the
 /// panel put away, its menus). Its width.
 fn side_rail(app: &mut App, ui: &mut egui::Ui, at: Pos2, size: f32) -> f32 {
-    let hidden = app.session.side_hidden;
+    // (Put away for now, no room beside the chat: as if put away.)
+    let squeezed = !app.session.side_hidden && fit(app, ui.ctx()).side_hide;
+    let hidden = app.session.side_hidden || squeezed;
     let rect = Rect::from_min_size(at, Vec2::new(400.0, size));
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
     // (Always at the window's corner, over the side panel while it's out:
@@ -326,12 +356,22 @@ fn side_rail(app: &mut App, ui: &mut egui::Ui, at: Pos2, size: f32) -> f32 {
     }
     ui.painter().rect_stroke(fr, 2.0, stroke, egui::StrokeKind::Middle);
     ui.painter().vline(strip.right(), fr.y_range(), stroke);
+    let tip = if squeezed { t("Показать боковую панель (рядом с чатом ей не хватает места — чат закроется)", "Show the side panel (no room for it beside the chat: the chat closes)") } else { tip };
     if resp.on_hover_text(format!("{tip}   {}", crate::keys::label(&app.settings.keys, crate::keys::Cmd::SidePanel))).clicked() {
-        app.session.side_hidden = !hidden;
+        if squeezed {
+            app.ai.open = false;
+        } else {
+            app.session.side_hidden = !hidden;
+        }
         app.touch();
     }
     if hidden {
-        menus(app, &mut ui);
+        // (A narrow window: the menus in one.)
+        if ui.ctx().content_rect().width() < 640.0 {
+            menus_in_one(app, &mut ui);
+        } else {
+            menus(app, &mut ui);
+        }
     }
     ui.min_rect().width()
 }
@@ -493,7 +533,7 @@ fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve:
         if ws.iter().sum::<f32>() <= room {
             return f32::MAX;
         }
-        let (mut a, mut b) = (48.0f32, ws.iter().cloned().fold(48.0, f32::max));
+        let (mut a, mut b) = (WS_TAB_MIN, ws.iter().cloned().fold(WS_TAB_MIN, f32::max));
         for _ in 0..20 {
             let m = (a + b) / 2.0;
             if ws.iter().map(|w| w.min(m)).sum::<f32>() <= room { a = m } else { b = m }
@@ -502,21 +542,38 @@ fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve:
     };
     let painter = ui.painter().clone();
     let active = app.session.active.min(n.saturating_sub(1));
+    // Not all fit even at their narrowest: the chosen one and those beside
+    // it shown, the rest in a "⋯" menu.
+    let mut shown = vec![true; n];
+    let more_w = plus_w + 6.0;
+    if natural.iter().map(|w| w.min(WS_TAB_MIN)).sum::<f32>() + gap * n as f32 > hi - lo {
+        let k = (((hi - lo - more_w - gap) / (WS_TAB_MIN + gap)).floor().max(1.0) as usize).min(n);
+        let start = active.saturating_sub(k / 2).min(n - k);
+        shown = (0..n).map(|i| i >= start && i < start + k).collect();
+    }
+    let hidden = shown.iter().any(|s| !s);
+    let hi = if hidden { hi - more_w - gap } else { hi };
+    let natural: Vec<f32> = natural.iter().enumerate().map(|(i, w)| if shown[i] { *w } else { 0.0 }).collect();
+    let n_shown = shown.iter().filter(|s| **s).count();
     let lay = |caps: &dyn Fn(usize) -> f32| -> (Vec<Rect>, f32) {
         let mut x = lo;
         let mut rects = Vec::new();
         for (i, w) in natural.iter().enumerate() {
+            if !shown[i] {
+                rects.push(Rect::NOTHING);
+                continue;
+            }
             let w = w.min(caps(i));
             rects.push(Rect::from_min_max(Pos2::new(x, row.top()), Pos2::new(x + w, sheet.top())));
             x += w + gap;
         }
         (rects, x)
     };
-    let cap = fit(&natural, hi - lo - gap * n as f32);
+    let cap = fit(&natural.iter().cloned().filter(|w| *w > 0.0).collect::<Vec<_>>(), hi - lo - gap * n_shown as f32);
     let (mut rects, mut x) = lay(&|_| cap);
     // Past the sheet (over the panel beside it): those up to the chosen one
     // squeezed onto the sheet, the rest after it.
-    if rects.get(active).is_some_and(|r| r.right() > sheet_hi) {
+    if !hidden && rects.get(active).is_some_and(|r| r.right() > sheet_hi) {
         let head = fit(&natural[..=active], sheet_hi - lo - gap * active as f32);
         let used: f32 = natural[..=active].iter().map(|w| w.min(head)).sum::<f32>() + gap * (active + 1) as f32;
         let tail = fit(&natural[active + 1..], hi - lo - used - gap * (n - active - 1) as f32);
@@ -527,6 +584,9 @@ fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve:
     let mut active_rect = None;
     let mut active_text = Vec::new();
     for i in 0..n {
+        if !shown[i] {
+            continue;
+        }
         let rect = rects[i];
         let color = rgb(app.session.workspaces[i].color);
         // (By the workspace's id, not its place: a drag goes on after a swap.)
@@ -622,6 +682,27 @@ fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve:
         painter.add(egui::Shape::closed_line(outline(sheet.shrink(0.5), tab), Stroke::new(1.0, color)));
     }
     painter.extend(active_text);
+    // "⋯": those not shown, to choose one.
+    if hidden {
+        let more = Rect::from_min_max(Pos2::new(x, row.top() + IDLE_TOP), Pos2::new(x + more_w, sheet.top() - IDLE_GAP));
+        let r = ui.interact(more, ui.id().with("ws-more"), egui::Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Ещё пространства"));
+        let k = if r.hovered() { 1.0 } else { 0.6 };
+        painter.rect_filled(more, TAB_R, v.widgets.inactive.weak_bg_fill.gamma_multiply(k));
+        painter.text(more.center(), Align2::CENTER_CENTER, "⋯", FontId::proportional(16.0), v.text_color());
+        let r = r.on_hover_text(format!("{} ({})", t("Ещё пространства", "More workspaces"), shown.iter().filter(|s| !**s).count()));
+        egui::Popup::menu(&r).show(|ui| {
+            for i in 0..n {
+                let txt = RichText::new(format!("{}  {}", names[i], counts[i])).color(if i == active { v.strong_text_color() } else { v.text_color() });
+                if ui.add(egui::Button::selectable(i == active, txt)).clicked() {
+                    app.session.active = i;
+                    app.touch();
+                    ui.close();
+                }
+            }
+        });
+        x += more_w + gap;
+    }
     // "+": a new workspace.
     // Like a not-chosen tab: rounded on top, standing on the sheet.
     let plus = Rect::from_min_max(Pos2::new(x, row.top() + IDLE_TOP), Pos2::new(x + plus_w + 6.0, sheet.top() - IDLE_GAP));
@@ -1078,7 +1159,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         let ws = app.ws().clone();
         let tab = app.tab().clone();
         let cur = app.tab_conn(&ws, &tab);
-        let label = |app: &App, c: &Option<String>| c.as_ref().and_then(|c| app.spec(c)).map_or(t("— подключение —", "— connection —").to_string(), |s| format!("{}  ·  {}", s.title(), s.kind.name()));
+        let label = |app: &App, c: &Option<String>, short: bool| c.as_ref().and_then(|c| app.spec(c)).map_or(t("— подключение —", "— connection —").to_string(), |s| if short { crate::app::head(&s.title(), 14) } else { format!("{}  ·  {}", s.title(), s.kind.name()) });
         let mut chosen: Option<Option<String>> = None;
         // Narrow: the buttons keep only their icons (names in the tips).
         // (The session's button takes its share, more with its name.)
@@ -1091,6 +1172,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         // "⋯" menu at the end; then the plan and the transaction's too.
         let squeeze = room < 760.0;
         let squeeze2 = room < 560.0;
+        // Narrowest: "Script" in the menu too, "Stop" only while running,
+        // the connection by its name alone.
+        let squeeze3 = room < 430.0;
+        let mut do_script = false;
         // What they ask, done after (from a button or the menu alike).
         let mut do_plan = false;
         let mut do_format = false;
@@ -1099,7 +1184,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         let lbl = |icon: &str, name: &str| if compact { icon.to_string() } else { format!("{icon} {name}") };
         let tx_lbl = |icon: &str, name: &str| if tiny { icon.to_string() } else { format!("{icon} {name}") };
         let tip = |name: &str, keys: &str| format!("{name}   {keys}");
-        egui::ComboBox::from_id_salt("tab-conn").width(if squeeze2 { 120.0 } else if squeeze { 150.0 } else if compact { 200.0 } else { 260.0 }).selected_text(label(app, &cur)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("tab-conn").width(if squeeze3 { 90.0 } else if squeeze2 { 120.0 } else if squeeze { 150.0 } else if compact { 200.0 } else { 260.0 }).selected_text(label(app, &cur, squeeze3)).show_ui(ui, |ui| {
             let ws_label = match &ws.conn {
                 Some(c) => format!("{} ({})", t("Как у пространства", "Workspace's"), app.spec(c).map(|s| s.title()).unwrap_or_default()),
                 None => t("Как у пространства (нет)", "Workspace's (none)").to_string(),
@@ -1167,7 +1252,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         if ui.add_enabled(running.is_none(), tinted(lbl("▶", t("Выполнить", "Run")), GREEN)).on_hover_text(tip(t("Выполнить запрос", "Run statement"), &crate::keys::label(&app.settings.keys, crate::keys::Cmd::RunStatement))).clicked() {
             app.run(&ctx, false, false);
         }
-        if ui.add_enabled(running.is_none(), tinted(lbl("⏩", t("Скрипт", "Script")), TEAL)).on_hover_text(tip(t("Выполнить скрипт", "Run script"), &crate::keys::label(&app.settings.keys, crate::keys::Cmd::RunScript))).clicked() {
+        if !squeeze3 && ui.add_enabled(running.is_none(), tinted(lbl("⏩", t("Скрипт", "Script")), TEAL)).on_hover_text(tip(t("Выполнить скрипт", "Run script"), &crate::keys::label(&app.settings.keys, crate::keys::Cmd::RunScript))).clicked() {
             app.run(&ctx, true, false);
         }
         let run_now = app.rt.get(&tab.id).and_then(|r| r.run.as_ref());
@@ -1180,7 +1265,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         } else {
             let stopping = run_now.is_some_and(|r| r.stop_asked.is_some());
             let text = if stopping { t("Останавливается…", "Stopping…") } else { t("Стоп", "Stop") };
-            if ui.add_enabled(running.is_some(), tinted(lbl("■", text), RED)).on_hover_text(tip(t("Остановить", "Stop"), &crate::keys::label(&app.settings.keys, crate::keys::Cmd::Cancel))).on_disabled_hover_text(tip(t("Остановить", "Stop"), &crate::keys::label(&app.settings.keys, crate::keys::Cmd::Cancel))).clicked() {
+            if (!squeeze3 || running.is_some()) && ui.add_enabled(running.is_some(), tinted(lbl("■", text), RED)).on_hover_text(tip(t("Остановить", "Stop"), &crate::keys::label(&app.settings.keys, crate::keys::Cmd::Cancel))).on_disabled_hover_text(tip(t("Остановить", "Stop"), &crate::keys::label(&app.settings.keys, crate::keys::Cmd::Cancel))).clicked() {
                 app.cancel();
             }
             if stopping {
@@ -1263,6 +1348,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                     dots = dots.color(Color32::from_rgb(230, 160, 40));
                 }
                 let r = egui::containers::menu::MenuButton::new(dots).ui(ui, |ui| {
+                    if squeeze3 && !nb && ui.add_enabled(running.is_none(), egui::Button::new(format!("⏩ {}", t("Скрипт", "Script"))).shortcut_text(crate::keys::label(&app.settings.keys, crate::keys::Cmd::RunScript))).clicked() {
+                        do_script = true;
+                        ui.close();
+                    }
                     if squeeze2 && !nb && ui.add_enabled(running.is_none(), egui::Button::new(format!("🔍 {}", t("План", "Plan"))).shortcut_text(crate::keys::label(&app.settings.keys, crate::keys::Cmd::Explain))).clicked() {
                         do_plan = true;
                         ui.close();
@@ -1312,6 +1401,9 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         if do_plan {
             app.run(&ctx, false, true);
         }
+        if do_script {
+            app.run(&ctx, true, false);
+        }
         if do_format {
             if nb { app.format_all_cells() } else { app.format() }
         }
@@ -1345,10 +1437,12 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
 pub fn status(app: &mut App, ui: &mut egui::Ui) {
     let bg = backdrop(ui.visuals());
     egui::Panel::bottom("status").frame(egui::Frame::NONE.fill(bg).inner_margin(egui::Margin { left: 8, right: 10, top: 2, bottom: 3 })).show_separator_line(false).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            let ws = app.ws().clone();
-            let tab = app.tab().clone();
-            let conn = app.tab_conn(&ws, &tab);
+        let ws = app.ws().clone();
+        let tab = app.tab().clone();
+        let conn = app.tab_conn(&ws, &tab);
+        // (Narrow: the right part whole, the left one cut short with "…".)
+        let mut goto = None;
+        egui::Sides::new().shrink_left().truncate().show(ui, |ui| {
             if let Some(c) = &conn {
                 let (dot, tip) = conn_dot(app, c);
                 ui.colored_label(dot, "●");
@@ -1372,13 +1466,17 @@ pub fn status(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             // The keys of the part that has them.
-            let keys = match app.area {
+            let keys: Option<&str> = match app.area {
                 crate::nav::Area::Editor => None,
                 crate::nav::Area::Tree => Some(t("⌨ дерево: ↑ ↓ ← → · Enter — открыть · Ctrl+Enter — рядом · Shift+F10 — меню · буквы — поиск · Esc — к коду", "⌨ tree: ↑ ↓ ← → · Enter: open · Ctrl+Enter: beside · Shift+F10: menu · letters: search · Esc: to the code")),
                 crate::nav::Area::Results => Some(t("⌨ результаты: стрелки, Home/End, PgUp/PgDn · Alt+← → — наборы · Ctrl+C · Shift+F10 — меню · Esc — к коду", "⌨ results: arrows, Home/End, PgUp/PgDn · Alt+← →: sets · Ctrl+C · Shift+F10: menu · Esc: to the code")),
                 crate::nav::Area::Outline => Some(t("⌨ структура: ↑ ↓ · Enter — перейти · Esc — к коду", "⌨ structure: ↑ ↓ · Enter: go · Esc: to the code")),
             };
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(k) = keys {
+                ui.add_space(12.0);
+                ui.add(egui::Label::new(RichText::new(k).small().color(ui.visuals().selection.stroke.color)).truncate());
+            }
+        }, |ui| {
                 let d = app.dialect_of(conn.as_deref());
                 ui.label(RichText::new(d.name()).small());
                 if let Some(rt) = app.rt.get(&tab.id) {
@@ -1393,21 +1491,19 @@ pub fn status(app: &mut App, ui: &mut egui::Ui) {
                         let r = ui.add(egui::Label::new(RichText::new(format!("⛔ {e}  ⚠ {w}")).small()).sense(egui::Sense::click()));
                         if r.on_hover_text(t("Щелчок — к первой проблеме", "Click: go to the first problem")).clicked() {
                             if let Some(i) = rt.issues.first() {
-                                let at = i.range.start;
-                                app.rt.get_mut(&tab.id).unwrap().ed.goto = Some(at);
+                                goto = Some(i.range.start);
                             }
                         }
                     } else if app.settings.check {
                         ui.label(RichText::new(format!("✔ {}", t("без ошибок", "no problems"))).small().weak());
                     }
                 }
-                // (In the room left between, cut short when it's narrow.)
-                if let Some(k) = keys {
-                    ui.add_space(12.0);
-                    ui.add(egui::Label::new(RichText::new(k).small().color(ui.visuals().selection.stroke.color)).truncate());
-                }
-            });
         });
+        if let Some(at) = goto {
+            if let Some(rt) = app.rt.get_mut(&tab.id) {
+                rt.ed.goto = Some(at);
+            }
+        }
     });
 }
 
@@ -1424,7 +1520,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         // (Its gap to the side card as wide as the one to the window's edge.)
         // (The side panel put away: a gap at the window's edge as at the right.)
         // (Grows as the panel slides away, not at once.)
-        let out = ui.ctx().animate_bool_responsive(egui::Id::new("side").with("animation"), !app.session.side_hidden);
+        let out = ui.ctx().animate_bool_responsive(egui::Id::new("side").with("animation"), !app.session.side_hidden && !fit(app, ui.ctx()).side_hide);
         let left = full.left() + gap * (1.0 - out);
         let sheet = Rect::from_min_max(Pos2::new(left, snap(ui.ctx(), row.bottom())), Pos2::new(full.right() - gap, full.bottom() - snap(ui.ctx(), 2.0)));
         if ui.ctx().data(|d| d.get_temp::<Rect>(egui::Id::new(SHEET_KEY))) != Some(sheet) {
@@ -1454,7 +1550,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         // (Its squares as the side panel's: from the window's top to as far
         // above the sheet.)
         let size = (sheet.top() - win.top() - 2.0 * m).max(16.0);
-        let hidden = app.session.side_hidden;
+        let hidden = app.session.side_hidden || fit(app, ui.ctx()).side_hide;
         let rail = side_rail(app, ui, Pos2::new(win.left() + m, win.top() + m), size);
         // (The panel put away: the tabs, and buttons on the left, after
         // the button and the menus.)
@@ -1529,7 +1625,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         // A notebook: its cells instead of the text and the results (and
         // their list beside, to go to one).
         if app.tab().is_notebook() {
-            if app.session.nb_outline {
+            if app.session.nb_outline && ui.available_width() >= OUTLINE_ROOM {
                 side_panel(app, ui, crate::outline_ui::notebook_panel);
             }
             actions = crate::notebook_ui::show(app, ui);
@@ -1540,7 +1636,9 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             ui.add_space(2.0);
         }
         let full = ui.available_height();
-        let h = if app.results_max { full - 60.0 } else { app.session.results_height.clamp(80.0, (full - 80.0).max(80.0)) };
+        // (A low window: the code keeps at least about half.)
+        let most = if full < 520.0 { (full * 0.5).max(61.0) } else { (full - 80.0).max(80.0) };
+        let h = if app.results_max { full - 60.0 } else { app.session.results_height.clamp(60.0_f32.min(most), most) };
         // (No line at its edge, none under the pointer either: egui takes
         // that from the parent's hovered / active strokes, hidden meanwhile.)
         let own = ui.style().clone();
@@ -1550,7 +1648,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             w.active.fg_stroke = Stroke::NONE;
         }
         let inner = own.clone();
-        let r = egui::Panel::bottom("results").frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 4, bottom: 0 })).show_separator_line(false).resizable(!app.results_max).default_size(h).size_range(60.0..=(full - 60.0).max(61.0)).show(ui, |ui| {
+        let r = egui::Panel::bottom("results").frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 4, bottom: 0 })).show_separator_line(false).resizable(!app.results_max).default_size(h).size_range(60.0_f32.min(most)..=if app.results_max { (full - 60.0).max(61.0) } else { most }).show(ui, |ui| {
             ui.set_style(inner);
             crate::results::panel(app, ui)
         });
@@ -1560,8 +1658,8 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             app.session.results_height = got;
             app.touch();
         }
-        // (Beside the AI's chat when there's room only.)
-        if app.session.outline && !(app.ai.open && ui.available_width() < 760.0) {
+        // (Where there's room for it beside the code only.)
+        if app.session.outline && ui.available_width() >= if app.ai.open { 760.0 } else { OUTLINE_ROOM } {
             side_panel(app, ui, crate::outline_ui::panel);
         }
         let ws = app.ws().clone();
@@ -1731,6 +1829,57 @@ pub fn held_bar(ui: &mut egui::Ui) -> bool {
     });
     ui.add_space(4.0);
     take
+}
+
+/// A workspace's tab at its narrowest (fewer shown, the rest in "⋯").
+const WS_TAB_MIN: f32 = 44.0;
+
+/// The code's width the structure panel needs beside it to be shown.
+const OUTLINE_ROOM: f32 = 620.0;
+
+/// The narrowest the sheet gets: the side panel and the AI's chat give way.
+pub const CENTER_MIN: f32 = 300.0;
+pub const SIDE_MIN: f32 = 150.0;
+pub const AI_MIN: f32 = 220.0;
+
+/// How the window's width is shared this frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fit {
+    /// The side panel put away for now (no room beside the chat).
+    pub side_hide: bool,
+    pub side_max: f32,
+    /// The side panel's width this frame (0: not shown).
+    pub side_w: f32,
+    pub ai_max: f32,
+}
+
+pub fn fit(app: &App, ctx: &egui::Context) -> Fit {
+    let avail = ctx.content_rect().width() - CENTER_MIN;
+    let chat = if app.ai.open { AI_MIN } else { 0.0 };
+    let side = !app.session.side_hidden;
+    let side_hide = side && avail - chat < SIDE_MIN;
+    let side_max = (avail - chat).clamp(SIDE_MIN, 700.0);
+    let side_w = if side && !side_hide { app.session.side_width.clamp(SIDE_MIN, side_max) } else { 0.0 };
+    let ai_max = (avail - side_w).clamp(AI_MIN, 900.0);
+    Fit { side_hide, side_max, side_w, ai_max }
+}
+
+/// A side panel's width set (kept by egui from the last frame), but while
+/// its edge is dragged: `left` — a left one (else right).
+pub fn panel_width(ctx: &egui::Context, id: egui::Id, w: f32, left: bool) {
+    if ctx.read_response(id.with("__resize")).is_some_and(|r| r.dragged()) {
+        return;
+    }
+    if let Some(mut st) = egui::containers::panel::PanelState::load(ctx, id) {
+        if (st.outer_rect.width() - w).abs() > 0.5 {
+            if left {
+                st.outer_rect.max.x = st.outer_rect.min.x + w;
+            } else {
+                st.outer_rect.min.x = st.outer_rect.max.x - w;
+            }
+            ctx.data_mut(|d| d.insert_persisted(id, st));
+        }
+    }
 }
 
 /// The structure panel at the right (the script's entities, a notebook's

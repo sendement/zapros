@@ -6180,3 +6180,54 @@ fn ai_live_show_and_write() {
     std::fs::remove_dir_all(&docs).ok();
     eprintln!("good: {good}/4");
 }
+
+/// Very small windows (chat closed and open): the workspaces' tabs short
+/// of the window's buttons, the sheet kept, the side panel's own width
+/// back once there's room; the chat's gap as the side panel's.
+#[test]
+fn tiny_windows_fit() {
+    let (mut h, _g) = harness("tiny", "select 1;\n", false);
+    h.state_mut().settings.system_titlebar = false;
+    let side_w = h.state().session.side_width;
+    for (w, hh) in [(900.0, 600.0), (640.0, 480.0), (480.0, 360.0), (360.0, 300.0)] {
+        for chat in [false, true] {
+            h.state_mut().ai.open = chat;
+            h.set_size(egui::vec2(w, hh));
+            for _ in 0..6 {
+                h.step();
+            }
+            shot(&mut h, &format!("tiny-{w}-{}", if chat { "chat" } else { "plain" }));
+            let buttons = h.get_by_label("Свернуть").rect();
+            for name in ["Отчёты", "Миграции", "Прод"] {
+                if let Some(n) = h.query_by_label(name) {
+                    assert!(n.rect().right() <= buttons.left(), "{w}×{hh} chat {chat}: {name} {:?} under the buttons {buttons:?}", n.rect());
+                }
+            }
+            if let Some(n) = h.query_by_label("Ещё пространства") {
+                assert!(n.rect().right() <= buttons.left(), "{w}: ⋯ under the buttons");
+            }
+            let sheet = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(crate::ui::SHEET_KEY))).unwrap();
+            let want = if chat && w >= crate::ui::CENTER_MIN + crate::ui::AI_MIN + 20.0 { crate::ui::CENTER_MIN - 20.0 } else if chat { 100.0 } else { (w - 20.0).min(crate::ui::CENTER_MIN - 20.0) };
+            assert!(sheet.width() >= want, "{w}×{hh} chat {chat}: the sheet {}", sheet.width());
+            // The side panel's own width kept (not the squeezed one).
+            assert!((h.state().session.side_width - side_w).abs() < 1.0 && !h.state().session.side_hidden, "{w}: side {} hidden {}", h.state().session.side_width, h.state().session.side_hidden);
+        }
+    }
+    // Wide again: the side panel as wide as before.
+    h.state_mut().ai.open = false;
+    h.set_size(egui::vec2(1280.0, 800.0));
+    for _ in 0..6 {
+        h.step();
+    }
+    let side = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(crate::ui::SHEET_KEY))).unwrap().left();
+    assert!(side > side_w - 10.0, "the side panel back to its width: the sheet starts at {side}, the panel was {side_w}");
+    // The chat's gap to the sheet as the side panel's.
+    h.state_mut().ai.open = true;
+    for _ in 0..6 {
+        h.step();
+    }
+    let sheet = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(crate::ui::SHEET_KEY))).unwrap();
+    let chat = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("ai-panel-rect"))).unwrap();
+    let gap = chat.left() - sheet.right();
+    assert!((3.0..=9.0).contains(&gap), "the chat's gap {gap}");
+}

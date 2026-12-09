@@ -47,10 +47,16 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     // Put away by its button, a double click on its edge, or its edge
     // pulled well past the narrowest (dragged back out from the window's
     // edge: there again).
-    let mut open = !app.session.side_hidden;
+    // (A small window: as wide as leaves the sheet room; beside the chat
+    // with no room at all, put away for now — not for good.)
+    let fit = crate::ui::fit(app, ui.ctx());
+    let mut open = !app.session.side_hidden && !fit.side_hide;
     let resize = egui::Id::new("side").with("__resize");
     let left = ui.available_rect_before_wrap().left();
-    let r = egui::Panel::left("side").frame(frame).show_separator_line(false).resizable(true).default_size(app.session.side_width).size_range(240.0..=700.0).show_collapsible(ui, &mut open, |ui| {
+    if open {
+        crate::ui::panel_width(ui.ctx(), egui::Id::new("side"), fit.side_w, true);
+    }
+    let r = egui::Panel::left("side").frame(frame).show_separator_line(false).resizable(true).default_size(app.session.side_width.min(fit.side_max)).size_range(240.0_f32.min(fit.side_max)..=fit.side_max).show_collapsible(ui, &mut open, |ui| {
         ui.set_style(inner_style);
         // (The gap above the icons on a whole pixel: see icon_bar.)
         ui.add_space(crate::ui::snap(ui.ctx(), 6.0));
@@ -87,13 +93,18 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     if !open && !app.session.side_hidden && pulled.is_some_and(|p| p.x - left > SIDE_AWAY) {
         open = true;
     }
+    if fit.side_hide {
+        return;
+    }
     if open == app.session.side_hidden {
         app.session.side_hidden = !open;
         app.touch();
     }
     // (Its width while sliding in or out isn't its own.)
     let animating = ui.ctx().animate_bool_responsive(egui::Id::new("side").with("animation"), open) < 1.0;
-    if let Some(r) = r.filter(|_| open && !animating) {
+    // (Its own width as the user pulls it; not as a small window squeezes it.)
+    let pulling = ui.ctx().read_response(resize).is_some_and(|r| r.dragged() || r.drag_stopped());
+    if let Some(r) = r.filter(|_| open && !animating && pulling) {
         let w = r.response.rect.width();
         if (w - app.session.side_width).abs() > 1.0 {
             app.session.side_width = w;
