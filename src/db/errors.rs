@@ -288,6 +288,8 @@ fn ora(raw: &str) -> Option<Plain> {
             }
             p.hint = Some(t("Или к ней нет доступа: проверьте схему и права", "Or there's no access to it: check the schema and grants").into());
         }
+        "ORA-00947" => p.text = t("Значений меньше, чем колонок, в которые их вставляют", "Fewer values than the columns they go into").into(),
+        "ORA-00913" => p.text = t("Значений больше, чем колонок, в которые их вставляют", "More values than the columns they go into").into(),
         "ORA-00936" => p.text = t("Не хватает выражения (поля, значения…) в этом месте", "An expression (a column, a value…) is missing here").into(),
         "ORA-00933" => p.text = t("Команда SQL не закончена как надо: лишнее в этом месте", "The SQL command isn't properly ended: something extra here").into(),
         "ORA-00923" => p.text = t("Ожидалось FROM в этом месте", "FROM expected here").into(),
@@ -1178,6 +1180,14 @@ pub fn understand(raw: &str, at: Option<usize>, sql: &str, rels: &[super::Relati
         }
     }
     add_guess(&mut p, sql, rels, d);
+    // Too few / too many values for an INSERT's columns: how many of each,
+    // which are missing.
+    if counts_mismatch(&p, raw) {
+        if let Some((hint, at)) = insert_counts(sql, rels, d) {
+            p.hint = Some(hint);
+            r = r.or(Some(at));
+        }
+    }
     // A clause word put for another (ON for WHERE…): said, the one at the
     // error's place (or the only one) first.
     if !p.unknown {
@@ -1191,6 +1201,183 @@ pub fn understand(raw: &str, at: Option<usize>, sql: &str, rels: &[super::Relati
         }
     }
     (p, r)
+}
+
+/// The error is an INSERT's values not matching its columns.
+fn counts_mismatch(p: &Plain, raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    matches!(p.code.as_deref(), Some("ORA-00947" | "ORA-00913" | "ERROR 1136")) || low.contains("insert has more target columns than expressions") || low.contains("insert has more expressions than target columns") || low.contains("column count doesn't match value count")
+}
+
+/// An INSERT's columns against its values: "the table has 9 columns, the
+/// query gives 8; missing: MNTH_ID" — and the target's place.
+fn insert_counts(sql: &str, rels: &[super::Relation], d: Dialect) -> Option<(String, Range<usize>)> {
+    let toks: Vec<Tok> = lex::lex(sql, d).into_iter().filter(|t| !t.trivia()).collect();
+    let up = |k: usize| toks.get(k).map(|t| t.text(sql).to_ascii_uppercase()).unwrap_or_default();
+    let name_of = |t: &Tok| -> String {
+        match t.kind {
+            Tk::Quoted => crate::sql::unquote(t.text(sql)).to_string(),
+            _ => t.text(sql).to_string(),
+        }
+    };
+    let ins = (0..toks.len()).find(|&k| up(k) == "INSERT" && up(k + 1) == "INTO")?;
+    // The target: a[.b]
+    let mut k = ins + 2;
+    let t0 = k;
+    let mut target = name_of(toks.get(k)?);
+    while toks.get(k + 1).is_some_and(|t| t.kind == Tk::Dot) {
+        target = format!("{target}.{}", name_of(toks.get(k + 2)?));
+        k += 2;
+    }
+    let at = toks[t0].start..toks[k].end;
+    k += 1;
+    // Its own column list, else the table's columns (as known).
+    let close = |from: usize| -> Option<usize> {
+        let mut depth = 0;
+        for (j, t) in toks.iter().enumerate().skip(from) {
+            match t.kind {
+                Tk::Open => depth += 1,
+                Tk::Close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    // The items of a list between `from` (its first token) and `to`, cut at
+    // the top level's commas.
+    let items = |from: usize, to: usize| -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let (mut depth, mut s) = (0, from);
+        for j in from..to {
+            match toks[j].kind {
+                Tk::Open => depth += 1,
+                Tk::Close => depth -= 1,
+                Tk::Comma if depth == 0 => {
+                    out.push((s, j));
+                    s = j + 1;
+                }
+                _ => {}
+            }
+        }
+        if s < to {
+            out.push((s, to));
+        }
+        out
+    };
+    let mut target_cols: Vec<String> = Vec::new();
+    let listed = toks.get(k).is_some_and(|t| t.kind == Tk::Open) && !matches!(up(k + 1).as_str(), "SELECT" | "WITH");
+    if listed {
+        let c = close(k)?;
+        target_cols = items(k + 1, c).iter().map(|&(_, b)| name_of(&toks[b - 1])).collect();
+        k = c + 1;
+    } else if let Some(cols) = cols_of(rels, &target) {
+        target_cols = cols.iter().map(|c| c.to_string()).collect();
+    }
+    if target_cols.is_empty() {
+        return None;
+    }
+    // The values: VALUES (…), or a SELECT's list (a "*" over a subquery:
+    // that one's list; over a table: its columns).
+    fn select_list(toks: &[Tok], sql: &str, from: usize, rels: &[super::Relation], depth_guard: u8) -> Option<Vec<String>> {
+        let up = |k: usize| toks.get(k).map(|t| t.text(sql).to_ascii_uppercase()).unwrap_or_default();
+        let sel = (from..toks.len()).find(|&j| up(j) == "SELECT")?;
+        let mut j = sel + 1;
+        if matches!(up(j).as_str(), "DISTINCT" | "ALL" | "UNIQUE") {
+            j += 1;
+        }
+        let start = j;
+        let mut depth = 0;
+        let mut end = toks.len();
+        for q in start..toks.len() {
+            match toks[q].kind {
+                Tk::Open => depth += 1,
+                Tk::Close => {
+                    if depth == 0 {
+                        end = q;
+                        break;
+                    }
+                    depth -= 1
+                }
+                _ if depth == 0 && up(q) == "FROM" => {
+                    end = q;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let mut items = Vec::new();
+        let (mut dd, mut s) = (0, start);
+        for q in start..end {
+            match toks[q].kind {
+                Tk::Open => dd += 1,
+                Tk::Close => dd -= 1,
+                Tk::Comma if dd == 0 => {
+                    items.push((s, q));
+                    s = q + 1;
+                }
+                _ => {}
+            }
+        }
+        if s < end {
+            items.push((s, end));
+        }
+        // "SELECT *" (or "x.*") alone: what it stands for.
+        if items.len() == 1 && toks[items[0].1 - 1].text(sql) == "*" && depth_guard < 4 {
+            if up(end) == "FROM" {
+                if toks.get(end + 1).is_some_and(|t| t.kind == Tk::Open) {
+                    return select_list(toks, sql, end + 2, rels, depth_guard + 1);
+                }
+                let t = toks.get(end + 1)?;
+                let mut name = t.text(sql).to_string();
+                let mut q = end + 1;
+                while toks.get(q + 1).is_some_and(|t| t.kind == Tk::Dot) {
+                    name = format!("{name}.{}", toks.get(q + 2)?.text(sql));
+                    q += 2;
+                }
+                return cols_of(rels, &name).map(|c| c.iter().map(|x| x.to_string()).collect());
+            }
+            return None;
+        }
+        // Each item by its name: its alias, else its last word.
+        Some(items.iter().map(|&(_, b)| {
+            let last = &toks[b - 1];
+            if last.kind == Tk::Quoted { crate::sql::unquote(last.text(sql)).to_string() } else { last.text(sql).to_string() }
+        }).collect())
+    }
+    let values: Vec<String> = if up(k) == "VALUES" {
+        let open = k + 1;
+        let c = close(open)?;
+        items(open + 1, c).iter().map(|_| String::new()).collect()
+    } else {
+        select_list(&toks, sql, k, rels, 0)?
+    };
+    let (n, v) = (target_cols.len(), values.len());
+    if n == v {
+        return None;
+    }
+    let whose = if listed { t("В списке колонок", "The column list has") } else { t("В таблице", "Table") };
+    let mut h = if listed {
+        format!("{whose} {n}, {} {v}", t("а значений", "values:"))
+    } else {
+        format!("{whose} {target} {n} {}, {} {v} {}", t("колонок", "columns"), t("а запрос даёт", "the query gives"), t("значений", "values"))
+    };
+    if v < n {
+        // Which aren't given (by name, where the values are named).
+        let got: Vec<String> = values.iter().map(|x| x.to_lowercase()).collect();
+        let missing: Vec<&String> = target_cols.iter().filter(|c| !got.contains(&c.to_lowercase())).collect();
+        if !missing.is_empty() && missing.len() <= n - v + 2 && values.iter().any(|x| !x.is_empty()) {
+            h += &format!(". {} {}", t("Не хватает:", "Missing:"), missing.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        h += &format!(". {}", t("Добавьте значения или перечислите колонки: INSERT INTO t (кол1, кол2, …) SELECT …", "Add the values, or list the columns: INSERT INTO t (col1, col2, …) SELECT …"));
+    } else {
+        h += &format!(". {}", t("Лишние значения уберите или перечислите колонки: INSERT INTO t (кол1, кол2, …)", "Drop the extra values, or list the columns: INSERT INTO t (col1, col2, …)"));
+    }
+    Some((h, at))
 }
 
 /// Of a column name's places in `sql` (the one at `r` first), one where
@@ -1438,6 +1625,33 @@ fn add_guess(p: &mut Plain, sql: &str, rels: &[super::Relation], d: Dialect) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn insert_columns_against_values() {
+        use crate::db::Relation;
+        let table = Relation {
+            schema: "NASIKOV".into(),
+            name: "DETAILS".into(),
+            cols: ["MNTH_ID", "CLNT_ID", "SUBS_ID", "AMOUNT", "START_TIME", "NAME_E", "RTPL_ID", "BRNC_ID", "CTYP_ID"].iter().map(|c| (c.to_string(), "NUMBER".to_string())).collect(),
+            ..Default::default()
+        };
+        let rels = vec![table];
+        let sql = "INSERT INTO nasikov.details\n  SELECT /*+ PARALLEL(4)*/ *\n    FROM (\n      SELECT bc.main_clnt_id clnt_id, bc.subs_id, bc.amount, bc.start_time, rp.name_e, bc.rtpl_id, ch.brnc_id, ch.ctyp_id\n        FROM calls bc JOIN rp ON 1 = 1\n      UNION ALL\n      SELECT c.clnt_id, c.subs_id, c.amount, c.navi_date, rp.name_e, sh.rtpl_id, ch.brnc_id, ch.ctyp_id FROM charges c\n    )";
+        let (p, r) = super::understand("ORA-00947: not enough values", None, sql, &rels, crate::sql::Dialect::Oracle);
+        assert!(p.text.starts_with("Значений меньше") || p.text.starts_with("Fewer values"), "{}", p.text);
+        let h = p.hint.unwrap();
+        assert!(h.contains("9") && h.contains("8") && h.contains("MNTH_ID") && !h.contains("CLNT_ID,"), "{h}");
+        assert_eq!(&sql[r.unwrap()], "nasikov.details");
+        // Its own column list, too many values.
+        let (p, _) = super::understand("ORA-00913: too many values", None, "insert into details (mnth_id, clnt_id) values (1, 2, 3)", &rels, crate::sql::Dialect::Oracle);
+        let h = p.hint.unwrap();
+        assert!(h.contains("2") && h.contains("3"), "{h}");
+        // PostgreSQL's words, a table's "*".
+        let (p, _) = super::understand("ERROR: INSERT has more target columns than expressions", None, "insert into details select * from (select 1 a, 2 b) x", &rels, crate::sql::Dialect::Postgres);
+        assert!(p.hint.is_some_and(|h| h.contains("9") && h.contains("2")));
+        // Counts alike (another error): nothing said.
+        assert!(super::insert_counts("insert into details (mnth_id) values (1)", &rels, crate::sql::Dialect::Oracle).is_none());
+    }
+
     use super::*;
 
     fn r(sql: &str, s: &str) -> Range<usize> {
