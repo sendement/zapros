@@ -1277,6 +1277,10 @@ fn directive_query(src: &str, at: usize) -> Option<Range<usize>> {
         return None;
     }
     let base = ls + lead;
+    // (The caret in the indent before the "--": not in it.)
+    if at < base {
+        return None;
+    }
     let found = crate::script::paint(comment, &mut Vec::new())?
         .into_iter()
         .find(|(r, p)| *p == crate::script::Paint::Query && base + r.start <= at && at <= base + r.end)
@@ -1289,6 +1293,22 @@ fn directive_query(src: &str, at: usize) -> Option<Range<usize>> {
         let w = src[open..at].trim_start().to_ascii_lowercase();
         (!w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic()) && ("select".starts_with(&w) || "with".starts_with(&w))).then(|| open..at)
     })
+}
+
+#[cfg(test)]
+mod directive_query_tests {
+    #[test]
+    fn caret_anywhere_on_directive_lines() {
+        // Every place on lines with an indent before the "--" (and none after).
+        for src in [" --@print(msfo_sql | sql)\n INSERT INTO t &msfo_sql\n", "\t--@set q = (sel\n", "  -- @var x = 'sel"] {
+            for at in 0..=src.len() {
+                if src.is_char_boundary(at) {
+                    let _ = super::directive_query(src, at);
+                    let _ = super::hints(src, at, crate::sql::Dialect::Oracle, &[], &[], &[], Default::default(), true, false);
+                }
+            }
+        }
+    }
 }
 
 pub fn hints(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relation], routines: &[Routine], case: Case, forced: bool, quote_schemas: bool) -> Option<Hints> {

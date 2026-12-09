@@ -6231,3 +6231,27 @@ fn tiny_windows_fit() {
     let gap = chat.left() - sheet.right();
     assert!((3.0..=9.0).contains(&gap), "the chat's gap {gap}");
 }
+
+/// Clicks all along directive lines' hidden "--" (a notebook cell of the
+/// user's: " --@print(x | sql)" with a space before and none after).
+#[test]
+fn click_on_hidden_directive_dashes() {
+    let src = "-- @var yyyymm = 202611\n-- @print(yyyymm)\n\n  SELECT 1 FROM dual\n\n --@print(msfo_sql | sql)\n INSERT INTO t &msfo_sql\n\t--@print(a)\n--@print(b)\n";
+    let (mut h, _g) = harness("hidden-dashes", src, false);
+    h.run();
+    // All over the code's first lines (the gutter's right to past the text).
+    // (The lines with an indent before their "--".)
+    for line in [5, 7] {
+        let y = 128.0 + 19.5 * line as f32;
+        let mut x = 330.0;
+        while x < 420.0 {
+            let p = egui::pos2(x, y);
+            h.event(egui::Event::PointerMoved(p));
+            h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+            h.step();
+            h.step();
+            x += 2.0;
+        }
+    }
+}
