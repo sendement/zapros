@@ -6425,4 +6425,16 @@ fn partitions_hinted_live() {
     let labels: Vec<String> = h.state().rt[&id].ed.popup.as_ref().map(|p| p.hints.items.iter().map(|i| i.label.clone()).collect()).unwrap_or_default();
     assert_eq!(labels, ["ID", "D"]);
     apply(&mut h, "DROP TABLE zz_uiparts PURGE");
+    // Oracle's packages beside the user's: DBMS_RANDOM's functions.
+    h.state_mut().tab_mut().text = String::new();
+    h.step();
+    focus_editor(&mut h, 0);
+    type_text(&mut h, "select dbms_random.st");
+    h.step();
+    let items: Vec<(String, String)> = h.state().rt[&id].ed.popup.as_ref().map(|p| p.hints.items.iter().map(|i| (i.label.clone(), i.detail.clone())).collect()).unwrap_or_default();
+    assert_eq!(items.first().map(|i| i.0.as_str()), Some("STRING"), "{items:?}");
+    shot(&mut h, "package-functions");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.step();
+    assert_eq!(h.state().tab().text.to_lowercase(), "select dbms_random.string()");
 }

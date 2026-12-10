@@ -683,7 +683,7 @@ impl Session for My {
         let mut out: Vec<Routine> = Vec::new();
         for r in rows {
             if out.last().is_none_or(|l| l.schema != r[0] || l.name != r[1]) {
-                out.push(Routine { schema: r[0].clone(), package: String::new(), name: r[1].clone(), args: Vec::new() });
+                out.push(Routine { ret: String::new(), schema: r[0].clone(), package: String::new(), name: r[1].clone(), args: Vec::new() });
             }
             if !r[2].is_empty() {
                 out.last_mut().unwrap().args.push(Arg { name: r[2].clone(), ty: r[3].clone(), mode: r[4].clone(), default: false });

@@ -1574,6 +1574,12 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
             }
         }
         items.extend(rels.iter().filter(|r| r.schema.eq_ignore_ascii_case(q)).map(|r| Item { label: r.name.clone(), insert: quote(&r.name, d), kind: Kind::Table, detail: r.schema.clone() }));
+        // package. → its functions and procedures (DBMS_RANDOM.VALUE…);
+        // schema. → its own and its packages.
+        items.extend(routine_items(routines.iter().filter(|r| r.package.eq_ignore_ascii_case(q) || (r.package.is_empty() && r.schema.eq_ignore_ascii_case(q))), false, case));
+        let mut pkgs: Vec<&str> = routines.iter().filter(|r| !r.package.is_empty() && r.schema.eq_ignore_ascii_case(q)).map(|r| r.package.as_str()).collect();
+        pkgs.dedup();
+        items.extend(pkgs.into_iter().map(|p| Item { label: p.to_string(), insert: cased_name(p, case), kind: Kind::Schema, detail: crate::i18n::t("пакет", "package").into() }));
     } else if matches!(prev.as_str(), "FROM" | "JOIN" | "APPLY" | "LATERAL" | "INTO" | "UPDATE" | "TABLE" | "TRUNCATE" | "DESCRIBE" | "DESC") || (prev == "," && before.iter().rev().find(|t| t.kind == Tk::Keyword).is_some_and(|t| t.text(&src[stmt.start..start]).eq_ignore_ascii_case("FROM"))) {
         let mut schemas: Vec<&str> = rels.iter().map(|r| r.schema.as_str()).collect();
         schemas.dedup();
@@ -1599,6 +1605,9 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
             let name = if d == Dialect::ClickHouse { f.to_string() } else { case.apply(f) };
             Item { label: f.to_string(), insert: format!("{name}($0)"), kind: Kind::Function, detail: String::new() }
         }));
+        // Routines: the user's and the database's own, packages' with
+        // their package (DBMS_RANDOM.VALUE).
+        items.extend(routine_items(routines.iter(), true, case));
         items.extend(ctes());
         items.extend(rels.iter().map(|r| Item { label: r.name.clone(), insert: qualified(r, d, quote_schemas), kind: Kind::Table, detail: r.schema.clone() }));
     }
@@ -1640,6 +1649,45 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
     scored.dedup_by(|a, b| a.1.label == b.1.label && a.1.kind == b.1.kind && a.1.detail == b.1.detail);
     let items: Vec<Item> = scored.into_iter().map(|(_, i)| i).take(60).collect();
     (!items.is_empty()).then_some(Hints { range: start..at, items })
+}
+
+/// A name as hints put it in: in the hints' case where it's a plain
+/// upper case one (Oracle's), as it is otherwise.
+fn cased_name(n: &str, case: Case) -> String {
+    if n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '$' || c == '.') { case.apply(n) } else { n.to_string() }
+}
+
+/// Routines as hints, one per name (overloads together): `whole` — with
+/// their package before the name. Called with nothing: the bare name (the
+/// brackets are the user's to add); with something to give: brackets.
+fn routine_items<'a>(routines: impl Iterator<Item = &'a Routine>, whole: bool, case: Case) -> Vec<Item> {
+    let mut groups: Vec<(String, Vec<&Routine>)> = Vec::new();
+    for r in routines {
+        let label = if whole && !r.package.is_empty() { format!("{}.{}", r.package, r.name) } else { r.name.clone() };
+        match groups.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, g)) => g.push(r),
+            None => groups.push((label, vec![r])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(label, g)| {
+            let bare = g.iter().any(|r| r.args.is_empty());
+            let name = cased_name(&label, case);
+            let insert = if bare { name } else { format!("{name}($0)") };
+            // The shortest call shown; how many more there are.
+            let r = g.iter().min_by_key(|r| r.args.len()).unwrap();
+            let args: Vec<String> = r.args.iter().map(|a| format!("{}{} {}", a.name.to_lowercase(), if a.default { "?" } else { "" }, a.ty)).collect();
+            let mut detail = format!("({})", args.join(", "));
+            if !r.ret.is_empty() {
+                detail += &format!(" → {}", r.ret);
+            }
+            if g.len() > 1 {
+                detail += &format!(" · +{}", g.len() - 1);
+            }
+            Item { label, insert, kind: Kind::Function, detail }
+        })
+        .collect()
 }
 
 fn head_chars(s: &str, n: usize) -> String {
@@ -1731,7 +1779,7 @@ mod tests {
         assert_eq!(g("insert into orders (").as_deref(), Some("id, user_id, total"));
         // Mid-line: nothing.
         assert_eq!(ghost("select a from t group by  -- x", 25, Dialect::Postgres, &rels(), &[], &[]), None);
-        let r = vec![Routine { schema: "public".into(), package: String::new(), name: "f".into(), args: vec![crate::db::Arg { name: "p_a".into(), ..Default::default() }, crate::db::Arg { name: "p_b".into(), ..Default::default() }] }];
+        let r = vec![Routine { ret: String::new(), schema: "public".into(), package: String::new(), name: "f".into(), args: vec![crate::db::Arg { name: "p_a".into(), ..Default::default() }, crate::db::Arg { name: "p_b".into(), ..Default::default() }] }];
         assert_eq!(ghost("select f(p_a => 1, ", 19, Dialect::Postgres, &rels(), &[], &r).as_deref(), Some("p_b => "));
     }
 
@@ -1781,8 +1829,8 @@ mod tests {
     #[test]
     fn calls_hint_their_parameters() {
         let r = vec![
-            Routine { schema: "public".into(), package: String::new(), name: "add_order".into(), args: vec![crate::db::Arg { name: "p_user".into(), ty: "integer".into(), mode: "IN".into(), default: false }, crate::db::Arg { name: "p_total".into(), ty: "numeric".into(), mode: "IN".into(), default: true }] },
-            Routine { schema: "SHOP".into(), package: "PKG".into(), name: "ADD_ORDER".into(), args: vec![crate::db::Arg { name: "P_X".into(), ty: "NUMBER".into(), mode: "IN OUT".into(), default: false }] },
+            Routine { ret: String::new(), schema: "public".into(), package: String::new(), name: "add_order".into(), args: vec![crate::db::Arg { name: "p_user".into(), ty: "integer".into(), mode: "IN".into(), default: false }, crate::db::Arg { name: "p_total".into(), ty: "numeric".into(), mode: "IN".into(), default: true }] },
+            Routine { ret: String::new(), schema: "SHOP".into(), package: "PKG".into(), name: "ADD_ORDER".into(), args: vec![crate::db::Arg { name: "P_X".into(), ty: "NUMBER".into(), mode: "IN OUT".into(), default: false }] },
         ];
         // Just opened: its parameters only, each to be named.
         let h = items_at("select add_order(", "add_order(", &r, false);
@@ -2127,5 +2175,40 @@ mod clause_tests {
         let h = hints("select x. from t partition (p0, p1) x join t y on 1=1", 9, Dialect::MySql, &my, &[], &[], &NO_PARTS, Case::Upper, false, false).unwrap();
         assert_eq!(h.items[0].label, "a");
         assert_eq!(scope("select 1 from s.big partition (p1) p join s.big subpartition (sp) q on 1=1", Dialect::Oracle).iter().map(|r| r.alias.as_str()).collect::<Vec<_>>(), ["p", "q"]);
+    }
+
+    #[test]
+    fn package_routines_hinted() {
+        let own = crate::sql::builtins::of(Dialect::Oracle);
+        let mut routines: Vec<Routine> = own.iter().cloned().collect();
+        routines.push(Routine { schema: "SHOP".into(), package: "PKG".into(), name: "TOTAL".into(), args: vec![crate::db::Arg { name: "P_ID".into(), ty: "NUMBER".into(), mode: "IN".into(), default: false }], ret: "NUMBER".into() });
+        routines.push(Routine { schema: "SHOP".into(), package: String::new(), name: "F_NOW".into(), args: vec![], ret: "DATE".into() });
+        let at = |src: &str, case: Case| hints(src, src.len(), Dialect::Oracle, &[], &[], &routines, &NO_PARTS, case, false, false).map(|h| h.items).unwrap_or_default();
+        // After the package's name: its own.
+        let h = at("select dbms_random.", Case::Upper);
+        let labels: Vec<&str> = h.iter().map(|i| i.label.as_str()).collect();
+        for f in ["VALUE", "STRING", "RANDOM", "NORMAL"] {
+            assert!(labels.contains(&f), "{labels:?}");
+        }
+        let v = h.iter().find(|i| i.label == "VALUE").unwrap();
+        assert_eq!((v.insert.as_str(), v.kind), ("VALUE", Kind::Function));
+        assert!(v.detail.contains("NUMBER") && v.detail.contains("+1"), "{}", v.detail);
+        let st = h.iter().find(|i| i.label == "STRING").unwrap();
+        assert_eq!(st.insert, "STRING($0)");
+        assert!(st.detail.starts_with("(opt CHAR, len NUMBER) → VARCHAR2"), "{}", st.detail);
+        assert_eq!(at("select dbms_random.st", Case::Lower)[0].insert, "string($0)");
+        // Typed from the package's start: whole names.
+        let h = at("select dbms_ran", Case::Upper);
+        assert!(h.iter().any(|i| i.label == "DBMS_RANDOM.VALUE" && i.insert == "DBMS_RANDOM.VALUE"), "{h:?}");
+        assert!(at("begin dbms_output.put", Case::Upper).iter().any(|i| i.label == "PUT_LINE"));
+        assert!(at("select utl_raw.cast_to_v", Case::Upper).iter().any(|i| i.label == "CAST_TO_VARCHAR2"));
+        // The user's: a package's, a schema's own and its packages.
+        assert_eq!(at("select pkg.", Case::Upper).iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["TOTAL"]);
+        let h = at("select shop.", Case::Upper);
+        assert!(h.iter().any(|i| i.label == "F_NOW") && h.iter().any(|i| i.label == "PKG" && i.kind == Kind::Schema), "{h:?}");
+        assert!(at("select f_n", Case::Upper).iter().any(|i| i.label == "F_NOW"));
+        // Its parameters by name in the call.
+        let h = at("select dbms_random.value(", Case::Upper);
+        assert!(h.iter().any(|i| i.label == "LOW") , "{h:?}");
     }
 }

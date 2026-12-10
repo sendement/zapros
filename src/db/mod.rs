@@ -366,6 +366,8 @@ pub struct Routine {
     pub package: String,
     pub name: String,
     pub args: Vec<Arg>,
+    /// A function's result type ("" a procedure, or not known).
+    pub ret: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

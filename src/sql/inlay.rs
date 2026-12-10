@@ -541,7 +541,7 @@ mod tests {
 
     #[test]
     fn calls_get_their_parameters_names() {
-        let r = vec![Routine { schema: "public".into(), package: String::new(), name: "add_order".into(), args: vec![Arg { name: "p_user".into(), ..Default::default() }, Arg { name: "p_total".into(), ..Default::default() }, Arg { name: "p_out".into(), mode: "OUT".into(), ..Default::default() }] }];
+        let r = vec![Routine { ret: String::new(), schema: "public".into(), package: String::new(), name: "add_order".into(), args: vec![Arg { name: "p_user".into(), ..Default::default() }, Arg { name: "p_total".into(), ..Default::default() }, Arg { name: "p_out".into(), mode: "OUT".into(), ..Default::default() }] }];
         assert_eq!(shown("select add_order(42, p_total)", Dialect::Postgres, &r), "select add_order(‹p_user =>›42, p_total)");
         // Named from the start: nothing to add.
         assert_eq!(shown("select add_order(p_user => 1, p_total => 2)", Dialect::Postgres, &r), "select add_order(p_user => 1, p_total => 2)");
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn the_call_the_caret_is_in() {
-        let r = vec![Routine { schema: "public".into(), package: String::new(), name: "add_order".into(), args: vec![Arg { name: "p_user".into(), ..Default::default() }, Arg { name: "p_total".into(), ..Default::default() }] }];
+        let r = vec![Routine { ret: String::new(), schema: "public".into(), package: String::new(), name: "add_order".into(), args: vec![Arg { name: "p_user".into(), ..Default::default() }, Arg { name: "p_total".into(), ..Default::default() }] }];
         let q = "select add_order(42, ";
         let s = signature_at(q, Dialect::Postgres, &r, q.len()).unwrap();
         assert_eq!((s.name.as_str(), s.cur, s.arrow, s.open), ("add_order", 1, true, 16));

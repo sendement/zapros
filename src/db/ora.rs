@@ -680,12 +680,14 @@ impl Session for Ora {
             let (owner, pkg, name, overload, arg, ty, mode, def) = (r.next().unwrap_or_default(), r.next().unwrap_or_default(), r.next().unwrap_or_default(), r.next().unwrap_or_default(), r.next().unwrap_or_default(), r.next().unwrap_or_default(), r.next().unwrap_or_default(), r.next().unwrap_or_default());
             let key = (owner.clone(), pkg.clone(), name.clone(), overload);
             if key != last || out.is_empty() {
-                out.push(Routine { schema: owner, package: pkg.trim().to_string(), name, args: Vec::new() });
+                out.push(Routine { ret: String::new(), schema: owner, package: pkg.trim().to_string(), name, args: Vec::new() });
                 last = key;
             }
             // (No name: a function's result, or a procedure without any.)
             if !arg.is_empty() {
                 out.last_mut().unwrap().args.push(Arg { name: arg, ty, mode: mode.replace('/', " "), default: def == "Y" });
+            } else if mode == "OUT" && !ty.is_empty() {
+                out.last_mut().unwrap().ret = ty;
             }
         }
         Ok(out)

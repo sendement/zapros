@@ -605,7 +605,7 @@ impl Session for Pg {
                 let (schema, name, names, args) = (r.next()?, r.next()?, r.next()?, r.next()?);
                 let names: Vec<&str> = names.split('\u{1}').collect();
                 let args = split_args(&args).into_iter().enumerate().map(|(k, a)| pg_arg(&a, names.get(k).copied().unwrap_or(""))).collect();
-                Some(Routine { schema, package: String::new(), name, args })
+                Some(Routine { ret: String::new(), schema, package: String::new(), name, args })
             })
             .collect())
     }

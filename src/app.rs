@@ -879,7 +879,8 @@ impl App {
         for id in ids {
             let Ok(s) = std::fs::read_to_string(hints_file(&id)) else { continue };
             if let Ok(h) = serde_json::from_str::<HintsFile>(&s) {
-                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(h.routines), keys: Arc::new(h.keys), parts: Arc::default() });
+                let routines = crate::sql::builtins::with_own(h.routines, self.dialect_of(Some(&id)));
+                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(routines), keys: Arc::new(h.keys), parts: Arc::default() });
             }
         }
     }
@@ -913,7 +914,7 @@ impl App {
         let live = self.live.get(c);
         let cached = self.hint_cache.get(c);
         let rels = live.map(|l| l.rels.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.rels.clone())).unwrap_or_default();
-        let routines = live.map(|l| l.routines.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.routines.clone())).unwrap_or_default();
+        let routines = live.map(|l| l.routines.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.routines.clone())).filter(|r| !r.is_empty()).unwrap_or_else(|| crate::sql::builtins::of(self.dialect_of(Some(c))));
         let keys = live.map(|l| l.keys.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.keys.clone())).unwrap_or_default();
         let parts = live.map(|l| l.parts.clone()).unwrap_or_default();
         Hints { rels, routines, keys, parts }
@@ -2213,7 +2214,8 @@ impl App {
                     Err(e) => self.toast(e),
                 },
                 What::Routines(r) => {
-                    l.routines = Arc::new(r);
+                    // The database's own (Oracle's packages) with them.
+                    l.routines = Arc::new(crate::sql::builtins::with_own(r, l.spec.kind.dialect()));
                     let r = l.routines.clone();
                     self.keep_hints(&ev.conn, None, Some(r), None);
                 }
