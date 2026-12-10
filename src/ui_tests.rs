@@ -6348,3 +6348,28 @@ fn ai_talks_list_long_names() {
     h.run();
     shot(&mut h, "ai-input-grey");
 }
+
+/// The chat's input and its buttons inside the card with room below, at
+/// any scale.
+#[test]
+fn chat_input_inside_the_card() {
+    for scale in [1.0, 1.25, 1.5, 1.75] {
+        let (mut h, _g) = harness_at("chat-bottom", "select 1;\n", false, scale);
+        h.state_mut().settings.ai_providers = vec![crate::ai::Provider { id: "p".into(), name: "Local".into(), api: crate::ai::Api::Ollama, url: "http://127.0.0.1:9".into(), model: "test".into() }];
+        h.state_mut().settings.ai_provider = "p".into();
+        h.state_mut().ai.open = true;
+        for _ in 0..8 {
+            h.step();
+        }
+        let card = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("ai-card-rect"))).unwrap();
+        let send = h.get_by_label_contains("Отправить").rect();
+        let input = h.get_all_by_role(egui::accesskit::Role::MultilineTextInput).map(|n| n.rect()).filter(|r| r.left() > card.left()).next().unwrap();
+        eprintln!("{scale}: card {card:?} input {input:?} send {send:?}");
+        if scale == 1.25 {
+            shot(&mut h, "chat-bottom");
+        }
+        let sheet = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(crate::ui::SHEET_KEY))).unwrap();
+        assert!((card.bottom() - sheet.bottom()).abs() < 0.5, "{scale}: the card past the sheet: {card:?} {sheet:?}");
+        assert!(send.bottom() + 6.0 <= card.bottom() && input.bottom() < send.top(), "{scale}: card {card:?} input {input:?} send {send:?}");
+    }
+}

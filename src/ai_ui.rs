@@ -661,14 +661,15 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     // (As tall as it was last frame: code put in, files, its text grown.)
     let hid = egui::Id::new("ai-input-h");
     let input_h: f32 = ui.data(|d| d.get_temp(hid)).unwrap_or(110.0);
-    let talk_h = (ui.available_height() - input_h - 8.0).max(80.0);
+    // (The separator above it counted in, and the gap before it.)
+    let talk_h = (ui.available_height() - input_h - ui.spacing().item_spacing.y).max(80.0);
     egui::ScrollArea::vertical().id_salt("ai-talk").max_height(talk_h).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         talk(app, ui);
     });
-    ui.separator();
     let top = ui.cursor().top();
+    ui.separator();
     input(app, ui);
-    let got = ui.cursor().top() - top;
+    let got = ui.cursor().top() - ui.spacing().item_spacing.y - top;
     if (got - input_h).abs() > 0.5 {
         ui.data_mut(|d| d.insert_temp(hid, got));
         ui.ctx().request_repaint();
