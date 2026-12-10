@@ -243,6 +243,12 @@ pub fn paint(app: &mut crate::app::App, ctx: &egui::Context) {
         }
         None if spot.since.is_none() => {
             spot.frames += 1;
+            // (Its place not drawn: looked for by its words then.)
+            if spot.frames >= LOOK && spot.place.is_some() {
+                spot.place = None;
+                spot.frames = 0;
+                return;
+            }
             if spot.frames >= LOOK {
                 spot.frames = 0;
                 if let Some(tx) = spot.reply.take() {

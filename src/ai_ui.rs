@@ -45,6 +45,9 @@ pub struct AiState {
     pub seen_new: std::collections::HashMap<String, String>,
     /// Files put to the next message (dropped on the chat).
     pub attached: Vec<crate::ai::attach::Got>,
+    /// Code from the editor put to the next message (shown folded above
+    /// the input).
+    pub snippets: Vec<String>,
     /// The index: what was last sent to it (a fingerprint) and when.
     pub rag_sent: u64,
     pub rag_at: Option<Instant>,
@@ -284,6 +287,9 @@ pub fn send(app: &mut App, text: String) {
             crate::ai::attach::Got::Text { name, text, cut } => m.docs.push(crate::ai::Doc { name, text, cut }),
         }
     }
+    for code in std::mem::take(&mut app.ai.snippets) {
+        m.docs.push(crate::ai::Doc { name: snippet_name(&code), text: code, cut: false });
+    }
     app.ai.history.push(m);
     app.ai.save();
     let key = if p.api.wants_key() { p.key() } else { None };
@@ -387,11 +393,10 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
             Ask::Code(code) => {
                 app.ai.open = true;
                 app.ai.focus = true;
-                let fence = if code.ends_with('\n') { "" } else { "\n" };
-                if !app.ai.draft.is_empty() && !app.ai.draft.ends_with('\n') {
-                    app.ai.draft.push('\n');
+                let code = code.trim_end().to_string();
+                if !code.trim().is_empty() && !app.ai.snippets.contains(&code) {
+                    app.ai.snippets.push(code);
                 }
-                app.ai.draft.push_str(&format!("```sql\n{code}{fence}```\n"));
             }
             Ask::Toggle => {
                 app.ai.open = !app.ai.open;
@@ -515,13 +520,20 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         crate::ui::panel_width(ui.ctx(), egui::Id::new("ai-panel"), want, false);
     }
     let r = egui::Panel::right("ai-panel")
-        .frame(egui::Frame::NONE.fill(crate::ui::backdrop(&v)).inner_margin(egui::Margin { left: 0, right: 6, top: top.round() as i8, bottom: 2 }))
+        .frame(egui::Frame::NONE.fill(crate::ui::backdrop(&v)).inner_margin(egui::Margin { left: 0, right: 6, top: 0, bottom: 0 }))
         .show_separator_line(false)
         .resizable(true)
         .default_size(want)
         .size_range(260.0_f32.min(fit.ai_max)..=fit.ai_max)
         .show_collapsible(ui, &mut open, |ui| {
             ui.set_style(inner);
+            // (Its top and bottom the sheet's own, to the pixel at any scale.)
+            let m = ui.max_rect();
+            let at = match ui.ctx().data(|d| d.get_temp::<egui::Rect>(egui::Id::new(crate::ui::SHEET_KEY))) {
+                Some(s) => egui::Rect::from_min_max(egui::pos2(m.left(), s.top()), egui::pos2(m.right(), s.bottom())),
+                None => egui::Rect::from_min_max(egui::pos2(m.left(), m.top() + top), egui::pos2(m.right(), m.bottom() - 2.0)),
+            };
+            ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
             egui::Frame::NONE
                 .fill(ground)
                 .stroke(egui::Stroke::new(1.0, edge))
@@ -530,8 +542,15 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     body(app, ui)
-                });
+                })
+                .response
+                .rect
+            })
+            .inner
         });
+    if let Some(card) = r.as_ref().map(|r| r.inner) {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("ai-card-rect"), card));
+    }
     ui.set_style(own);
     // (egui puts it away as soon as it's narrower than it may be: only
     // when pulled a good way further.)
@@ -642,13 +661,21 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     }
     // The input at the bottom; the talk above it.
     // (Taller by a row of the files put to the next message.)
-    let input_h = 110.0 + if app.ai.attached.is_empty() { 0.0 } else { 30.0 };
-    let talk_h = (ui.available_height() - input_h).max(80.0);
+    // (As tall as it was last frame: code put in, files, its text grown.)
+    let hid = egui::Id::new("ai-input-h");
+    let input_h: f32 = ui.data(|d| d.get_temp(hid)).unwrap_or(110.0);
+    let talk_h = (ui.available_height() - input_h - 8.0).max(80.0);
     egui::ScrollArea::vertical().id_salt("ai-talk").max_height(talk_h).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         talk(app, ui);
     });
     ui.separator();
+    let top = ui.cursor().top();
     input(app, ui);
+    let got = ui.cursor().top() - top;
+    if (got - input_h).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(hid, got));
+        ui.ctx().request_repaint();
+    }
 }
 
 fn open_settings(app: &mut App, ctx: &egui::Context) {
@@ -681,11 +708,14 @@ fn talk(app: &mut App, ui: &mut egui::Ui) {
                             for i in &m.images {
                                 ui.label(RichText::new(format!("🖼 {}", i.name)).small());
                             }
-                            for d in &m.docs {
+                            for d in m.docs.iter().filter(|d| !is_snippet(&d.name)) {
                                 let r = ui.label(RichText::new(format!("📄 {}", d.name)).small());
                                 r.on_hover_text(RichText::new(d.text.chars().take(1500).collect::<String>()).monospace().small());
                             }
                         });
+                    }
+                    for (j, d) in m.docs.iter().enumerate().filter(|(_, d)| is_snippet(&d.name)) {
+                        code_bubble(ui, egui::Id::new(("ai-said-code", k, j)), &d.text, false);
                     }
                 });
             }
@@ -772,6 +802,17 @@ fn take_drops(app: &mut App, ui: &egui::Ui, rect: egui::Rect) {
 }
 
 fn input(app: &mut App, ui: &mut egui::Ui) {
+    // Code from the editor, folded, above the input.
+    let mut gone = None;
+    for (k, code) in app.ai.snippets.iter().enumerate() {
+        if code_bubble(ui, egui::Id::new(("ai-snippet", k, code.len())), code, true) {
+            gone = Some(k);
+        }
+        ui.add_space(4.0);
+    }
+    if let Some(k) = gone {
+        app.ai.snippets.remove(k);
+    }
     // What goes with the next message.
     if !app.ai.attached.is_empty() {
         let mut gone = None;
@@ -800,7 +841,18 @@ fn input(app: &mut App, ui: &mut egui::Ui) {
         // (The Enter itself not typed in.)
         ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     }
-    let r = ui.add(egui::TextEdit::multiline(&mut app.ai.draft).id(id).desired_rows(3).desired_width(f32::INFINITY).hint_text(t("Спросите о коде, ошибке, данных… (Enter — отправить, Shift+Enter — перенос)", "Ask about the code, an error, the data… (Enter: send, Shift+Enter: new line)")));
+    // (On the side panel's ground, a shade darker; a long text scrolls in
+    // it, not past the chat's bottom.)
+    let ground = crate::themes::mix(crate::ui::card(ui.visuals()), Color32::BLACK, if ui.visuals().dark_mode { 0.18 } else { 0.04 });
+    let r = ui
+        .scope(|ui| {
+            ui.visuals_mut().extreme_bg_color = ground;
+            egui::ScrollArea::vertical().id_salt("ai-input-scroll").max_height(INPUT_MAX).stick_to_bottom(true).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut app.ai.draft).id(id).desired_rows(3).desired_width(f32::INFINITY).hint_text(t("Спросите о коде, ошибке, данных… (Enter — отправить, Shift+Enter — перенос)", "Ask about the code, an error, the data… (Enter: send, Shift+Enter: new line)")))
+            })
+            .inner
+        })
+        .inner;
     if app.ai.focus {
         r.request_focus();
         app.ai.focus = false;
@@ -811,7 +863,7 @@ fn input(app: &mut App, ui: &mut egui::Ui) {
                 stop(app);
             }
         } else if {
-            let ready = !app.ai.draft.trim().is_empty() || !app.ai.attached.is_empty();
+            let ready = !app.ai.draft.trim().is_empty() || !app.ai.attached.is_empty() || !app.ai.snippets.is_empty();
             ui.add_enabled(ready, egui::Button::new(format!("➤ {}", t("Отправить", "Send")))).clicked() || enter && ready
         } {
             let text = std::mem::take(&mut app.ai.draft);
@@ -1402,4 +1454,65 @@ fn chats_list(app: &mut App, ui: &mut egui::Ui) {
     if let Some(id) = open {
         app.ai.open_chat(&id);
     }
+}
+
+/// The input's tallest (taller texts scroll in it).
+const INPUT_MAX: f32 = 180.0;
+
+/// Code put to a message is named so (shown as a code bubble).
+const SNIPPET: &str = "‹/›";
+
+fn snippet_name(code: &str) -> String {
+    let n = code.lines().count();
+    format!("{SNIPPET} {} · {n} {}", t("код", "code"), t("строк", "lines"))
+}
+
+fn is_snippet(name: &str) -> bool {
+    name.starts_with(SNIPPET)
+}
+
+/// Code shown folded (its first line), unfolded on a click; with ✕ when
+/// it may be taken away. Whether ✕ was clicked.
+fn code_bubble(ui: &mut egui::Ui, id: egui::Id, code: &str, removable: bool) -> bool {
+    let mut open: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    let mut gone = false;
+    let v = ui.visuals().clone();
+    let fill = crate::themes::mix(crate::ui::card(&v), Color32::BLACK, if v.dark_mode { 0.12 } else { 0.03 });
+    let lines = code.lines().count();
+    egui::Frame::NONE.fill(fill).stroke(egui::Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color)).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let first = code.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        egui::Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let arrow = if open { "▾" } else { "▸" };
+                let head = ui.add(egui::Button::new(RichText::new(arrow).small()).frame(false)).on_hover_text(if open { t("Свернуть", "Fold") } else { t("Развернуть", "Unfold") });
+                head.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if open { "Свернуть код" } else { "Развернуть код" }));
+                if head.clicked() {
+                    open = !open;
+                }
+                ui.label(RichText::new(SNIPPET).small().color(crate::ui::BLUE));
+                if !open {
+                    let r = ui.add(egui::Label::new(RichText::new(&first).monospace().small()).truncate().sense(egui::Sense::click()));
+                    if r.on_hover_text(t("Щелчок — развернуть", "Click: unfold")).clicked() {
+                        open = true;
+                    }
+                }
+            },
+            |ui| {
+                if removable && ui.add(egui::Button::new(RichText::new("✕").small()).frame(false)).on_hover_text(t("Убрать код из сообщения", "Take the code out of the message")).clicked() {
+                    gone = true;
+                }
+                ui.label(RichText::new(format!("{lines} {}", t("строк", "lines"))).small().weak());
+            },
+        );
+        if open {
+            egui::ScrollArea::both().id_salt(id.with("scroll")).max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(code).monospace().small()).selectable(true).wrap_mode(egui::TextWrapMode::Extend));
+            });
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, open));
+    gone
 }

@@ -6073,6 +6073,13 @@ fn ai_shows_things_and_writes_tabs() {
     assert!(said.starts_with("Shown") && h.state().tab().id == first, "{said}");
     let r = h.state().spot.as_ref().unwrap().found.unwrap();
     assert!(r.top() < 80.0, "on the tab row: {r:?}");
+    // The whole tab framed, not its text.
+    assert!(r.height() >= 22.0 && r.width() > 40.0, "the tab's box: {r:?}");
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(40));
+        h.step();
+    }
+    shot(&mut h, "ai-show-tab");
     // A setting on the AI page: the settings open there, it's framed.
     let said = { let ex = tools::run(h.state_mut(), &call("show_in_app", serde_json::json!({"setting": "Индекс для поиска по смыслу"}))); wait(&mut h, ex) };
     assert!(said.starts_with("Shown"), "{said}");
@@ -6254,4 +6261,60 @@ fn click_on_hidden_directive_dashes() {
             x += 2.0;
         }
     }
+}
+
+/// The chat's card as tall as the sheet, its edges on theirs.
+#[test]
+fn chat_card_lines_up_with_the_sheet() {
+    for scale in [1.0, 1.25, 1.5, 1.75] {
+        let (mut h, _g) = harness_at("chat-edges", "select 1;\n", false, scale);
+        h.state_mut().ai.open = true;
+        for _ in 0..6 {
+            h.step();
+        }
+        let sheet = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(crate::ui::SHEET_KEY))).unwrap();
+        let card = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("ai-card-rect"))).unwrap();
+        let px = 1.0 / h.ctx.pixels_per_point();
+        eprintln!("{scale}: sheet {sheet:?} card {card:?}");
+        assert!((sheet.top() - card.top()).abs() < px * 0.5 && (sheet.bottom() - card.bottom()).abs() < px * 0.5, "{scale}: sheet {sheet:?} card {card:?}");
+    }
+}
+
+/// Code from the editor: a folded bubble over the input (not in it),
+/// unfolded on a click, sent to the model, shown so in the talk; the input
+/// keeps its place however long the text.
+#[test]
+fn ai_code_bubble() {
+    let (mut h, _g) = harness("ai-code", "select 1;\n", false);
+    let (url, got) = fake_model(vec!["{\"message\":{\"content\":\"Это выборка единицы.\"},\"done\":true}\n".into()]);
+    h.state_mut().settings.ai_providers = vec![crate::ai::Provider { id: "p".into(), name: "Local".into(), api: crate::ai::Api::Ollama, url, model: "test".into() }];
+    h.state_mut().settings.ai_provider = "p".into();
+    let code = (1..=30).map(|i| format!("select {i} as n{i} from dual")).collect::<Vec<_>>().join("\nunion all\n");
+    crate::ai_ui::ask_later(&h.ctx, crate::ai_ui::Ask::Code(code.clone()));
+    h.run();
+    assert!(h.state().ai.draft.is_empty() && h.state().ai.snippets == vec![code.clone()]);
+    shot(&mut h, "ai-code-folded");
+    h.get_by_label("Развернуть код").click();
+    h.run();
+    shot(&mut h, "ai-code-open");
+    h.get_by_label("Свернуть код").click();
+    // A long question: the Send button stays inside the chat.
+    h.state_mut().ai.draft = (1..=40).map(|i| format!("строка вопроса {i}")).collect::<Vec<_>>().join("\n");
+    for _ in 0..4 {
+        h.step();
+    }
+    let send = h.get_by_label_contains("Отправить").rect();
+    let card = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("ai-card-rect"))).unwrap();
+    assert!(send.bottom() <= card.bottom(), "send {send:?} card {card:?}");
+    shot(&mut h, "ai-code-long");
+    h.state_mut().ai.draft = "Что делает этот код?".into();
+    h.run();
+    h.get_by_label_contains("Отправить").click();
+    ai_wait(&mut h);
+    let body = got.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(body.contains("Что делает этот код?") && body.contains("select 30 as n30 from dual"), "{body}");
+    assert!(h.state().ai.snippets.is_empty());
+    h.run();
+    shot(&mut h, "ai-code-sent");
+    assert!(h.query_by_label("Развернуть код").is_some(), "a folded bubble in the talk");
 }

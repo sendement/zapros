@@ -195,7 +195,7 @@ pub fn run(app: &mut App, c: &Call) -> Exec {
                 app.tab_mut().notebook = Some(crate::config::Notebook { on: true, cells });
             }
             let title = crate::ui::tab_title(app.tab());
-            app.spot = Some(crate::spot::Spot::new(&title, None));
+            app.spot = Some(crate::spot::Spot::new(&title, None).at(egui::Id::new(("tab-rect", &app.tab().id))));
             Exec::Done(format!("Opened: tab_id {}", app.tab().id))
         }
         "list_connections" => Exec::Done(list_connections(app)),
@@ -986,7 +986,7 @@ fn show_in_app(app: &mut App, c: &Call) -> Exec {
             rt.cell_focus = Some(cell.id.clone());
             app.spot = Some(Spot::new(&format!("cell {n}"), Some(tx)).at(egui::Id::new(("cell-rect", &cell.id))));
         } else {
-            app.spot = Some(Spot::new(&crate::ui::tab_title(&tb), Some(tx)));
+            app.spot = Some(Spot::new(&crate::ui::tab_title(&tb), Some(tx)).at(egui::Id::new(("tab-rect", &tb.id))));
         }
         return wait(rx);
     }
@@ -995,7 +995,7 @@ fn show_in_app(app: &mut App, c: &Call) -> Exec {
             return err("no such board (list_boards)");
         }
         app.open_board(id);
-        app.spot = Some(Spot::new(&crate::ui::tab_title(app.tab()), Some(tx)));
+        app.spot = Some(Spot::new(&crate::ui::tab_title(app.tab()), Some(tx)).at(egui::Id::new(("tab-rect", &app.tab().id))));
         return wait(rx);
     }
     if let Some(id) = arg(c, "dashboard_id") {
@@ -1003,7 +1003,7 @@ fn show_in_app(app: &mut App, c: &Call) -> Exec {
             return err("no such dashboard (list_dashboards)");
         }
         app.open_dash(id);
-        app.spot = Some(Spot::new(&crate::ui::tab_title(app.tab()), Some(tx)));
+        app.spot = Some(Spot::new(&crate::ui::tab_title(app.tab()), Some(tx)).at(egui::Id::new(("tab-rect", &app.tab().id))));
         return wait(rx);
     }
     if let Some(id) = arg(c, "conn") {

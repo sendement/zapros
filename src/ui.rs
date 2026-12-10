@@ -609,6 +609,7 @@ fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve:
         let is_active = i == active;
         // Not chosen: a rounded box clear of the sheet's edge.
         let body = if is_active { rect } else { Rect::from_min_max(rect.min + Vec2::new(0.0, IDLE_TOP), rect.max - Vec2::new(0.0, IDLE_GAP)) };
+        crate::spot::put_place(ui.ctx(), egui::Id::new(("ws-rect", &app.session.workspaces[i].id)), body);
         if is_active {
             active_rect = Some(body);
         } else {
@@ -870,6 +871,7 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                             .inner
                         })).inner;
                     tab_h = shown.response.rect.height();
+                    crate::spot::put_place(ui.ctx(), egui::Id::new(("tab-rect", &id)), shown.response.rect);
                     let now_hovered = ui.rect_contains_pointer(shown.response.rect);
                     if now_hovered != hovered {
                         ui.ctx().data_mut(|d| d.insert_temp(hover_id, now_hovered));
