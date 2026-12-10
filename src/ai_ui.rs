@@ -588,7 +588,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new(format!("💬 {}", t("ИИ", "AI"))).strong().size(15.0));
         let provs = app.settings.ai_providers.clone();
         if let Some(cur) = provider(app) {
-            egui::ComboBox::from_id_salt("ai-model").selected_text(RichText::new(format!("{} · {}", cur.name, cur.model)).small()).width(170.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("ai-model").selected_text(RichText::new(format!("{} · {}", cur.name, cur.model)).small()).truncate().width((ui.available_width() - ICONS_W).clamp(60.0, 170.0)).show_ui(ui, |ui| {
                 for p in &provs {
                     if ui.selectable_label(p.id == cur.id, format!("{} · {}", p.name, p.model)).clicked() {
                         app.settings.ai_provider = p.id.clone();
@@ -598,9 +598,6 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
             });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if crate::ui::close_cross(ui).on_hover_text(t("Скрыть панель", "Hide the panel")).clicked() {
-                app.ai.open = false;
-            }
             let n = app.ai.chats.len();
             let list_tip = format!("{} ({n})", t("Диалоги", "Talks"));
             let r = ui.add(egui::Button::new(RichText::new("☰")).frame(false).selected(app.ai.list_open));
@@ -655,7 +652,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
     if app.ai.chats.len() > 1 || app.ai.chats.iter().any(|m| m.id != app.ai.chat_id) {
         let meta = app.ai.chats.iter().find(|m| m.id == app.ai.chat_id).cloned().unwrap_or_default();
         let name = chat_title(&meta, Some(&app.ai.history));
-        if ui.add(egui::Label::new(RichText::new(format!("🗨 {name}")).small().weak()).truncate().sense(egui::Sense::click())).on_hover_text(t("Щелчок — список диалогов", "Click: the talks' list")).clicked() {
+        if ui.add(egui::Label::new(RichText::new(format!("💬 {name}")).small().weak()).truncate().sense(egui::Sense::click())).on_hover_text(t("Щелчок — список диалогов", "Click: the talks' list")).clicked() {
             app.ai.list_open = true;
         }
     }
@@ -843,10 +840,18 @@ fn input(app: &mut App, ui: &mut egui::Ui) {
     }
     // (On the side panel's ground, a shade darker; a long text scrolls in
     // it, not past the chat's bottom.)
-    let ground = crate::themes::mix(crate::ui::card(ui.visuals()), Color32::BLACK, if ui.visuals().dark_mode { 0.18 } else { 0.04 });
+    // (Dark grey, its outline grey too, a shade lighter when in it.)
+    let vis = ui.visuals().clone();
+    let ground = crate::ui::card(&vis);
+    let line = crate::themes::mix(ground, vis.text_color(), 0.22);
+    let line_on = crate::themes::mix(ground, vis.text_color(), 0.42);
     let r = ui
         .scope(|ui| {
-            ui.visuals_mut().extreme_bg_color = ground;
+            let v = ui.visuals_mut();
+            v.extreme_bg_color = ground;
+            v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, line);
+            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, line_on);
+            v.selection.stroke = egui::Stroke::new(1.0, line_on);
             egui::ScrollArea::vertical().id_salt("ai-input-scroll").max_height(INPUT_MAX).stick_to_bottom(true).show(ui, |ui| {
                 ui.add(egui::TextEdit::multiline(&mut app.ai.draft).id(id).desired_rows(3).desired_width(f32::INFINITY).hint_text(t("Спросите о коде, ошибке, данных… (Enter — отправить, Shift+Enter — перенос)", "Ask about the code, an error, the data… (Enter: send, Shift+Enter: new line)")))
             })
@@ -1409,22 +1414,34 @@ fn chats_list(app: &mut App, ui: &mut egui::Ui) {
                     });
                     return;
                 }
-                let row = ui.horizontal(|ui| {
-                    let mut txt = RichText::new(&title);
-                    if current {
-                        txt = txt.strong();
-                    }
-                    let r = ui.add(egui::Label::new(txt).truncate().sense(egui::Sense::click()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // (The name cut short with "…", the buttons kept clear of it.)
+                let mut del_ask = None;
+                let mut rename = None;
+                let row = egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| {
+                        let mut txt = RichText::new(&title);
+                        if current {
+                            txt = txt.strong();
+                        }
+                        ui.add(egui::Label::new(txt).truncate().sense(egui::Sense::click()))
+                    },
+                    |ui| {
                         if ui.add_enabled(!(busy && current), egui::Button::new("🗑").frame(false)).on_hover_text(t("Удалить диалог", "Delete the talk")).clicked() {
-                            app.ai.del_ask = Some(m.id.clone());
+                            del_ask = Some(m.id.clone());
                         }
                         if ui.add(egui::Button::new("✏").frame(false)).on_hover_text(t("Переименовать", "Rename")).clicked() {
-                            app.ai.rename = Some((m.id.clone(), title.clone()));
+                            rename = Some((m.id.clone(), title.clone()));
                         }
-                    });
-                    r
-                });
+                    },
+                );
+                if del_ask.is_some() {
+                    app.ai.del_ask = del_ask;
+                }
+                if rename.is_some() {
+                    app.ai.rename = rename;
+                }
+                let row = egui::InnerResponse { response: row.0.clone(), inner: row.0 };
                 let meta = if m.count == 0 { t("пустой", "empty").to_string() } else { format!("{} · {} {}", m.updated, m.count, t("сообщ.", "msgs")) };
                 ui.label(RichText::new(meta).small().weak());
                 if row.inner.clicked() && !busy {
@@ -1455,6 +1472,10 @@ fn chats_list(app: &mut App, ui: &mut egui::Ui) {
         app.ai.open_chat(&id);
     }
 }
+
+/// The header's icons on the right (☰ ➕ ⚙ 📚): the model's list keeps
+/// clear of them.
+const ICONS_W: f32 = 92.0;
 
 /// The input's tallest (taller texts scroll in it).
 const INPUT_MAX: f32 = 180.0;

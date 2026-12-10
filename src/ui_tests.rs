@@ -6318,3 +6318,33 @@ fn ai_code_bubble() {
     shot(&mut h, "ai-code-sent");
     assert!(h.query_by_label("Развернуть код").is_some(), "a folded bubble in the talk");
 }
+
+/// The talks' list with long names in a narrow chat: the buttons clear of
+/// the names; the input in greys.
+#[test]
+fn ai_talks_list_long_names() {
+    let (mut h, _g) = harness("ai-talks-long", "select 1;\n", false);
+    let (url, _got) = fake_model(vec!["{\"message\":{\"content\":\"Ок\"},\"done\":true}\n".into(); 2]);
+    h.state_mut().settings.ai_providers = vec![crate::ai::Provider { id: "p".into(), name: "Local".into(), api: crate::ai::Api::Ollama, url, model: "test".into() }];
+    h.state_mut().settings.ai_provider = "p".into();
+    h.state_mut().ai.open = true;
+    h.state_mut().ai.width = 260.0;
+    for q in ["Очень длинный вопрос про выручку по всем филиалам за прошлый год с разбивкой по месяцам", "Второй длинный вопрос про миграцию таблиц и индексов в новую схему"] {
+        crate::ai_ui::send(h.state_mut(), q.into());
+        ai_wait(&mut h);
+        h.state_mut().ai.new_chat();
+    }
+    h.get_by_label("Диалоги").click();
+    h.run();
+    shot(&mut h, "ai-talks-long");
+    let pens: Vec<egui::Rect> = h.get_all_by_label("✏").map(|n| n.rect()).collect();
+    assert!(pens.len() >= 2, "{pens:?}");
+    for n in h.get_all_by_label_contains("длинный вопрос") {
+        let r = n.rect();
+        assert!(pens.iter().all(|p| (p.center().y - r.center().y).abs() > 10.0 || r.right() <= p.left()), "the name {r:?} under a button {pens:?}");
+    }
+    h.state_mut().ai.list_open = false;
+    h.state_mut().ai.draft = "вопрос".into();
+    h.run();
+    shot(&mut h, "ai-input-grey");
+}
