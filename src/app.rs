@@ -43,6 +43,9 @@ pub struct Live {
     pub rels_loading: bool,
     /// Primary and foreign keys (for the boards).
     pub keys: Arc<Vec<crate::db::Constraint>>,
+    /// Tables' partitions, asked for as hints want them.
+    pub parts: Arc<crate::sql::complete::Parts>,
+    pub parts_asked: HashMap<(String, String), std::time::Instant>,
 }
 
 /// Tables and routines for hints, as last loaded.
@@ -51,6 +54,8 @@ pub struct Hints {
     pub rels: Arc<Vec<Relation>>,
     pub routines: Arc<Vec<crate::db::Routine>>,
     pub keys: Arc<Vec<crate::db::Constraint>>,
+    /// Tables' partitions (only while connected: they change daily).
+    pub parts: Arc<crate::sql::complete::Parts>,
 }
 
 /// `Hints` on the disk.
@@ -677,7 +682,7 @@ impl App {
         // (What the tree had stays shown, looked at again once drawn.)
         self.mark_stale(&id, &[]);
         let seats = [(String::new(), Seat { worker: common, auto: crate::seats::starts_auto(&spec), pending: false, up: false })].into();
-        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default() });
+        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default(), parts: Arc::default(), parts_asked: HashMap::new() });
     }
 
     /// Commit, roll back, or switch auto-commit in a session; asks first
@@ -874,7 +879,7 @@ impl App {
         for id in ids {
             let Ok(s) = std::fs::read_to_string(hints_file(&id)) else { continue };
             if let Ok(h) = serde_json::from_str::<HintsFile>(&s) {
-                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(h.routines), keys: Arc::new(h.keys) });
+                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(h.routines), keys: Arc::new(h.keys), parts: Arc::default() });
             }
         }
     }
@@ -910,7 +915,27 @@ impl App {
         let rels = live.map(|l| l.rels.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.rels.clone())).unwrap_or_default();
         let routines = live.map(|l| l.routines.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.routines.clone())).unwrap_or_default();
         let keys = live.map(|l| l.keys.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.keys.clone())).unwrap_or_default();
-        Hints { rels, routines, keys }
+        let parts = live.map(|l| l.parts.clone()).unwrap_or_default();
+        Hints { rels, routines, keys, parts }
+    }
+
+    /// Partitions hints asked for (see editor::want_parts), from the
+    /// current tab's database: again after five minutes (new ones come).
+    fn ask_parts(&mut self, ctx: &egui::Context) {
+        let want = crate::editor::take_wanted_parts(ctx);
+        if want.is_empty() {
+            return;
+        }
+        let Some(conn) = self.tab_conn(self.ws(), self.tab()) else { return };
+        let Some(l) = self.live.get_mut(&conn) else { return };
+        for (schema, table) in want {
+            let key = (schema.to_lowercase(), table.to_lowercase());
+            if l.parts_asked.get(&key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300)) {
+                continue;
+            }
+            l.parts_asked.insert(key, std::time::Instant::now());
+            l.meta.send(Req::Partitions { schema, table });
+        }
     }
 
     fn save_tree(&mut self) {
@@ -1784,6 +1809,7 @@ impl App {
     }
 
     fn take_events(&mut self, ctx: &egui::Context) {
+        self.ask_parts(ctx);
         while let Ok(ev) = self.rx.try_recv() {
             let Some(l) = self.live.get_mut(&ev.conn) else { continue };
             let from_meta = ev.generation == l.meta.generation;
@@ -2190,6 +2216,10 @@ impl App {
                     l.routines = Arc::new(r);
                     let r = l.routines.clone();
                     self.keep_hints(&ev.conn, None, Some(r), None);
+                }
+                What::Partitions { schema, table, parts } => {
+                    Arc::make_mut(&mut l.parts).insert((schema.to_lowercase(), table.to_lowercase()), parts);
+                    ctx.request_repaint();
                 }
                 What::Keys(k) => {
                     l.keys = Arc::new(k);

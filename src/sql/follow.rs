@@ -90,7 +90,7 @@ fn tables(src: &str, toks: &[Tok]) -> Vec<Named> {
         if toks.get(end + 1).is_some_and(|t| t.kind == Tk::Open) {
             continue;
         }
-        let mut a = end + 1;
+        let mut a = super::past_partition(src, |i| toks.get(i).copied(), end + 1);
         if up(a) == "AS" {
             a += 1;
         }

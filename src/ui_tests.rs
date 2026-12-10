@@ -6373,3 +6373,56 @@ fn chat_input_inside_the_card() {
         assert!(send.bottom() + 6.0 <= card.bottom() && input.bottom() < send.top(), "{scale}: card {card:?} input {input:?} send {send:?}");
     }
 }
+
+/// Partitions hinted in `PARTITION (` from the live database, asked for
+/// as it's typed; the alias after the partition keeps its columns' hints.
+#[test]
+fn partitions_hinted_live() {
+    let Ok(v) = std::env::var("ZAPROS_TEST_ORA") else { return };
+    let p: Vec<String> = v.split(':').map(String::from).collect();
+    let (mut h, _g) = harness("oraparts", "", false);
+    let ora = Spec { id: "ora".into(), name: "ora".into(), kind: Kind::Oracle, host: p[0].clone(), port: p[1].parse().unwrap(), database: p[2].clone(), user: p[3].clone(), save_password: true, ..Default::default() };
+    crate::secrets::set("ora", &p[4]).unwrap();
+    h.state_mut().conns.list.push(ora);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "ora", None);
+    settle(&mut h);
+    let apply = |h: &mut Harness<'static, App>, sql: &str| {
+        h.state().live["ora"].meta.send(crate::db::Req::Apply { key: "parts".into(), stmts: vec![sql.into()] });
+        settle(h);
+    };
+    apply(&mut h, "BEGIN EXECUTE IMMEDIATE 'DROP TABLE zz_uiparts PURGE'; EXCEPTION WHEN OTHERS THEN NULL; END;");
+    apply(&mut h, "CREATE TABLE zz_uiparts (id NUMBER, d DATE) PARTITION BY RANGE (d) (PARTITION p_20261101 VALUES LESS THAN (DATE '2026-12-01'), PARTITION p_20261201 VALUES LESS THAN (DATE '2027-01-01'))");
+    h.state_mut().refresh_relations("ora");
+    settle(&mut h);
+    h.state_mut().tab_mut().conn = Some("ora".into());
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, 0);
+    type_text(&mut h, "select * from zz_uiparts partition (");
+    let mut labels: Vec<String> = Vec::new();
+    for _ in 0..200 {
+        h.step();
+        labels = h.state().rt[&id].ed.popup.as_ref().map(|p| p.hints.items.iter().map(|i| i.label.clone()).collect()).unwrap_or_default();
+        if !labels.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(labels, ["P_20261201", "P_20261101"]);
+    shot(&mut h, "partitions-hinted");
+    type_text(&mut h, "p_202611");
+    h.step();
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.step();
+    assert_eq!(h.state().tab().text.to_lowercase(), "select * from zz_uiparts partition (p_20261101)");
+    // The alias after it: its columns.
+    let text = "select z. from zz_uiparts partition (P_20261101) z";
+    h.state_mut().tab_mut().text = text.into();
+    h.step();
+    focus_editor(&mut h, 9);
+    key(&mut h, egui::Key::Space, egui::Modifiers::COMMAND);
+    h.step();
+    let labels: Vec<String> = h.state().rt[&id].ed.popup.as_ref().map(|p| p.hints.items.iter().map(|i| i.label.clone()).collect()).unwrap_or_default();
+    assert_eq!(labels, ["ID", "D"]);
+    apply(&mut h, "DROP TABLE zz_uiparts PURGE");
+}

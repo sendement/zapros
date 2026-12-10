@@ -631,6 +631,24 @@ impl Session for Ora {
         Ok(qualify(out, &[me]))
     }
 
+    fn partitions(&mut self, schema: Option<&str>, table: &str) -> Res<Vec<super::Part>> {
+        let owner = match schema {
+            Some(s) => s.to_string(),
+            None => self.rows("SELECT USER FROM dual", &[])?.remove(0).remove(0),
+        };
+        let mut out = Vec::new();
+        for (sql, sub) in [
+            ("SELECT partition_name, high_value FROM all_tab_partitions WHERE table_owner = :1 AND table_name = :2 ORDER BY partition_position DESC", false),
+            ("SELECT subpartition_name, high_value FROM all_tab_subpartitions WHERE table_owner = :1 AND table_name = :2 ORDER BY partition_name DESC, subpartition_position DESC", true),
+        ] {
+            for r in self.rows(sql, &[&owner, &table])? {
+                let mut r = r.into_iter();
+                out.push(super::Part { name: r.next().unwrap_or_default(), sub, bound: short_bound(&r.next().unwrap_or_default()) });
+            }
+        }
+        Ok(out)
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         let rows = self.rows(
             "SELECT DECODE(c.constraint_type, 'P', 'p', 'f'), c.owner, c.table_name, c.constraint_name, cc.column_name,
@@ -745,3 +763,42 @@ fn qualify_unit(text: &str, ty: &str, schema: &str) -> String {
     format!("{}\"{}\".{}", &rest[..name_at], schema.replace('"', "\"\""), tail)
 }
 
+/// A partition's HIGH_VALUE made short: `TO_DATE(' 2027-01-01 00:00:00',
+/// 'SYYYY-MM-DD…')` (or a TIMESTAMP) → `< 2027-01-01`; dates in a list as
+/// dates; MAXVALUE, numbers and the rest as they are (a range's with `<`).
+pub fn short_bound(v: &str) -> String {
+    let v = v.trim();
+    let mut out = String::new();
+    let mut rest = v;
+    let mut dates = 0;
+    while let Some(i) = rest.find("TO_DATE(' ").or_else(|| rest.find("TIMESTAMP' ")) {
+        let after = &rest[i..];
+        let q = after.find('\'').unwrap_or(0) + 1;
+        let body = &after[q..];
+        let Some(e) = body.find('\'') else { break };
+        let d = body[..e].trim();
+        let d = d.strip_suffix(" 00:00:00").unwrap_or(d);
+        out += &rest[..i];
+        out += d;
+        dates += 1;
+        // Past the call's bracket (TO_DATE) or the literal.
+        let tail = &body[e + 1..];
+        rest = if after.starts_with("TO_DATE") { tail.find(')').map_or("", |c| &tail[c + 1..]) } else { tail };
+    }
+    out += rest;
+    let one = dates == 1 && !out.contains(',');
+    if one || out.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') && !out.is_empty() || out == "MAXVALUE" { format!("< {out}") } else { out }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    #[test]
+    fn bounds_made_short() {
+        assert_eq!(super::short_bound("TO_DATE(' 2027-01-01 00:00:00', 'SYYYY-MM-DD HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')"), "< 2027-01-01");
+        assert_eq!(super::short_bound("TIMESTAMP' 2026-12-01 06:00:00'"), "< 2026-12-01 06:00:00");
+        assert_eq!(super::short_bound("202612"), "< 202612");
+        assert_eq!(super::short_bound("MAXVALUE"), "< MAXVALUE");
+        assert_eq!(super::short_bound("'RU', 'KZ'"), "'RU', 'KZ'");
+        assert_eq!(super::short_bound(""), "");
+    }
+}

@@ -71,12 +71,24 @@ impl Popup {
     }
 }
 
+fn wanted_parts_id() -> egui::Id {
+    egui::Id::new("want-parts")
+}
+
+/// Partitions an editor's hints want of the database (schema, table),
+/// for the app to ask for; taken once a frame.
+pub fn take_wanted_parts(ctx: &egui::Context) -> Vec<(String, String)> {
+    ctx.data_mut(|d| d.remove_temp::<Vec<(String, String)>>(wanted_parts_id())).unwrap_or_default()
+}
+
 /// What an editor keeps between frames.
 #[derive(Default)]
 pub struct EditorState {
     pub popup: Option<Popup>,
     /// What's likely typed next (shown dimmed at this place; Tab takes it).
     pub ghost: Option<(usize, String)>,
+    /// A table's partitions asked for, hinted once they're in.
+    parts_wait: Option<(String, String)>,
     job: Option<(u64, LayoutJob)>,
     /// Dimmed words between the text's (UNION sides' names, parameters'),
     /// as of the text with this hash.
@@ -169,6 +181,8 @@ pub struct Ctx<'a> {
     pub lent: &'a [Relation],
     /// Functions and procedures, for their parameters in a call.
     pub routines: &'a [crate::db::Routine],
+    /// Tables' partitions known so far (see want_parts).
+    pub parts: &'a crate::sql::complete::Parts,
     /// Rows it takes at least (a notebook's cell: as many as its text has).
     pub rows: usize,
     /// Shown, selectable, not changed (another window is typing in it).
@@ -2482,11 +2496,27 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let moved = st.cursor.is_some_and(|(p, _)| p != c) && !out.changed;
         if moved && !forced {
             st.popup = None;
+            st.parts_wait = None;
         }
-        let want = forced || (out.changed && st.popup.is_some()) || (cx.settings.hints_auto && word_char && out.changed);
+        let mut want = forced || (out.changed && st.popup.is_some()) || (cx.settings.hints_auto && word_char && out.changed);
+        // The partitions asked for are in: hinted now.
+        if st.parts_wait.as_ref().is_some_and(|(s, t)| cx.parts.contains_key(&(s.to_lowercase(), t.to_lowercase()))) {
+            st.parts_wait = None;
+            want = true;
+        }
         if want {
+            if let Some((s, t)) = complete::partition_target(text, c, cx.dialect, cx.rels) {
+                // (Asked each time: the app keeps them a while.)
+                let known = cx.parts.contains_key(&(s.to_lowercase(), t.to_lowercase()));
+                let w = (s, t);
+                ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<(String, String)>>(wanted_parts_id()).push(w.clone()));
+                ctx.request_repaint();
+                if !known {
+                    st.parts_wait = Some(w);
+                }
+            }
             let forced = forced || st.popup.as_ref().is_some_and(|p| p.forced);
-            match complete::hints(text, c, cx.dialect, cx.rels, cx.lent, cx.routines, cx.settings.hint_case, forced, cx.settings.hint_quote_schemas) {
+            match complete::hints(text, c, cx.dialect, cx.rels, cx.lent, cx.routines, cx.parts, cx.settings.hint_case, forced, cx.settings.hint_quote_schemas) {
                 Some(h) => {
                     let typed_first = cx.settings.hints_typed_first;
                     // The same hint stays picked as the list changes (with

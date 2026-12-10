@@ -16,6 +16,8 @@ pub enum Kind {
     /// From the query's own SELECT (GROUP BY, ORDER BY), an aggregate (HAVING).
     Expr,
     Join,
+    /// A table's partition in `PARTITION (…)`.
+    Partition,
     /// The query's next clause (GROUP BY at its end, HAVING after it…).
     Clause,
     Column,
@@ -32,6 +34,7 @@ impl Kind {
             Kind::Param => "≔",
             Kind::Expr => "≡",
             Kind::Join => "⋈",
+            Kind::Partition => "◫",
             Kind::Clause => "¶",
             Kind::Column => "▸",
             Kind::Table => "▦",
@@ -57,6 +60,70 @@ pub struct Hints {
     /// The word being typed (replaced by the item).
     pub range: Range<usize>,
     pub items: Vec<Item>,
+}
+
+/// Tables' partitions known so far, by (schema, table) in lower case.
+pub type Parts = std::collections::BTreeMap<(String, String), Vec<crate::db::Part>>;
+pub static NO_PARTS: Parts = Parts::new();
+
+/// The table whose partition's typed at the end of `before` (the
+/// statement's tokens, spaces aside): `FROM s.t PARTITION (p1, |`; with
+/// whether it's a subpartition and the names already given.
+fn partition_here(src: &str, before: &[Tok], d: Dialect) -> Option<(Option<String>, String, bool, Vec<String>)> {
+    if !matches!(d, Dialect::Oracle | Dialect::MySql) {
+        return None;
+    }
+    let mut k = before.len();
+    let mut given = Vec::new();
+    loop {
+        k = k.checked_sub(1)?;
+        match before[k].kind {
+            Tk::Open => break,
+            Tk::Comma => {}
+            Tk::Word | Tk::Quoted => given.push(ident_text(src, &before[k])?),
+            _ => return None,
+        }
+    }
+    let up = |j: Option<usize>| j.and_then(|j| before.get(j)).filter(|t| matches!(t.kind, Tk::Keyword | Tk::Word)).map(|t| t.text(src).to_ascii_uppercase()).unwrap_or_default();
+    let sub = match up(k.checked_sub(1)).as_str() {
+        "PARTITION" => false,
+        "SUBPARTITION" => true,
+        _ => return None,
+    };
+    let n = k.checked_sub(2)?;
+    let name = |j: usize| before.get(j).filter(|t| matches!(t.kind, Tk::Word | Tk::Quoted)).map(|t| (ident_text(src, t).unwrap_or_default(), t.kind == Tk::Quoted));
+    let (table, tq) = name(n)?;
+    let (schema, first) = match n.checked_sub(2) {
+        Some(m) if before[m + 1].kind == Tk::Dot => (Some(name(m)?), m),
+        _ => (None, n),
+    };
+    // Where a table's named: FROM, JOIN, INTO… or FROM's comma.
+    let lead = first.checked_sub(1).map(|j| &before[j])?;
+    if !(lead.kind == Tk::Comma || matches!(up(Some(first - 1)).as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO" | "TABLE" | "ONLY")) {
+        return None;
+    }
+    // Oracle's bare names are upper case.
+    let fold = |(n, q): (String, bool)| if d == Dialect::Oracle && !q { n.to_uppercase() } else { n };
+    Some((schema.map(fold), fold((table, tq)), sub, given))
+}
+
+/// The table (schema, name) whose partition's being typed at `at`, as the
+/// database calls it: for asking it the partitions.
+pub fn partition_target(src: &str, at: usize, d: Dialect, rels: &[Relation]) -> Option<(String, String)> {
+    let at = at.min(src.len());
+    let start = src[..at].char_indices().rev().take_while(|(_, c)| c.is_alphanumeric() || *c == '_' || *c == '$').last().map_or(at, |(i, _)| i);
+    let stmt = super::statement_at(src, at, d, true).unwrap_or(0..src.len());
+    let text = &src[stmt.start..start];
+    let before: Vec<Tok> = lex::lex(text, d).into_iter().filter(|t| !t.trivia()).collect();
+    let (schema, table, _, _) = partition_here(text, &before, d)?;
+    Some(target_of(schema, table, rels))
+}
+
+fn target_of(schema: Option<String>, table: String, rels: &[Relation]) -> (String, String) {
+    match find(rels, &Ref { alias: String::new(), schema: schema.clone(), table: table.clone() }) {
+        Some(r) => (r.schema.clone(), r.name.clone()),
+        None => (schema.unwrap_or_default(), table),
+    }
 }
 
 /// A table in a statement: what it's called there, and what it is.
@@ -207,7 +274,7 @@ fn scoped(src: &str, toks: &[Tok], of: &[usize]) -> Vec<(Ref, usize)> {
         if toks.get(end + 1).is_some_and(|t| t.kind == Tk::Open) {
             continue;
         }
-        let mut a = end + 1;
+        let mut a = super::past_partition(src, |i| toks.get(i).copied(), end + 1);
         if up(a) == "AS" {
             a += 1;
         }
@@ -1304,18 +1371,18 @@ mod directive_query_tests {
             for at in 0..=src.len() {
                 if src.is_char_boundary(at) {
                     let _ = super::directive_query(src, at);
-                    let _ = super::hints(src, at, crate::sql::Dialect::Oracle, &[], &[], &[], Default::default(), true, false);
+                    let _ = super::hints(src, at, crate::sql::Dialect::Oracle, &[], &[], &[], &super::NO_PARTS, Default::default(), true, false);
                 }
             }
         }
     }
 }
 
-pub fn hints(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relation], routines: &[Routine], case: Case, forced: bool, quote_schemas: bool) -> Option<Hints> {
+pub fn hints(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relation], routines: &[Routine], parts: &Parts, case: Case, forced: bool, quote_schemas: bool) -> Option<Hints> {
     let at = at.min(src.len());
     // In a directive's query: the query's own hints.
     if let Some(q) = src.contains('@').then(|| directive_query(src, at)).flatten() {
-        let h = hints_here(&src[q.clone()], at - q.start, d, rels, lent, routines, case, forced, quote_schemas)?;
+        let h = hints_here(&src[q.clone()], at - q.start, d, rels, lent, routines, parts, case, forced, quote_schemas)?;
         return Some(Hints { range: q.start + h.range.start..q.start + h.range.end, items: h.items });
     }
     if src.contains('@') {
@@ -1336,14 +1403,14 @@ pub fn hints(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relati
                 last = (r.start as isize + before) as usize + n;
                 before += *n as isize - r.len() as isize;
             }
-            if let Some(h) = hints_here(&text, new_at, d, rels, lent, routines, case, forced, quote_schemas) {
+            if let Some(h) = hints_here(&text, new_at, d, rels, lent, routines, parts, case, forced, quote_schemas) {
                 if h.range.start >= last {
                     return Some(Hints { range: back(h.range.start)..back(h.range.end), items: h.items });
                 }
             }
         }
     }
-    hints_here(src, at, d, rels, lent, routines, case, forced, quote_schemas)
+    hints_here(src, at, d, rels, lent, routines, parts, case, forced, quote_schemas)
 }
 
 /// A script's text with its &x put in (script::resolved), `at` moved
@@ -1386,7 +1453,7 @@ fn shift(map: &[(Range<usize>, usize)], at: usize) -> Option<isize> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relation], routines: &[Routine], case: Case, forced: bool, quote_schemas: bool) -> Option<Hints> {
+fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relation], routines: &[Routine], parts: &Parts, case: Case, forced: bool, quote_schemas: bool) -> Option<Hints> {
     let toks = lex::lex(src, d);
     if toks.iter().any(|t| t.start < at && (at < t.end || (t.open || t.kind == Tk::LineComment) && at <= t.end) && matches!(t.kind, Tk::Str | Tk::LineComment | Tk::BlockComment | Tk::Quoted)) {
         return None;
@@ -1398,6 +1465,34 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
         before[s..].trim_matches(|c| c == '"' || c == '`').to_string()
     });
     let stmt = super::statement_at(src, at, d, true).unwrap_or(0..src.len());
+    // A table's partition: its own, nothing else (even before a letter's typed).
+    if qualifier.is_none() {
+        let text = &src[stmt.start..start];
+        let b: Vec<Tok> = lex::lex(text, d).into_iter().filter(|t| !t.trivia()).collect();
+        if let Some((schema, table, sub, given)) = partition_here(text, &b, d) {
+            let key = target_of(schema, table, rels);
+            let list = parts.get(&(key.0.to_lowercase(), key.1.to_lowercase()))?;
+            let p = prefix.to_lowercase();
+            let (part, subpart) = (crate::i18n::t("партиция", "partition"), crate::i18n::t("подпартиция", "subpartition"));
+            let mut items: Vec<(u8, Item)> = list
+                .iter()
+                .filter(|x| x.sub == sub && !given.iter().any(|g| g.eq_ignore_ascii_case(&x.name)))
+                .filter_map(|x| {
+                    let l = x.name.to_lowercase();
+                    let rank = if l.starts_with(&p) { 0 } else if l.contains(&p) { 1 } else { return None };
+                    let bound = x.bound.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let what = if x.sub { subpart } else { part };
+                    let detail = if bound.is_empty() { what.to_string() } else { format!("{what} · {}", head_chars(&bound, 60)) };
+                    let insert = if super::is_keyword(&x.name, d) || !x.name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') { quote(&x.name, d) } else { x.name.clone() };
+                    Some((rank, Item { label: x.name.clone(), insert, kind: Kind::Partition, detail }))
+                })
+                .collect();
+            // (Stable: the newest first, as the server gave them.)
+            items.sort_by_key(|(r, _)| *r);
+            let items: Vec<Item> = items.into_iter().map(|(_, i)| i).take(200).collect();
+            return (!items.is_empty()).then_some(Hints { range: start..at, items });
+        }
+    }
     // A routine's call at an argument's start: its parameters by name.
     let call = if qualifier.is_none() {
         let b: Vec<Tok> = lex::lex(&src[stmt.start..start], d).into_iter().filter(|t| !t.trivia()).collect();
@@ -1547,6 +1642,13 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
     (!items.is_empty()).then_some(Hints { range: start..at, items })
 }
 
+fn head_chars(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
 fn subsequence(p: &str, s: &str) -> bool {
     let mut it = s.chars();
     p.chars().all(|c| it.any(|x| x == c))
@@ -1570,12 +1672,12 @@ mod tests {
 
     fn labels_at(src: &str, at: &str, lent: &[Relation]) -> Vec<(String, String)> {
         let at = src.find(at).unwrap() + at.len();
-        hints(src, at, Dialect::Postgres, &rels(), lent, &[], Case::Upper, true, false).map(|h| h.items.into_iter().filter(|i| i.kind == Kind::Column || i.kind == Kind::Table).map(|i| (i.label, i.detail)).collect()).unwrap_or_default()
+        hints(src, at, Dialect::Postgres, &rels(), lent, &[], &NO_PARTS, Case::Upper, true, false).map(|h| h.items.into_iter().filter(|i| i.kind == Kind::Column || i.kind == Kind::Table).map(|i| (i.label, i.detail)).collect()).unwrap_or_default()
     }
 
     fn items_at(src: &str, at: &str, routines: &[Routine], forced: bool) -> Vec<Item> {
         let at = src.find(at).unwrap() + at.len();
-        hints(src, at, Dialect::Postgres, &rels(), &[], routines, Case::Upper, forced, false).map(|h| h.items).unwrap_or_default()
+        hints(src, at, Dialect::Postgres, &rels(), &[], routines, &NO_PARTS, Case::Upper, forced, false).map(|h| h.items).unwrap_or_default()
     }
 
     #[test]
@@ -1639,7 +1741,7 @@ mod tests {
         let ora = vec![Relation { schema: "SHOP".into(), name: "ORDERS".into(), cols: vec![("CUSTOMER_ID".into(), "NUMBER".into()), ("TOTAL".into(), "NUMBER".into())], qualify: false, written: false }];
         let src = "select s.customer_id, s.\"Sum\" from (select customer_id, sum(total) \"Sum\" from orders group by customer_id) s group by s.";
         let at = src.len();
-        let h = hints(src, at, Dialect::Oracle, &ora, &[], &[], Case::Upper, true, false).unwrap();
+        let h = hints(src, at, Dialect::Oracle, &ora, &[], &[], &NO_PARTS, Case::Upper, true, false).unwrap();
         let cols: Vec<(&str, &str)> = h.items.iter().filter(|i| i.kind == Kind::Column).map(|i| (i.label.as_str(), i.insert.as_str())).collect();
         assert_eq!(cols, [("customer_id", "customer_id"), ("Sum", "\"Sum\"")]);
         // A * over a real table: its own names, quoted where they must be.
@@ -1671,7 +1773,7 @@ mod tests {
     fn alias_after_null() {
         let ora = vec![Relation { schema: "SHOP".into(), name: "ORDERS".into(), cols: vec![("ID".into(), "NUMBER".into())], qualify: false, written: false }];
         let src = "select s. from (select id, null note, 1 one, case when 1 = 1 then 2 end two, true yes from orders) s";
-        let h = hints(src, src.find("s.").unwrap() + 2, Dialect::Oracle, &ora, &[], &[], Case::Upper, true, false).unwrap();
+        let h = hints(src, src.find("s.").unwrap() + 2, Dialect::Oracle, &ora, &[], &[], &NO_PARTS, Case::Upper, true, false).unwrap();
         let cols: Vec<&str> = h.items.iter().filter(|i| i.kind == Kind::Column).map(|i| i.label.as_str()).collect();
         assert_eq!(cols, ["id", "note", "one", "two", "yes"]);
     }
@@ -1751,12 +1853,12 @@ mod tests {
     #[test]
     fn alias_columns() {
         let src = "select u. from users u";
-        let h = hints(src, 9, Dialect::Postgres, &rels(), &[], &[], Case::Upper, false, false).unwrap();
+        let h = hints(src, 9, Dialect::Postgres, &rels(), &[], &[], &NO_PARTS, Case::Upper, false, false).unwrap();
         assert_eq!(h.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), vec!["id", "name"]);
-        let h = hints("select o. from orders o", 9, Dialect::Postgres, &rels(), &[], &[], Case::Upper, false, false).unwrap();
+        let h = hints("select o. from orders o", 9, Dialect::Postgres, &rels(), &[], &[], &NO_PARTS, Case::Upper, false, false).unwrap();
         assert_eq!(h.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), vec!["id", "user_id", "total"]);
         let src = "select o.to from orders as o";
-        let h = hints(src, 11, Dialect::Postgres, &rels(), &[], &[], Case::Upper, false, false).unwrap();
+        let h = hints(src, 11, Dialect::Postgres, &rels(), &[], &[], &NO_PARTS, Case::Upper, false, false).unwrap();
         assert_eq!(h.items[0].label, "total");
         assert_eq!(h.range, 9..11);
     }
@@ -1764,10 +1866,10 @@ mod tests {
     #[test]
     fn tables_after_from_and_joins() {
         let src = "select * from us";
-        let h = hints(src, src.len(), Dialect::Postgres, &rels(), &[], &[], Case::Upper, false, false).unwrap();
+        let h = hints(src, src.len(), Dialect::Postgres, &rels(), &[], &[], &NO_PARTS, Case::Upper, false, false).unwrap();
         assert_eq!(h.items[0].label, "users");
         let src = "select * from users u join orders o on ";
-        let h = hints(src, src.len(), Dialect::Postgres, &rels(), &[], &[], Case::Upper, true, false).unwrap();
+        let h = hints(src, src.len(), Dialect::Postgres, &rels(), &[], &[], &NO_PARTS, Case::Upper, true, false).unwrap();
         assert_eq!(h.items[0].insert, "o.user_id = u.id");
     }
 
@@ -1776,19 +1878,19 @@ mod tests {
         let mut r = rels();
         r.push(Relation { schema: "sales".into(), name: "invoices".into(), cols: vec![("id".into(), "int".into())], qualify: true, written: false });
         let src = "select * from inv";
-        let h = hints(src, src.len(), Dialect::Postgres, &r, &[], &[], Case::Upper, false, false).unwrap();
+        let h = hints(src, src.len(), Dialect::Postgres, &r, &[], &[], &NO_PARTS, Case::Upper, false, false).unwrap();
         assert_eq!(h.items[0].insert, "sales.invoices");
         // Its columns by alias all the same.
-        let h = hints("select i. from sales.invoices i", 9, Dialect::Postgres, &r, &[], &[], Case::Upper, false, false).unwrap();
+        let h = hints("select i. from sales.invoices i", 9, Dialect::Postgres, &r, &[], &[], &NO_PARTS, Case::Upper, false, false).unwrap();
         assert_eq!(h.items[0].label, "id");
     }
 
     #[test]
     fn keywords_by_case_and_none_in_strings() {
-        let h = hints("sel", 3, Dialect::Postgres, &[], &[], &[], Case::Lower, false, false).unwrap();
+        let h = hints("sel", 3, Dialect::Postgres, &[], &[], &[], &NO_PARTS, Case::Lower, false, false).unwrap();
         assert!(h.items.iter().any(|i| i.insert == "select"));
         assert_eq!(h.items[0].kind, Kind::Snippet);
-        assert!(hints("select 'fro", 11, Dialect::Postgres, &[], &[], &[], Case::Upper, false, false).is_none());
+        assert!(hints("select 'fro", 11, Dialect::Postgres, &[], &[], &[], &NO_PARTS, Case::Upper, false, false).is_none());
     }
 
     #[test]
@@ -1797,7 +1899,7 @@ mod tests {
         let h = |src: &str| {
             let at = src.find('‸').unwrap();
             let src = src.replace('‸', "");
-            hints(&src, at, Dialect::ClickHouse, &[], &[], &[], Case::Upper, false, false).map(|h| (h.range.clone(), h.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>(), h.items.iter().map(|i| i.insert.clone()).collect::<Vec<_>>()))
+            hints(&src, at, Dialect::ClickHouse, &[], &[], &[], &NO_PARTS, Case::Upper, false, false).map(|h| (h.range.clone(), h.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>(), h.items.iter().map(|i| i.insert.clone()).collect::<Vec<_>>()))
         };
         let (_, labels, ins) = h("  -- @fo‸").unwrap();
         assert_eq!(labels, ["for"]);
@@ -1813,7 +1915,7 @@ mod tests {
         let hs = |src: &str| {
             let at = src.find('‸').unwrap();
             let src = src.replace('‸', "");
-            hints(&src, at, Dialect::ClickHouse, &users, &[], &[], Case::Upper, true, false).map(|h| h.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>()).unwrap_or_default()
+            hints(&src, at, Dialect::ClickHouse, &users, &[], &[], &NO_PARTS, Case::Upper, true, false).map(|h| h.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>()).unwrap_or_default()
         };
         assert_eq!(hs("-- @set q = 'select u.‸ from users u'")[..2], ["id", "name"]);
         assert!(hs("-- @set q = 'sel‸").iter().any(|l| l == "SELECT"), "{:?}", hs("-- @set q = 'sel‸"));
@@ -1853,7 +1955,7 @@ mod tests {
         let h = |src: &str| {
             let at = src.find('‸').unwrap();
             let src = src.replace('‸', "");
-            hints(&src, at, Dialect::Oracle, &r, &[], &[], Case::Upper, false, false).map(|h| (src[h.range.clone()].to_string(), h.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>()))
+            hints(&src, at, Dialect::Oracle, &r, &[], &[], &NO_PARTS, Case::Upper, false, false).map(|h| (src[h.range.clone()].to_string(), h.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>()))
         };
         let head = "-- @var call_mnth = 202606 | date yyyymm | string mmyyyy\n";
         // By its alias.
@@ -1890,14 +1992,14 @@ mod tests {
     fn schemas_quoted_when_asked() {
         let r = vec![Relation { schema: "sales".into(), name: "invoices".into(), cols: vec![("id".into(), "int".into())], qualify: true, written: false }];
         let src = "select * from inv";
-        let plain = hints(src, src.len(), Dialect::Postgres, &r, &[], &[], Case::Upper, false, false).unwrap();
+        let plain = hints(src, src.len(), Dialect::Postgres, &r, &[], &[], &NO_PARTS, Case::Upper, false, false).unwrap();
         assert!(plain.items.iter().any(|i| i.insert == "sales.invoices"));
-        let quoted = hints(src, src.len(), Dialect::Postgres, &r, &[], &[], Case::Upper, false, true).unwrap();
+        let quoted = hints(src, src.len(), Dialect::Postgres, &r, &[], &[], &NO_PARTS, Case::Upper, false, true).unwrap();
         assert!(quoted.items.iter().any(|i| i.insert == "\"sales\".invoices"), "{:?}", quoted.items.iter().map(|i| &i.insert).collect::<Vec<_>>());
-        let ch = hints(src, src.len(), Dialect::ClickHouse, &r, &[], &[], Case::Upper, false, true).unwrap();
+        let ch = hints(src, src.len(), Dialect::ClickHouse, &r, &[], &[], &NO_PARTS, Case::Upper, false, true).unwrap();
         assert!(ch.items.iter().any(|i| i.insert == "`sales`.invoices"));
         let s = "select * from sal";
-        let schema = hints(s, s.len(), Dialect::Postgres, &r, &[], &[], Case::Upper, false, true).unwrap();
+        let schema = hints(s, s.len(), Dialect::Postgres, &r, &[], &[], &NO_PARTS, Case::Upper, false, true).unwrap();
         assert!(schema.items.iter().any(|i| i.insert == "\"sales\""), "{:?}", schema.items.iter().map(|i| &i.insert).collect::<Vec<_>>());
     }
 
@@ -1905,7 +2007,7 @@ mod tests {
     #[test]
     fn clickhouse_default_database() {
         let r = vec![Relation { schema: "default".into(), name: "orders".into(), cols: vec![("id".into(), "UInt64".into()), ("total".into(), "Float64".into())], qualify: true, written: false }];
-        let ins = |src: &str, at: usize| hints(src, at, Dialect::ClickHouse, &r, &[], &[], Case::Upper, false, false).map(|h| h.items.iter().map(|i| i.insert.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        let ins = |src: &str, at: usize| hints(src, at, Dialect::ClickHouse, &r, &[], &[], &NO_PARTS, Case::Upper, false, false).map(|h| h.items.iter().map(|i| i.insert.clone()).collect::<Vec<_>>()).unwrap_or_default();
         // Put in bare: `default` is a fine name there.
         let src = "select * from ord";
         assert!(ins(src, src.len()).contains(&"default.orders".to_string()), "{:?}", ins(src, src.len()));
@@ -1946,7 +2048,7 @@ mod clause_tests {
     use super::*;
 
     fn first(src: &str, d: Dialect) -> Vec<String> {
-        hints(src, src.len(), d, &[], &[], &[], Case::Upper, false, false).map(|h| h.items.iter().take(2).map(|i| i.label.clone()).collect()).unwrap_or_default()
+        hints(src, src.len(), d, &[], &[], &[], &NO_PARTS, Case::Upper, false, false).map(|h| h.items.iter().take(2).map(|i| i.label.clone()).collect()).unwrap_or_default()
     }
 
     #[test]
@@ -1964,7 +2066,7 @@ mod clause_tests {
         assert_ne!(first("select a from users g", pg).first().map(String::as_str), Some("GROUP BY"));
         // Not twice, nor HAVING with no GROUP BY.
         assert_ne!(first("select a from users group by a order by a g", pg).first().map(String::as_str), Some("GROUP BY"));
-        let clauses = |src: &str| hints(src, src.len(), pg, &[], &[], &[], Case::Upper, false, false).map(|h| h.items.iter().filter(|i| i.kind == Kind::Clause).count()).unwrap_or(0);
+        let clauses = |src: &str| hints(src, src.len(), pg, &[], &[], &[], &NO_PARTS, Case::Upper, false, false).map(|h| h.items.iter().filter(|i| i.kind == Kind::Clause).count()).unwrap_or(0);
         assert_eq!(clauses("select a from users where x = 1 h"), 0);
         // In a subquery: its own clauses.
         assert_eq!(first("select * from (select a from users where id > 1 g", pg)[0], "GROUP BY");
@@ -1972,7 +2074,7 @@ mod clause_tests {
 
     #[test]
     fn special_joins_hinted() {
-        let all = |src: &str, d| hints(src, src.len(), d, &[], &[], &[], Case::Upper, false, false).map(|h| h.items.iter().filter(|i| i.kind == Kind::Clause).map(|i| i.label.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        let all = |src: &str, d| hints(src, src.len(), d, &[], &[], &[], &NO_PARTS, Case::Upper, false, false).map(|h| h.items.iter().filter(|i| i.kind == Kind::Clause).map(|i| i.label.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let ora = all("select * from a x c", Dialect::Oracle);
         assert!(ora.contains(&"CROSS APPLY".to_string()) && ora.contains(&"CROSS JOIN".to_string()), "{ora:?}");
         assert_eq!(all("select * from a x cross a", Dialect::Oracle), ["APPLY"]);
@@ -1989,7 +2091,41 @@ mod clause_tests {
         // CROSS APPLY's table: the tables offered.
         let src = "select * from a x cross apply ";
         let r = vec![Relation { schema: "s".into(), name: "orders".into(), cols: vec![], qualify: false, written: false }];
-        let h = hints(src, src.len(), Dialect::Oracle, &r, &[], &[], Case::Upper, true, false).unwrap();
+        let h = hints(src, src.len(), Dialect::Oracle, &r, &[], &[], &NO_PARTS, Case::Upper, true, false).unwrap();
         assert!(h.items.iter().any(|i| i.kind == Kind::Table && i.label == "orders"));
+    }
+
+    #[test]
+    fn partitions_hinted_and_alias_kept() {
+        use crate::db::Part;
+        let ora = vec![Relation { schema: "S".into(), name: "BIG".into(), cols: vec![("ID".into(), "NUMBER".into()), ("MNTH".into(), "DATE".into())], qualify: true, written: false }];
+        let part = |n: &str, sub: bool| Part { name: n.into(), sub, bound: if sub { String::new() } else { "< 2026-12-01".into() } };
+        let mut parts = Parts::new();
+        parts.insert(("s".into(), "big".into()), vec![part("P_20261201", false), part("P_20261101", false), part("SP_A", true)]);
+        let at = |src: &str, p: &Parts| hints(src, src.len(), Dialect::Oracle, &ora, &[], &[], p, Case::Upper, false, false).map(|h| h.items);
+        // Right after the bracket: all the partitions, newest first, no subpartitions.
+        let h = at("SELECT * FROM s.big PARTITION (", &parts).unwrap();
+        assert_eq!(h.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["P_20261201", "P_20261101"]);
+        assert!(h.iter().all(|i| i.kind == Kind::Partition) && h[0].detail.contains("2026-12-01"), "{h:?}");
+        // By what's typed, any case; one given not again; SUBPARTITION its own.
+        assert_eq!(at("SELECT * FROM s.big PARTITION (p_202611", &parts).unwrap()[0].label, "P_20261101");
+        assert!(at("select * from s.big partition (P_20261201, ", &parts).unwrap().iter().all(|i| i.label != "P_20261201"));
+        assert_eq!(at("SELECT * FROM s.big SUBPARTITION (", &parts).unwrap()[0].label, "SP_A");
+        // Not known yet: nothing, and the table to ask about.
+        assert!(at("SELECT * FROM s.big PARTITION (", &NO_PARTS).is_none());
+        assert_eq!(partition_target("select * from s.big partition (", usize::MAX, Dialect::Oracle, &ora), Some(("S".into(), "BIG".into())));
+        assert_eq!(partition_target("select * from big partition (p", usize::MAX, Dialect::Oracle, &ora), Some(("S".into(), "BIG".into())));
+        assert_eq!(partition_target("select * from s.big where x in (", usize::MAX, Dialect::Oracle, &ora), None);
+        assert_eq!(partition_target("select sum(x) over (partition by ", usize::MAX, Dialect::Oracle, &ora), None);
+        assert_eq!(partition_target("select * from s.big partition (", usize::MAX, Dialect::Postgres, &ora), None);
+        // The alias after the partition: its columns.
+        for src in ["SELECT p. FROM s.big PARTITION (p_20261101) p", "SELECT p. FROM s.big SUBPARTITION (sp_a) AS p", "SELECT p. FROM s.big PARTITION FOR (DATE '2026-11-05') p"] {
+            let h = hints(src, 9, Dialect::Oracle, &ora, &[], &[], &parts, Case::Upper, false, false).unwrap();
+            assert_eq!(h.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["ID", "MNTH"], "{src}");
+        }
+        let my = vec![Relation { schema: "shop".into(), name: "t".into(), cols: vec![("a".into(), "int".into())], qualify: false, written: false }];
+        let h = hints("select x. from t partition (p0, p1) x join t y on 1=1", 9, Dialect::MySql, &my, &[], &[], &NO_PARTS, Case::Upper, false, false).unwrap();
+        assert_eq!(h.items[0].label, "a");
+        assert_eq!(scope("select 1 from s.big partition (p1) p join s.big subpartition (sp) q on 1=1", Dialect::Oracle).iter().map(|r| r.alias.as_str()).collect::<Vec<_>>(), ["p", "q"]);
     }
 }

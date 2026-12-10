@@ -92,6 +92,39 @@ const LITE: &[&str] = &["AUTOINCREMENT", "PRAGMA", "VACUUM", "ATTACH", "DETACH",
 
 /// A word that may come before JOIN in a join's name (LEFT, OUTER, GLOBAL,
 /// ANY, ASOF, ARRAY…), or before APPLY (CROSS, OUTER).
+/// Past a table's partition, if one's named after it (Oracle, MySQL):
+/// `PARTITION (p1)`, `SUBPARTITION (sp)`, `PARTITION FOR (…)`, from `k`
+/// (the token after the table's name; `tok` gives the tokens without
+/// spaces) to the one after the bracket; `k` itself otherwise.
+pub fn past_partition(src: &str, tok: impl Fn(usize) -> Option<Tok>, k: usize) -> usize {
+    let word = |j: usize| tok(j).filter(|t| matches!(t.kind, Tk::Keyword | Tk::Word)).map(|t| t.text(src).to_ascii_uppercase()).unwrap_or_default();
+    if !matches!(word(k).as_str(), "PARTITION" | "SUBPARTITION") {
+        return k;
+    }
+    let mut j = k + 1;
+    if word(j) == "FOR" {
+        j += 1;
+    }
+    if !tok(j).is_some_and(|t| t.kind == Tk::Open) {
+        return k;
+    }
+    let mut depth = 0;
+    while let Some(t) = tok(j) {
+        match t.kind {
+            Tk::Open => depth += 1,
+            Tk::Close => {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    j
+}
+
 pub fn join_word(w: &str) -> bool {
     matches!(w, "LEFT" | "RIGHT" | "FULL" | "INNER" | "OUTER" | "CROSS" | "NATURAL" | "GLOBAL" | "ANY" | "ALL" | "ASOF" | "SEMI" | "ANTI" | "PASTE" | "ARRAY")
 }

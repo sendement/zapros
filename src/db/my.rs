@@ -640,6 +640,34 @@ impl Session for My {
         Ok(qualify(super::pg::group_relations(rows), &[current]))
     }
 
+    fn partitions(&mut self, schema: Option<&str>, table: &str) -> Res<Vec<super::Part>> {
+        let db = match schema {
+            Some(s) => literal(s),
+            None => "database()".to_string(),
+        };
+        let rows = self.rows(
+            &format!(
+                "SELECT partition_name, coalesce(subpartition_name, ''), coalesce(partition_description, '') FROM information_schema.partitions
+                  WHERE table_schema = {db} AND table_name = {} AND partition_name IS NOT NULL ORDER BY partition_ordinal_position DESC, subpartition_ordinal_position DESC",
+                literal(table)
+            ),
+            &[],
+        )?;
+        let mut out: Vec<super::Part> = Vec::new();
+        for r in rows {
+            let [p, sp, d] = <[String; 3]>::try_from(r).unwrap_or_default();
+            if !out.iter().any(|x| !x.sub && x.name == p) {
+                out.push(super::Part { name: p, sub: false, bound: d.clone() });
+            }
+            if !sp.is_empty() {
+                out.push(super::Part { name: sp, sub: true, bound: d });
+            }
+        }
+        // Partitions first, their subpartitions after.
+        out.sort_by_key(|x| x.sub);
+        Ok(out)
+    }
+
     fn routines(&mut self) -> Res<Vec<Routine>> {
         let rows = self.rows(
             &format!(

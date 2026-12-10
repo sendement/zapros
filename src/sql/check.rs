@@ -368,7 +368,7 @@ fn unknown_names(src: &str, s: &[&Tok], words: &[String], depth: &[i32], d: Dial
         if s.get(end + 1).is_some_and(|t| t.kind == Tk::Open || t.kind == Tk::Dot) {
             continue;
         }
-        let mut a = end + 1;
+        let mut a = super::past_partition(src, |i| s.get(i).map(|t| **t), end + 1);
         if words.get(a).is_some_and(|w| w == "AS") {
             a += 1;
         }

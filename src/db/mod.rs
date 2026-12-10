@@ -347,6 +347,16 @@ pub struct Relation {
     pub written: bool,
 }
 
+/// A table's partition (or subpartition), for hints in `PARTITION (…)`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Part {
+    pub name: String,
+    pub sub: bool,
+    /// What it holds, as the server says (Oracle's HIGH_VALUE, MySQL's
+    /// description), when it says.
+    pub bound: String,
+}
+
 /// A function or procedure, with its parameters (for hints in its call).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -446,6 +456,11 @@ pub trait Session: Send {
     /// Functions and procedures with their parameters (where the
     /// database names them).
     fn routines(&mut self) -> Res<Vec<Routine>> {
+        Ok(Vec::new())
+    }
+    /// A table's partitions and subpartitions (the newest first), where
+    /// a query may name them (`schema` None: the session's own).
+    fn partitions(&mut self, _schema: Option<&str>, _table: &str) -> Res<Vec<Part>> {
         Ok(Vec::new())
     }
     /// Primary and foreign keys of the user's tables.
@@ -635,6 +650,8 @@ pub enum Req {
     /// (INSERTs), progress told; failed or stopped, `undo` (DROP) runs.
     Import { key: String, make: Vec<String>, rows: Vec<String>, undo: String },
     Relations { schemas: Vec<String> },
+    /// A table's partitions, for hints.
+    Partitions { schema: String, table: String },
     Tx(TxOp),
     /// The server's session `id` ended (from the other session).
     Kill { id: String },
@@ -705,6 +722,7 @@ pub enum What {
     Relations(Result<Vec<Relation>, String>),
     Routines(Vec<Routine>),
     Keys(Vec<Constraint>),
+    Partitions { schema: String, table: String, parts: Vec<Part> },
     /// Where the transaction stands (after a run or a commit).
     Tx { auto: bool, pending: bool },
     TxDone { op: TxOp, result: Result<(), String> },
@@ -1249,6 +1267,11 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
                     Err(Failure::new("no connection"))
                 };
                 tell(What::Searched { q, code, found: found.map_err(|f| f.message) });
+            }
+            Req::Partitions { schema, table } => {
+                // (Can't tell: none, not asked again soon.)
+                let parts = if ensure(&mut session) { session.as_mut().unwrap().partitions((!schema.is_empty()).then_some(schema.as_str()), &table).unwrap_or_default() } else { Vec::new() };
+                tell(What::Partitions { schema, table, parts });
             }
             Req::Locate { schema, name, call } => {
                 let found = if ensure(&mut session) { session.as_mut().unwrap().locate(schema.as_deref(), &name, call) } else { Err(Failure::new("no connection")) };

@@ -69,6 +69,7 @@ fn statement(src: &str, code: &[(usize, Tok)], out: &mut Vec<(usize, Alias)>) {
     let mut columns: Vec<(usize, String)> = Vec::new();
     // A table's alias at `k` ([AS] name), if it's there.
     let alias_at = |k: usize| -> Option<usize> {
+        let k = super::past_partition(src, |i| code.get(i).map(|c| c.1), k);
         let a = if kw(k, "AS") { k + 1 } else { k };
         (is_name(a) && !code.get(a + 1).is_some_and(|c| matches!(c.1.kind, Tk::Dot | Tk::Open))).then_some(a)
     };
@@ -256,7 +257,9 @@ mod tests {
         assert_eq!(s, ["shop", "shop", "zapros", "s2", "app"]);
         // An alias right after NULL, TRUE or a CASE's END.
         assert_eq!(found("select null note, true yes, case when x then 1 end two from t"), vec![("note".into(), Column), ("yes".into(), Column), ("two".into(), Column)]);
-        // Statements apart: an alias of one isn't the next one's.
+        // After a table's partition.
+        assert_eq!(found("select p.id from sh.big partition (p_20261101) p join sh.big subpartition (sp) q on q.id = p.id"), vec![("p".into(), Table), ("sh".into(), Schema), ("p".into(), Table), ("sh".into(), Schema), ("q".into(), Table), ("q".into(), Table), ("p".into(), Table)]);
+                // Statements apart: an alias of one isn't the next one's.
         assert_eq!(found("select 1 from t a; select a.x from b").len(), 1);
     }
 }

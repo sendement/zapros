@@ -930,6 +930,45 @@ fn routines_on_real_servers() {
     }
 }
 
+/// Partitions for hints: Oracle's (with subpartitions, the newest first)
+/// and MySQL's, of a table named as hints resolve it.
+#[test]
+fn partitions_on_real_servers() {
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_ORA", Kind::Oracle) {
+        let mut s = open(&sp, &pw).unwrap();
+        s.run_limit("begin execute immediate 'drop table zz_parts purge'; exception when others then null; end;", 0, &mut |_| {}).ok();
+        s.run_limit(
+            "create table zz_parts (id number, d date) partition by range (d) subpartition by hash (id) subpartitions 2
+               (partition p_20261101 values less than (date '2026-12-01'), partition p_20261201 values less than (date '2027-01-01'))",
+            0,
+            &mut |_| {},
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        let p = s.partitions(None, "ZZ_PARTS").unwrap();
+        let names: Vec<&str> = p.iter().filter(|x| !x.sub).map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["P_20261201", "P_20261101"]);
+        assert_eq!(p[0].bound, "< 2027-01-01");
+        assert_eq!(p.iter().filter(|x| x.sub).count(), 4);
+        let me = rows(s.run_limit("select user from dual", 1, &mut |_| {}).unwrap()).rows[0][0].clone().unwrap();
+        assert_eq!(s.partitions(Some(&me), "ZZ_PARTS").unwrap().len(), 6);
+        // The query with one named and an alias after it runs.
+        s.run_limit("select z.id from zz_parts partition (p_20261101) z", 1, &mut |_| {}).unwrap_or_else(|e| panic!("{}", e.message));
+        s.run_limit("drop table zz_parts purge", 0, &mut |_| {}).unwrap();
+        assert!(s.partitions(None, "ZZ_PARTS").unwrap().is_empty());
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_MY", Kind::MySql) {
+        let mut s = open(&sp, &pw).unwrap();
+        s.run_limit("drop table if exists zz_parts", 0, &mut |_| {}).unwrap();
+        s.run_limit("create table zz_parts (id int, d date) partition by range (to_days(d)) (partition p_20261101 values less than (to_days('2026-12-01')), partition p_20261201 values less than (to_days('2027-01-01')))", 0, &mut |_| {})
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let p = s.partitions(None, "zz_parts").unwrap();
+        assert_eq!(p.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["p_20261201", "p_20261101"]);
+        assert!(!p[0].bound.is_empty());
+        s.run_limit("select z.id from zz_parts partition (p_20261101, p_20261201) z", 1, &mut |_| {}).unwrap_or_else(|e| panic!("{}", e.message));
+        s.run_limit("drop table zz_parts", 0, &mut |_| {}).unwrap();
+    }
+}
+
 /// Cyrillic through Oracle whatever NLS_LANG says (run this one with
 /// NLS_LANG set to a single-byte charset too): code compiled with it in
 /// comments, strings, a quoted name and an error message; read back from
