@@ -1576,7 +1576,7 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
         items.extend(rels.iter().filter(|r| r.schema.eq_ignore_ascii_case(q)).map(|r| Item { label: r.name.clone(), insert: quote(&r.name, d), kind: Kind::Table, detail: r.schema.clone() }));
         // package. → its functions and procedures (DBMS_RANDOM.VALUE…);
         // schema. → its own and its packages.
-        items.extend(routine_items(routines.iter().filter(|r| r.package.eq_ignore_ascii_case(q) || (r.package.is_empty() && r.schema.eq_ignore_ascii_case(q))), false, case));
+        items.extend(routine_items(routines.iter().filter(|r| r.package.eq_ignore_ascii_case(q) || (r.package.is_empty() && r.schema.eq_ignore_ascii_case(q))), false, case, ""));
         let mut pkgs: Vec<&str> = routines.iter().filter(|r| !r.package.is_empty() && r.schema.eq_ignore_ascii_case(q)).map(|r| r.package.as_str()).collect();
         pkgs.dedup();
         items.extend(pkgs.into_iter().map(|p| Item { label: p.to_string(), insert: cased_name(p, case), kind: Kind::Schema, detail: crate::i18n::t("пакет", "package").into() }));
@@ -1607,7 +1607,10 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
         }));
         // Routines: the user's and the database's own, packages' with
         // their package (DBMS_RANDOM.VALUE).
-        items.extend(routine_items(routines.iter(), true, case));
+        // (Only by a letter typed: there may be tens of thousands.)
+        if !prefix.is_empty() {
+            items.extend(routine_items(routines.iter(), true, case, prefix));
+        }
         items.extend(ctes());
         items.extend(rels.iter().map(|r| Item { label: r.name.clone(), insert: qualified(r, d, quote_schemas), kind: Kind::Table, detail: r.schema.clone() }));
     }
@@ -1658,16 +1661,37 @@ fn cased_name(n: &str, case: Case) -> String {
 }
 
 /// Routines as hints, one per name (overloads together): `whole` — with
-/// their package before the name. Called with nothing: the bare name (the
-/// brackets are the user's to add); with something to give: brackets.
-fn routine_items<'a>(routines: impl Iterator<Item = &'a Routine>, whole: bool, case: Case) -> Vec<Item> {
+/// their package before the name; only those holding `typed` (any case).
+/// Called with nothing: the bare name (the brackets are the user's to
+/// add); with something to give: brackets.
+fn routine_items<'a>(routines: impl Iterator<Item = &'a Routine>, whole: bool, case: Case, typed: &str) -> Vec<Item> {
+    let typed = typed.to_lowercase();
     let mut groups: Vec<(String, Vec<&Routine>)> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // A letter or two: by their start only (most names hold one).
+    let short = typed.len() < 3;
+    let fits = |n: &str| if short { n.len() >= typed.len() && n.as_bytes()[..typed.len()].eq_ignore_ascii_case(typed.as_bytes()) } else { contains_lower(n, &typed) };
     for r in routines {
-        let label = if whole && !r.package.is_empty() { format!("{}.{}", r.package, r.name) } else { r.name.clone() };
-        match groups.iter_mut().find(|(l, _)| *l == label) {
-            Some((_, g)) => g.push(r),
-            None => groups.push((label, vec![r])),
+        // (Cheap first: the name itself must hold it, or the package.)
+        if !typed.is_empty() && !fits(&r.name) && !(whole && fits(&r.package)) {
+            continue;
         }
+        let label = if whole && !r.package.is_empty() { format!("{}.{}", r.package, r.name) } else { r.name.clone() };
+        if !typed.is_empty() && !label.to_lowercase().contains(&typed) {
+            continue;
+        }
+        match at.get(&label) {
+            Some(&k) => groups[k].1.push(r),
+            None => {
+                at.insert(label.clone(), groups.len());
+                groups.push((label, vec![r]));
+            }
+        }
+    }
+    // (Of so many only a few are shown: those starting with it first.)
+    if groups.len() > 200 {
+        groups.sort_by_key(|(l, _)| !l.to_lowercase().starts_with(&typed));
+        groups.truncate(200);
     }
     groups
         .into_iter()
@@ -1688,6 +1712,17 @@ fn routine_items<'a>(routines: impl Iterator<Item = &'a Routine>, whole: bool, c
             Item { label, insert, kind: Kind::Function, detail }
         })
         .collect()
+}
+
+/// `s` holds `lower` (already lower case), any case, without allocating
+/// for ASCII.
+fn contains_lower(s: &str, lower: &str) -> bool {
+    if s.is_ascii() && lower.is_ascii() {
+        let (h, n) = (s.as_bytes(), lower.as_bytes());
+        n.is_empty() || h.windows(n.len()).any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
+    } else {
+        s.to_lowercase().contains(lower)
+    }
 }
 
 fn head_chars(s: &str, n: usize) -> String {
@@ -2210,5 +2245,20 @@ mod clause_tests {
         // Its parameters by name in the call.
         let h = at("select dbms_random.value(", Case::Upper);
         assert!(h.iter().any(|i| i.label == "LOW") , "{h:?}");
+    }
+
+    #[test]
+    fn many_routines_stay_quick() {
+        // A big database's: tens of thousands of routines in packages.
+        let routines: Vec<Routine> = (0..40_000).map(|i| Routine { schema: "S".into(), package: format!("PKG_{}", i / 20), name: format!("PROC_{i}"), args: vec![], ret: String::new() }).collect();
+        let rels: Vec<Relation> = (0..20_000).map(|i| Relation { schema: "S".into(), name: format!("T_{i}"), cols: vec![("ID".into(), "NUMBER".into())], qualify: false, written: false }).collect();
+        let t = std::time::Instant::now();
+        for src in ["select a", "select p", "select pkg_1", "select x from t where proc_12"] {
+            hints(src, src.len(), Dialect::Oracle, &rels, &[], &routines, &NO_PARTS, Case::Upper, false, false);
+        }
+        // (Grouping them by name once took seconds here.)
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        let h = hints("select pkg_12.", 14, Dialect::Oracle, &rels, &[], &routines, &NO_PARTS, Case::Upper, false, false).unwrap();
+        assert_eq!(h.items.len(), 20);
     }
 }
