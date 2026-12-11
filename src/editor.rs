@@ -119,8 +119,12 @@ pub struct EditorState {
     pub folds: Vec<usize>,
     /// The caret: where, and since when (for the same-word marks).
     caret_since: Option<(usize, std::time::Instant)>,
-    /// (layout key, word) → where the word is (bytes).
-    words: Option<(u64, String, Vec<usize>)>,
+    /// The places of the name under the caret, as of a layout key.
+    pub(crate) words: Option<Words>,
+    /// F2: a name being renamed.
+    pub(crate) rename: Option<Rename>,
+    /// The name's places are lit now (for the marks by the scroll bar).
+    words_lit: bool,
     /// (layout key, byte under the pointer) → its bracket pair.
     hover_pair: Option<(u64, usize, Option<(usize, usize)>)>,
     /// Cursor (bytes) as of the last frame: (primary, secondary).
@@ -145,6 +149,45 @@ pub struct EditorState {
     pub text_rect: Option<egui::Rect>,
     /// (text hash, cursor) → bracket pair and the statement there.
     around: Option<(u64, usize, Option<(usize, usize)>, Option<Range<usize>>)>,
+}
+
+/// Where the name at `at` is used (and defined), as of the layout `key`.
+pub(crate) struct Words {
+    key: u64,
+    at: usize,
+    pub places: Vec<Range<usize>>,
+    pub defs: Vec<Range<usize>>,
+}
+
+/// A name being renamed (F2): its places, the new name typed so far.
+pub(crate) struct Rename {
+    places: Vec<Range<usize>>,
+    defs: Vec<Range<usize>>,
+    /// The text it was asked for (an edit meanwhile ends it).
+    of: u64,
+    new: String,
+    /// The box's spot: the caret's place's start.
+    at: usize,
+    first: bool,
+}
+
+/// F2 at `at`: the name there to be renamed, its places marked.
+fn start_rename(st: &mut EditorState, text: &str, at: usize, cx: &Ctx) -> bool {
+    let Some(s) = crate::sql::refs::rename_places(text, cx.dialect, at, cx.settings.blank_line_splits) else { return false };
+    let Some(here) = s.at.iter().find(|r| r.start <= at && at <= r.end).cloned() else { return false };
+    st.popup = None;
+    st.sig = None;
+    st.rename = Some(Rename { new: text[here.clone()].to_string(), at: here.start, places: s.at, defs: s.defs, of: text_hash(text), first: true });
+    true
+}
+
+/// "мест", "места", "место" after a number.
+fn ru_places(n: usize) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, x) if x != 11 => "место",
+        (2..=4, x) if !(12..=14).contains(&x) => "места",
+        _ => "мест",
+    }
 }
 
 fn text_hash(s: &str) -> u64 {
@@ -1635,6 +1678,9 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                     }
                 }
             }
+            if !cx.read_only && crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Rename) {
+                start_rename(st, text, p, cx);
+            }
             if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::BlockComment) {
                 let (s, e) = toggle_block(text, a, b, cx.dialect);
                 new_sel = Some((e, s));
@@ -2187,24 +2233,26 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
         let k = st.job.as_ref().map_or(0, |j| j.0);
         let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '#';
-        // The word: picked whole, or under a caret resting a while.
-        let mut word: Option<String> = None;
+        // The word: picked whole, or under a caret resting a while (and
+        // where it is).
+        let mut word: Option<(String, usize)> = None;
         if let Some((p, q)) = sel {
             let (a, b) = (p.min(q).min(text.len()), p.max(q).min(text.len()));
             if a < b && b - a <= 128 && text.is_char_boundary(a) && text.is_char_boundary(b) {
                 let w = &text[a..b];
                 if w.chars().count() >= 2 && w.chars().all(is_word) {
-                    word = Some(w.to_string());
+                    word = Some((w.to_string(), a));
                 }
             } else if a == b {
                 match st.caret_since {
                     Some((x, since)) if x == a => {
-                        let wait = std::time::Duration::from_millis(600);
+                        let wait = std::time::Duration::from_millis(300);
                         if since.elapsed() >= wait {
                             let s0 = text[..a].char_indices().rev().take_while(|(_, c)| is_word(*c)).last().map_or(a, |(i, _)| i);
                             let s1 = text[a..].char_indices().find(|(_, c)| !is_word(*c)).map_or(text.len(), |(i, _)| a + i);
-                            if s1 > s0 && text[s0..s1].chars().count() >= 2 && !text[s0..s1].chars().all(|c| c.is_ascii_digit()) {
-                                word = Some(text[s0..s1].to_string());
+                            // (One letter too: an alias's places are its statement's.)
+                            if s1 > s0 && !text[s0..s1].chars().all(|c| c.is_ascii_digit()) {
+                                word = Some((text[s0..s1].to_string(), s0));
                             }
                         } else if has_focus {
                             ctx.request_repaint_after(wait - since.elapsed());
@@ -2235,27 +2283,55 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             let z = output.galley.pos_from_cursor(CCursor::new(ci + chars));
             egui::Rect::from_min_max(egui::pos2(a.left(), a.top()), egui::pos2(z.left().max(a.left() + 2.0), a.bottom())).translate(gp)
         };
-        if let (Some(w), Some((v0, v1))) = (&word, visible) {
-            let lw = w.to_lowercase();
-            if !st.words.as_ref().is_some_and(|(kk, ww, _)| *kk == k && *ww == lw) {
-                let low = text.to_lowercase();
-                let found: Vec<usize> = if low.len() == text.len() {
-                    low.match_indices(&lw)
-                        .map(|(i, _)| i)
-                        .filter(|&i| !text[..i].chars().next_back().is_some_and(is_word) && !text[i + lw.len()..].chars().next().is_some_and(is_word))
-                        .take(20_000)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                st.words = Some((k, lw.clone(), found));
+        // Renaming: its places marked instead.
+        let renaming = st.rename.as_ref().map(|r| (r.places.clone(), r.defs.clone()));
+        if renaming.is_none() {
+            if let (Some((w, wa)), Some(_)) = (&word, visible) {
+                if !st.words.as_ref().is_some_and(|x| x.key == k && x.at == *wa) {
+                    // The name there (its statement's, when defined in it);
+                    // in a comment or a keyword: the same text all over.
+                    let short = w.chars().count() < 2;
+                    let found = match crate::sql::refs::same_name(text, cx.dialect, *wa, cx.settings.blank_line_splits) {
+                        Some(s) if s.scoped || !short => (s.at, s.defs),
+                        _ if short => (Vec::new(), Vec::new()),
+                        _ => {
+                            let lw = w.to_lowercase();
+                            let low = text.to_lowercase();
+                            let v = if low.len() == text.len() {
+                                low.match_indices(&lw)
+                                    .map(|(i, _)| i)
+                                    .filter(|&i| !text[..i].chars().next_back().is_some_and(is_word) && !text[i + lw.len()..].chars().next().is_some_and(is_word))
+                                    .take(20_000)
+                                    .map(|i| i..i + lw.len())
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            (v, Vec::new())
+                        }
+                    };
+                    st.words = Some(Words { key: k, at: *wa, places: found.0, defs: found.1 });
+                }
+            } else {
+                st.words = None;
             }
-            let found = &st.words.as_ref().unwrap().2;
-            if found.len() > 1 {
-                let c = if cx.dark { Color32::from_rgba_unmultiplied(255, 235, 140, 34) } else { Color32::from_rgba_unmultiplied(200, 150, 0, 40) };
-                let n = w.chars().count();
-                for &b in found.iter().filter(|&&b| b >= v0 && b <= v1) {
-                    shapes.push(egui::Shape::rect_filled(char_rect(b, n).expand2(egui::vec2(0.5, 0.0)), 2.0, c));
+        }
+        st.words_lit = word.is_some();
+        let (places, defs): (&[Range<usize>], &[Range<usize>]) = match (&renaming, &st.words) {
+            (Some((p, d)), _) => (p, d),
+            (None, Some(w)) if word.is_some() => (&w.places, &w.defs),
+            _ => (&[], &[]),
+        };
+        if let (true, Some((v0, v1))) = (places.len() > 1 || renaming.is_some(), visible) {
+            let c = if cx.dark { Color32::from_rgba_unmultiplied(255, 235, 140, 34) } else { Color32::from_rgba_unmultiplied(200, 150, 0, 40) };
+            let strong = if cx.dark { Color32::from_rgba_unmultiplied(255, 225, 110, 150) } else { Color32::from_rgba_unmultiplied(190, 130, 0, 150) };
+            for r in places.iter().filter(|r| r.start >= v0 && r.start <= v1 && r.end <= text.len()) {
+                let rect = char_rect(r.start, text[r.clone()].chars().count()).expand2(egui::vec2(0.5, 0.0));
+                let def = defs.contains(r);
+                shapes.push(egui::Shape::rect_filled(rect, 2.0, if def { c.gamma_multiply(1.8) } else { c }));
+                // Where it's defined: framed.
+                if def {
+                    shapes.push(egui::Shape::rect_stroke(rect, 2.0, Stroke::new(1.0, strong), egui::StrokeKind::Outside));
                 }
             }
         }
@@ -2305,6 +2381,62 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
     }
 
+    // By the scroll bar: where the name's places, what a search found and
+    // the errors are, all over the text (a long one's).
+    if !cx.outer_wheel && cx.rows >= 30 {
+        let whole = output.response.rect;
+        let view = ui.clip_rect();
+        if whole.height() > view.height() + 4.0 && view.height() > 40.0 {
+            let mut marks: Vec<(usize, Color32, bool)> = Vec::new();
+            let name_c = if cx.dark { Color32::from_rgba_unmultiplied(255, 225, 120, 200) } else { Color32::from_rgba_unmultiplied(200, 140, 0, 210) };
+            let (places, defs): (Vec<Range<usize>>, Vec<Range<usize>>) = match (&st.rename, &st.words) {
+                (Some(r), _) => (r.places.clone(), r.defs.clone()),
+                (None, Some(w)) if w.places.len() > 1 && st.words_lit => (w.places.clone(), w.defs.clone()),
+                _ => (Vec::new(), Vec::new()),
+            };
+            marks.extend(places.iter().take(3000).map(|r| (r.start, name_c, defs.contains(r))));
+            let found_c = Color32::from_rgb(250, 160, 40);
+            marks.extend(st.marks.iter().take(3000).map(|r| (r.start, found_c, st.mark_now.as_ref() == Some(r))));
+            for i in cx.issues.iter().take(3000) {
+                marks.push((i.range.start, if i.sev == Sev::Error { Color32::from_rgb(230, 70, 70) } else { warn_color(cx.dark) }, true));
+            }
+            if let Some((r, _)) = cx.server_err {
+                marks.push((r.start, Color32::from_rgb(230, 60, 60), true));
+            }
+            if !marks.is_empty() {
+                // Bytes to chars in one pass.
+                marks.sort_by_key(|m| m.0);
+                let mut chars = Vec::with_capacity(marks.len());
+                let (mut ci, mut it) = (0usize, text.char_indices().peekable());
+                for m in &marks {
+                    while let Some(&(b, _)) = it.peek() {
+                        if b >= m.0 {
+                            break;
+                        }
+                        it.next();
+                        ci += 1;
+                    }
+                    chars.push(ci);
+                }
+                let x1 = view.right() - 1.0;
+                let x0 = x1 - 5.0;
+                let p = ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Foreground, id.with("ruler"))).with_clip_rect(view);
+                let mut last: Option<(i32, Color32)> = None;
+                for (m, c) in marks.iter().zip(chars) {
+                    let y = output.galley.pos_from_cursor(CCursor::new(c)).center().y + output.galley_pos.y;
+                    let f = ((y - whole.top()) / whole.height()).clamp(0.0, 1.0);
+                    let yy = view.top() + 2.0 + f * (view.height() - 4.0);
+                    // (One mark a pixel row and colour.)
+                    if last == Some((yy as i32, m.1)) {
+                        continue;
+                    }
+                    last = Some((yy as i32, m.1));
+                    let h = if m.2 { 3.0 } else { 2.0 };
+                    p.rect_filled(egui::Rect::from_min_max(egui::pos2(if m.2 { x0 - 2.0 } else { x0 }, yy - h / 2.0), egui::pos2(x1, yy + h / 2.0)), 1.0, m.1);
+                }
+            }
+        }
+    }
     // Frames round the block at the caret and the one under the pointer.
     if !st.blocks.is_empty() {
         let hover = output.response.hover_pos().map(|pos| byte_of(text, output.galley.cursor_from_pos(pos - output.galley_pos).index.0));
@@ -2465,6 +2597,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         if item(ui, if has_sel { tr("💬  Спросить ИИ о выделенном", "💬  Ask the AI about the pick") } else { tr("💬  Спросить ИИ о коде", "💬  Ask the AI about the code") }, &ai_k, !text.trim().is_empty()) {
             crate::ai_ui::ask_later(&ctx, crate::ai_ui::Ask::Code(if has_sel { text[a..b].to_string() } else { text.clone() }));
         }
+        let rn = crate::keys::label(&cx.settings.keys, crate::keys::Cmd::Rename);
+        if item(ui, &format!("✏  {}", tr("Переименовать…", "Rename…")), &rn, !cx.read_only && (!has_sel || b - a <= 128)) {
+            start_rename(st, text, a, cx);
+        }
         if item(ui, tr("Дублировать строку", "Duplicate line"), "Ctrl+D", true) {
             let (s, e) = lines_of(text, a, b);
             let block = text[s..e].to_string();
@@ -2574,29 +2710,117 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
         _ => st.sig = None,
     }
-    if let (Some(sig), Some(cr), None) = (st.sig.as_ref(), output.cursor_range, st.popup.as_ref()) {
+    if let (Some(sig), Some(cr)) = (st.sig.as_ref(), output.cursor_range) {
         let at = output.galley.pos_from_cursor(cr.primary).translate(output.galley_pos.to_vec2());
         egui::Area::new(id.with("sig")).order(egui::Order::Foreground).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(at.left_top() - egui::vec2(0.0, 2.0)).interactable(false).show(&ctx, |ui| {
             egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                let mono = |t: &str| egui::RichText::new(t).monospace();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let mono = |t: &str| egui::RichText::new(t).monospace();
                     ui.label(mono(&format!("{}(", sig.name)));
                     for (k, p) in sig.params.iter().enumerate() {
                         if k > 0 {
                             ui.label(mono(", "));
                         }
-                        let p = if sig.arrow { format!("{p} =>") } else { p.clone() };
+                        let opt = sig.optional.get(k).copied().unwrap_or(false);
+                        // (With its type: "p TYPE", not "p => TYPE".)
+                        let typed = sig.types.get(k).is_some_and(|t| !t.is_empty());
+                        let mut p = if sig.arrow && !typed { format!("{p} =>") } else { p.clone() };
+                        if opt {
+                            p = format!("[{p}");
+                        }
+                        let ty = sig.types.get(k).filter(|t| !t.is_empty());
                         if k == sig.cur {
                             ui.label(mono(&p).strong().color(ui.visuals().strong_text_color()).underline());
                         } else {
                             ui.label(mono(&p).weak());
                         }
+                        if let Some(ty) = ty {
+                            let c = if cx.dark { Color32::from_rgb(110, 190, 200) } else { Color32::from_rgb(20, 120, 140) };
+                            let ty = mono(&format!(" {ty}")).color(if k == sig.cur { c } else { c.gamma_multiply(0.7) });
+                            ui.label(if k == sig.cur { ty.strong() } else { ty });
+                        }
+                        if opt {
+                            ui.label(mono("]").weak());
+                        }
                     }
                     ui.label(mono(")"));
+                    if !sig.ret.is_empty() {
+                        ui.label(mono(&format!(" → {}", sig.ret)).weak());
+                    }
+                });
+                // Its other overloads, below.
+                for o in sig.others.iter().take(4) {
+                    ui.label(mono(&format!("{}{o}", sig.name)).weak().small());
+                }
+                if sig.others.len() > 4 {
+                    ui.label(egui::RichText::new(format!("{} {}", t("ещё", "more:"), sig.others.len() - 4)).weak().small());
+                }
+            });
+        });
+    }
+    // F2's box: over the name, the new one typed in; Enter renames it
+    // everywhere (one undo step), Esc or a click away leaves it.
+    if st.rename.as_ref().is_some_and(|r| r.of != text_hash(text) || cx.read_only) {
+        st.rename = None;
+    }
+    if let Some(r) = st.rename.as_mut() {
+        let box_id = id.with("rename-box");
+        let pos = output.galley.pos_from_cursor(CCursor::new(char_of(text, r.at.min(text.len())))).translate(output.galley_pos.to_vec2());
+        let n = r.places.len();
+        let mut done: Option<bool> = None;
+        egui::Area::new(id.with("rename")).order(egui::Order::Foreground).fixed_pos(pos.left_top() - egui::vec2(6.0, 5.0)).show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let w = (r.new.chars().count() as f32 + 4.0) * char_w;
+                    let resp = ui.add(egui::TextEdit::singleline(&mut r.new).id(box_id).font(FontId::monospace(font)).desired_width(w.max(120.0)));
+                    if r.first {
+                        r.first = false;
+                        resp.request_focus();
+                        let mut s = egui::text_edit::TextEditState::load(ui.ctx(), box_id).unwrap_or_default();
+                        s.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(r.new.chars().count()))));
+                        s.store(ui.ctx(), box_id);
+                    } else if resp.lost_focus() {
+                        done = Some(ui.input(|i| i.key_pressed(Key::Enter)));
+                    } else if !resp.has_focus() {
+                        done = Some(false);
+                    }
+                    let what = match n {
+                        1 => t("1 место", "1 place").to_string(),
+                        n => format!("{n} {}", if crate::i18n::is_ru() { ru_places(n) } else { "places" }),
+                    };
+                    ui.label(egui::RichText::new(format!("{what} · Enter")).weak().small());
                 });
             });
         });
+        ctx.request_repaint();
+        match done {
+            Some(true) => {
+                let r = st.rename.take().unwrap();
+                let mut new = r.new.trim().to_string();
+                // (Spaces or such in it: quoted, the dialect's way.)
+                if !new.is_empty() && !crate::sql::refs::plain_name(&new) && !new.starts_with(['"', '`', '[']) {
+                    new = if cx.dialect == Dialect::MySql { format!("`{}`", new.replace('`', "``")) } else { format!("\"{}\"", new.replace('"', "\"\"")) };
+                }
+                if !new.is_empty() && r.places.iter().any(|p| text.get(p.clone()) != Some(new.as_str())) {
+                    let before = cursor_now.unwrap_or(r.at);
+                    undo_point(&ctx, id, text, Some((before, before)));
+                    // The caret: at the end of its place, renamed.
+                    let shift: isize = r.places.iter().filter(|p| p.start < r.at).map(|p| new.len() as isize - (p.end - p.start) as isize).sum();
+                    *text = crate::sql::refs::renamed(text, &r.places, &new);
+                    let c = ((r.at as isize + shift) as usize + new.len()).min(text.len());
+                    set_cursor(&ctx, id, text, c, c);
+                    undo_point(&ctx, id, text, Some((c, c)));
+                    out.changed = true;
+                }
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+            Some(false) => {
+                st.rename = None;
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+            None => {}
+        }
     }
     let mut picked: Option<usize> = None;
     if let (Some(pop), Some(cr)) = (st.popup.as_ref(), output.cursor_range) {

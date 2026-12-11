@@ -385,6 +385,53 @@ pub struct Sig {
     pub arrow: bool,
     /// The parameter the caret is at.
     pub cur: usize,
+    /// Its package or schema, as written.
+    pub qual: Option<String>,
+    /// The parameters' types (when the database said; "" not known) and
+    /// which may be left out.
+    pub types: Vec<String>,
+    pub optional: Vec<bool>,
+    /// A function's result type ("" a procedure, or not known).
+    pub ret: String,
+    /// Its other overloads: "(a NUMBER, b VARCHAR2) → NUMBER".
+    pub others: Vec<String>,
+}
+
+/// A routine's parameters as a call passes them, written out.
+fn overload_text(r: &Routine, d: Dialect, call_stmt: bool) -> String {
+    let args: Vec<String> = r.args.iter().filter(|a| !(d == Dialect::Postgres && !call_stmt && a.mode.eq_ignore_ascii_case("OUT"))).map(|a| {
+        let x = if a.ty.is_empty() { a.name.clone() } else { format!("{} {}", a.name, a.ty) };
+        if a.default { format!("[{x}]") } else { x }
+    }).collect();
+    let mut s = format!("({})", args.join(", "));
+    if !r.ret.is_empty() {
+        s += &format!(" → {}", r.ret);
+    }
+    s
+}
+
+/// The types, result and other overloads of the routine a Sig is of.
+fn enrich(s: &mut Sig, d: Dialect, routines: &[Routine], call_stmt: bool) {
+    let found = super::complete::routines_named(routines, s.qual.as_deref(), &s.name);
+    let n = s.cur + 1;
+    let Some(pick) = found.iter().position(|r| passed(r, d, call_stmt).len() == n).or_else(|| found.iter().position(|r| passed(r, d, call_stmt).len() >= n)).or((!found.is_empty()).then_some(0)) else { return };
+    let r = found[pick];
+    let args: Vec<&crate::db::Arg> = r.args.iter().filter(|a| !(d == Dialect::Postgres && !call_stmt && a.mode.eq_ignore_ascii_case("OUT"))).collect();
+    if args.len() != s.params.len() {
+        return;
+    }
+    s.types = args.iter().map(|a| a.ty.clone()).collect();
+    s.optional = args.iter().map(|a| a.default).collect();
+    s.ret = r.ret.clone();
+    let mine = overload_text(r, d, call_stmt);
+    let mut seen = vec![mine];
+    for (k, o) in found.iter().enumerate() {
+        let t = overload_text(o, d, call_stmt);
+        if k != pick && !seen.contains(&t) {
+            seen.push(t.clone());
+            s.others.push(t);
+        }
+    }
 }
 
 /// The innermost call around `caret` whose parameters are known.
@@ -413,6 +460,7 @@ pub fn signature_at(src: &str, d: Dialect, routines: &[Routine], caret: usize) -
     let call_stmt = toks.first().is_some_and(|t| t.is_word(part, "call") || t.is_word(part, "exec") || t.is_word(part, "execute") || t.is_word(part, "begin"));
     innermost(part, &toks, |name, qual, quoted, n| params_of(name, qual, quoted, n, d, routines, call_stmt)).map(|mut s| {
         s.open += r.start;
+        enrich(&mut s, d, routines, call_stmt);
         s
     })
 }
@@ -451,7 +499,7 @@ fn innermost(src: &str, toks: &[Tok], lookup: impl Fn(&str, Option<&str>, bool, 
             if params.is_empty() {
                 return None;
             }
-            return Some(Sig { open: toks[k].start, name, params, arrow, cur: commas });
+            return Some(Sig { open: toks[k].start, name, params, arrow, cur: commas, qual, types: Vec::new(), optional: Vec::new(), ret: String::new(), others: Vec::new() });
         }
         // (A bracket that's no call: the call around it.)
         if !matches!(name_t.kind, Tk::Keyword) && name_t.kind != Tk::Quoted {
@@ -584,6 +632,23 @@ mod tests {
         // A script's @fun in a directive.
         let q = "-- @fun part(t, n = 1)\n-- @end fun\n-- @print(part('x', ";
         assert_eq!(signature_at(q, Dialect::Postgres, &[], q.len()).map(|s| (s.name, s.cur, s.params)), Some(("part".into(), 1, vec!["t".to_string(), "n".to_string()])));
+    }
+
+    #[test]
+    fn signature_has_types_and_overloads() {
+        let a = |n: &str, ty: &str, default: bool| Arg { name: n.into(), ty: ty.into(), mode: "IN".into(), default };
+        let r = vec![
+            Routine { schema: "SYS".into(), package: "DBMS_RANDOM".into(), name: "VALUE".into(), args: vec![], ret: "NUMBER".into() },
+            Routine { schema: "SYS".into(), package: "DBMS_RANDOM".into(), name: "VALUE".into(), args: vec![a("LOW", "NUMBER", false), a("HIGH", "NUMBER", false)], ret: "NUMBER".into() },
+            Routine { schema: "SYS".into(), package: "DBMS_RANDOM".into(), name: "STRING".into(), args: vec![a("OPT", "CHAR", false), a("LEN", "NUMBER", true)], ret: "VARCHAR2".into() },
+        ];
+        let q = "select dbms_random.value(1, ";
+        let s = signature_at(q, Dialect::Oracle, &r, q.len()).unwrap();
+        assert_eq!((s.cur, s.types.clone(), s.ret.as_str()), (1, vec!["NUMBER".to_string(), "NUMBER".to_string()], "NUMBER"));
+        assert_eq!(s.others, vec!["() → NUMBER"]);
+        let q = "select dbms_random.string('x', ";
+        let s = signature_at(q, Dialect::Oracle, &r, q.len()).unwrap();
+        assert_eq!((s.optional.clone(), s.ret.as_str(), s.others.len()), (vec![false, true], "VARCHAR2", 0));
     }
 
     #[test]

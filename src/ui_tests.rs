@@ -6437,4 +6437,68 @@ fn partitions_hinted_live() {
     key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
     h.step();
     assert_eq!(h.state().tab().text.to_lowercase(), "select dbms_random.string()");
+    // In the call: its parameters with their types and the result's.
+    type_text(&mut h, "'x', ");
+    h.step();
+    let sig = h.state().rt[&id].ed.sig.clone().expect("the call's hint");
+    assert_eq!((sig.cur, sig.types.clone(), sig.ret.as_str()), (1, vec!["CHAR".to_string(), "NUMBER".to_string()], "VARCHAR2"));
+    shot(&mut h, "signature-types");
+    // One with two overloads: the other one shown below.
+    key(&mut h, egui::Key::A, egui::Modifiers::COMMAND);
+    type_text(&mut h, "select dbms_random.value(1, ");
+    h.step();
+    let sig = h.state().rt[&id].ed.sig.clone().expect("the call's hint");
+    assert_eq!((sig.params.clone(), sig.others.clone()), (vec!["LOW".to_string(), "HIGH".to_string()], vec!["() → NUMBER".to_string()]));
+    shot(&mut h, "signature-overloads");
+}
+
+const RENAME_SCRIPT: &str = "select o.id, o.total\n  from orders o\n where o.total > 10\n order by o.id;\n\nselect o.id from other o;\n";
+
+/// The name at a resting caret lit with its places (its statement's when
+/// it's defined there, the definition framed); F2 renames them all, one
+/// undo step.
+#[test]
+fn rename_alias_and_marks() {
+    let tail: String = (0..80).map(|k| format!("select {k} from orders;\n")).collect();
+    let script = format!("{RENAME_SCRIPT}{tail}");
+    let (mut h, _g) = harness("rename", &script, false);
+    let id = h.state().tab().id.clone();
+    let at = script.find("o.total").unwrap();
+    focus_editor(&mut h, at);
+    std::thread::sleep(Duration::from_millis(350));
+    for _ in 0..4 {
+        h.step();
+    }
+    {
+        let ed = &h.state().rt[&id].ed;
+        let w = ed.words.as_ref().expect("the name's places");
+        assert_eq!(w.places.len(), 5, "the first statement's o only: {:?}", w.places);
+        assert_eq!(w.defs, vec![script.find("orders o").unwrap() + 7..script.find("orders o").unwrap() + 8]);
+    }
+    shot(&mut h, "name-places");
+    key(&mut h, egui::Key::F2, egui::Modifiers::NONE);
+    h.step();
+    assert!(h.state().rt[&id].ed.rename.is_some(), "F2 opened the box");
+    shot(&mut h, "rename-box");
+    // The old name's picked in the box: typing replaces it.
+    type_text(&mut h, "ord");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.step();
+    let want = script.replacen("select o.id, o.total\n  from orders o\n where o.total > 10\n order by o.id;", "select ord.id, ord.total\n  from orders ord\n where ord.total > 10\n order by ord.id;", 1);
+    assert_eq!(h.state().tab().text, want);
+    assert!(h.state().rt[&id].ed.rename.is_none());
+    // One Ctrl+Z: as it was.
+    h.step();
+    key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+    h.step();
+    assert_eq!(h.state().tab().text, script);
+    // Esc leaves it be.
+    focus_editor(&mut h, at);
+    key(&mut h, egui::Key::F2, egui::Modifiers::NONE);
+    h.step();
+    type_text(&mut h, "zz");
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    h.step();
+    assert!(h.state().rt[&id].ed.rename.is_none());
+    assert_eq!(h.state().tab().text, script);
 }
