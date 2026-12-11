@@ -261,6 +261,10 @@ mod tests {
         let s = rename_places(q, Dialect::Oracle, q.find("r.cnt").unwrap() + 3, true).unwrap();
         assert_eq!(renamed(q, &s.at, "total"), "WITH t AS ( SELECT 123 total FROM dual ) SELECT r.total FROM t r");
         assert_eq!(texts(q, &s.defs), vec!["cnt"]);
+        // Through a SELECT * in between.
+        let q = "WITH tab AS (SELECT 123 cnt ) SELECT g.cnt FROM (SELECT * FROM tab t) g";
+        let s = rename_places(q, Dialect::Oracle, q.find("g.cnt").unwrap() + 3, true).unwrap();
+        assert_eq!(renamed(q, &s.at, "total"), "WITH tab AS (SELECT 123 total ) SELECT g.total FROM (SELECT * FROM tab t) g");
     }
 
     #[test]
