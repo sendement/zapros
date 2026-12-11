@@ -40,6 +40,8 @@ struct Model<'a> {
     sources: Vec<Source>,
     /// A query's "(" → the sources it gives out columns of… keyed by body.
     exports: HashMap<usize, HashMap<String, Export>>,
+    /// A source's `*` / `t.*`: the sources it gives out all columns of.
+    stars: HashMap<usize, Vec<usize>>,
 }
 
 fn key(src: &str, t: &Tok) -> String {
@@ -75,12 +77,18 @@ impl<'a> Model<'a> {
                 _ => {}
             }
         }
-        let mut m = Model { src, code, query, close_of, depth, sources: Vec::new(), exports: HashMap::new() };
+        let mut m = Model { src, code, query, close_of, depth, sources: Vec::new(), exports: HashMap::new(), stars: HashMap::new() };
         m.find_sources();
         let bodies: Vec<usize> = m.sources.iter().map(|s| s.open).collect();
         for o in bodies {
             let e = m.exports_of(Some(o));
             m.exports.insert(o, e);
+        }
+        for s in 0..m.sources.len() {
+            let v = m.star_sources(s);
+            if !v.is_empty() {
+                m.stars.insert(s, v);
+            }
         }
         m
     }
@@ -223,12 +231,11 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// The columns a query gives out: its (first) SELECT list's names.
-    fn exports_of(&self, level: Option<usize>) -> HashMap<String, Export> {
-        let mut out = HashMap::new();
+    /// A query's (first) SELECT list's items: their tokens (from, to).
+    fn select_items(&self, level: Option<usize>) -> Vec<(usize, usize)> {
         let (open, close) = self.span(level);
         let at_level = |k: usize| self.at_level(level, k);
-        let Some(sel) = (open..close).find(|&k| at_level(k) && self.up(k) == "SELECT") else { return out };
+        let Some(sel) = (open..close).find(|&k| at_level(k) && self.up(k) == "SELECT") else { return Vec::new() };
         let end = (sel + 1..close).find(|&k| at_level(k) && matches!(self.up(k).as_str(), "FROM" | "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" | "INTO")).unwrap_or(close);
         let mut start = sel + 1;
         while matches!(self.up(start).as_str(), "DISTINCT" | "ALL" | "UNIQUE") {
@@ -243,6 +250,35 @@ impl<'a> Model<'a> {
             }
         }
         items.push((a, end));
+        items.retain(|(a, b)| b > a);
+        items
+    }
+
+    /// The sources a source's `*` (all of its FROM's) and `t.*` stand for.
+    fn star_sources(&self, s: usize) -> Vec<usize> {
+        let open = self.sources[s].open;
+        let level = Some(open);
+        let star = |k: usize| self.code.get(k).is_some_and(|t| t.text(self.src) == "*");
+        let mut v = Vec::new();
+        for (a, b) in self.select_items(level) {
+            if b - a == 1 && star(a) {
+                v.extend(self.sources.iter().enumerate().filter(|(_, x)| x.refs.iter().any(|(_, l)| *l == level)).map(|(i, _)| i));
+            } else if b - a == 3 && self.kind(a + 1) == Some(Tk::Dot) && star(a + 2) {
+                if let Some(i) = self.resolve(&self.name(a), a + 2) {
+                    v.push(i);
+                }
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        v.retain(|&i| i != s);
+        v
+    }
+
+    /// The columns a query gives out: its (first) SELECT list's names.
+    fn exports_of(&self, level: Option<usize>) -> HashMap<String, Export> {
+        let mut out = HashMap::new();
+        let items = self.select_items(level);
         for (a, b) in items {
             if b <= a {
                 continue;
@@ -361,6 +397,20 @@ impl<'a> Model<'a> {
                     todo.push(r);
                 }
             }
+            let own = self.exports.get(&source.open).is_some_and(|e| e.contains_key(&col));
+            // Through a `*`: in from the sources it stands for, out to
+            // those whose `*` stands for this one.
+            if !own {
+                for &i in self.stars.get(&s).into_iter().flatten() {
+                    todo.push((i, col.clone()));
+                }
+            }
+            for (s2, inner) in &self.stars {
+                let named = self.exports.get(&self.sources[*s2].open).is_some_and(|e| e.contains_key(&col));
+                if inner.contains(&s) && !named {
+                    todo.push((*s2, col.clone()));
+                }
+            }
             // Where it's read.
             for k in 0..self.code.len() {
                 if !(self.is_name(k) || (self.kind(k) == Some(Tk::Keyword) && self.dotted(k))) || self.name(k) != col || (k > source.open && k < source.close) {
@@ -433,6 +483,20 @@ mod tests {
         assert_eq!(at(q, "1 cnt", 0).len(), 2);
         let q = "select s.amount from (select sum(x) amount from orders) s where s.amount > 1";
         assert_eq!(at(q, "s.amount", 0).len(), 3);
+    }
+
+    #[test]
+    fn through_a_star() {
+        let q = "WITH tab AS (SELECT 123 cnt FROM dual) SELECT g.cnt FROM (SELECT * FROM tab t) g";
+        let want = vec![format!("{}:cnt", q.find("cnt").unwrap()), format!("{}:cnt", q.find("g.cnt").unwrap() + 2)];
+        assert_eq!(at(q, "g.cnt", 0), want);
+        assert_eq!(at(q, "123 cnt", 0), want);
+        // t.* and a read inside the starred query too.
+        let q = "with tab as (select 1 cnt, 2 n from dual) select g.cnt from (select t.*, o.x from tab t, other o where t.cnt > 0) g";
+        assert_eq!(at(q, "1 cnt", 0).len(), 3, "{:?}", at(q, "1 cnt", 0));
+        // A column the star doesn't give: the query's own one.
+        let q = "with tab as (select 1 cnt from dual) select g.cnt from (select t.*, 5 cnt from tab t) g";
+        assert_eq!(at(q, "1 cnt", 0).len(), 1);
     }
 
     #[test]
