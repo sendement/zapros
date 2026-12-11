@@ -6482,6 +6482,10 @@ fn rename_alias_and_marks() {
     shot(&mut h, "rename-box");
     // The old name's picked in the box: typing replaces it.
     type_text(&mut h, "ord");
+    h.step();
+    // Shown at every place as typed, the text itself not changed yet.
+    assert_eq!(h.state().tab().text, script);
+    shot(&mut h, "rename-live");
     key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
     h.step();
     let want = script.replacen("select o.id, o.total\n  from orders o\n where o.total > 10\n order by o.id;", "select ord.id, ord.total\n  from orders ord\n where ord.total > 10\n order by ord.id;", 1);
@@ -6497,7 +6501,11 @@ fn rename_alias_and_marks() {
     key(&mut h, egui::Key::F2, egui::Modifiers::NONE);
     h.step();
     type_text(&mut h, "zz");
+    h.step();
+    shot(&mut h, "rename-live-esc-before");
     key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    h.step();
+    shot(&mut h, "rename-live-esc-after");
     h.step();
     assert!(h.state().rt[&id].ed.rename.is_none());
     assert_eq!(h.state().tab().text, script);

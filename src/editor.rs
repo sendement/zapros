@@ -166,18 +166,31 @@ pub(crate) struct Rename {
     /// The text it was asked for (an edit meanwhile ends it).
     of: u64,
     new: String,
+    /// As it's written at the caret.
+    old: String,
+    /// Its colour in the text.
+    color: Option<Color32>,
     /// The box's spot: the caret's place's start.
     at: usize,
     first: bool,
 }
 
 /// F2 at `at`: the name there to be renamed, its places marked.
+impl Rename {
+    /// The new name's shown in the text (typed, and not the old one).
+    fn previewed(&self) -> bool {
+        !self.new.is_empty() && self.new != self.old
+    }
+}
+
 fn start_rename(st: &mut EditorState, text: &str, at: usize, cx: &Ctx) -> bool {
     let Some(s) = crate::sql::refs::rename_places(text, cx.dialect, at, cx.settings.blank_line_splits) else { return false };
     let Some(here) = s.at.iter().find(|r| r.start <= at && at <= r.end).cloned() else { return false };
     st.popup = None;
     st.sig = None;
-    st.rename = Some(Rename { new: text[here.clone()].to_string(), at: here.start, places: s.at, defs: s.defs, of: text_hash(text), first: true });
+    // (The name's colour as laid out, for the new one drawn over it.)
+    let color = st.job.as_ref().and_then(|(_, j)| j.sections.iter().find(|x| x.byte_range.start.0 <= here.start && here.start < x.byte_range.end.0).map(|x| x.format.color)).filter(|c| c.a() > 0);
+    st.rename = Some(Rename { color, new: text[here.clone()].to_string(), old: text[here.clone()].to_string(), at: here.start, places: s.at, defs: s.defs, of: text_hash(text), first: true });
     true
 }
 
@@ -714,7 +727,9 @@ fn layout_veiled(text: &str, cx: &Ctx, pair: Option<(usize, usize)>, font: f32, 
             vi += 1;
         }
         if veiled.get(vi).is_some_and(|r| r.start <= a && b <= r.end) {
-            job.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: egui::text::ByteIndex(a)..egui::text::ByteIndex(b), format: veil.clone() });
+            // (A renamed name's room before it: its new name drawn there.)
+            let lead = room.binary_search_by_key(&a, |r| r.0).map_or(0.0, |k| room[k].1);
+            job.sections.push(egui::text::LayoutSection { leading_space: lead, byte_range: egui::text::ByteIndex(a)..egui::text::ByteIndex(b), format: veil.clone() });
             continue;
         }
         let mut f = spans.get(ti).map(&fmt_of).unwrap_or_else(|| TextFormat::simple(mono.clone(), rgb(pal.text)));
@@ -1903,8 +1918,20 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let in_call = |c: &Range<usize>| caret_shown.is_some_and(|x| c.start <= x && x <= c.end) || st.hover_calls.contains(c);
         let shown: Vec<crate::sql::inlay::Inlay> = st.inlays.as_ref().map_or(Vec::new(), |(_, v)| v.iter().filter(|i| !hidden.iter().chain(&veiled).any(|r| r.start < i.at && i.at <= r.end) && !i.call.as_ref().is_some_and(in_call)).cloned().collect());
         // (A UNION side's name takes no room: it's drawn past its line's end.)
-        let room: Vec<(usize, f32)> = shown.iter().filter(|i| i.call.is_some()).map(|i| (i.at, inlay_width(&i.label, char_w))).collect();
+        let mut room: Vec<(usize, f32)> = shown.iter().filter(|i| i.call.is_some()).map(|i| (i.at, inlay_width(&i.label, char_w))).collect();
         st.inlays_shown = shown;
+        // F2 typed in: the old name veiled at its places, room for the new.
+        if let Some(r) = st.rename.as_ref().filter(|r| r.previewed() && s.len() == text_len) {
+            let w = r.new.chars().count() as f32 * char_w;
+            for p in r.places.iter().filter(|p| p.end <= s.len()) {
+                veiled.push(p.clone());
+                room.retain(|x| x.0 != p.start);
+                room.push((p.start, w));
+            }
+            veiled.sort_by_key(|r| r.start);
+            room.sort_by_key(|r| r.0);
+            r.new.hash(&mut h);
+        }
         (key, s, &hidden, &veiled, th, &room.iter().map(|r| r.0).collect::<Vec<_>>()).hash(&mut h);
         let k = h.finish();
         let job = match &st.job {
@@ -2325,8 +2352,17 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         if let (true, Some((v0, v1))) = (places.len() > 1 || renaming.is_some(), visible) {
             let c = if cx.dark { Color32::from_rgba_unmultiplied(255, 235, 140, 34) } else { Color32::from_rgba_unmultiplied(200, 150, 0, 40) };
             let strong = if cx.dark { Color32::from_rgba_unmultiplied(255, 225, 110, 150) } else { Color32::from_rgba_unmultiplied(190, 130, 0, 150) };
+            // (Previewed: the new name's room before the veiled old one.)
+            let preview_w = st.rename.as_ref().filter(|r| r.previewed()).map(|r| r.new.chars().count() as f32 * char_w);
             for r in places.iter().filter(|r| r.start >= v0 && r.start <= v1 && r.end <= text.len()) {
-                let rect = char_rect(r.start, text[r.clone()].chars().count()).expand2(egui::vec2(0.5, 0.0));
+                let rect = match preview_w {
+                    Some(w) => {
+                        let at = char_rect(r.start, 0);
+                        egui::Rect::from_min_max(egui::pos2(at.left() - w, at.top()), egui::pos2(at.left(), at.bottom()))
+                    }
+                    None => char_rect(r.start, text[r.clone()].chars().count()),
+                }
+                .expand2(egui::vec2(0.5, 0.0));
                 let def = defs.contains(r);
                 shapes.push(egui::Shape::rect_filled(rect, 2.0, if def { c.gamma_multiply(1.8) } else { c }));
                 // Where it's defined: framed.
@@ -2764,9 +2800,35 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     if st.rename.as_ref().is_some_and(|r| r.of != text_hash(text) || cx.read_only) {
         st.rename = None;
     }
+    if let Some(r) = st.rename.as_ref().filter(|r| r.previewed() && output.galley.text() == text.as_str()) {
+        // The new name at its places (the old one's veiled, room left
+        // before it), as the code's text.
+        let painter = ui.painter().with_clip_rect(output.text_clip_rect);
+        let w = r.new.chars().count() as f32 * char_w;
+        let color = r.color.unwrap_or_else(|| ui.visuals().strong_text_color());
+        for p in r.places.iter().filter(|p| p.end <= text.len()) {
+            let at = output.galley.pos_from_cursor(CCursor::new(char_of(text, p.start))).translate(output.galley_pos.to_vec2());
+            if !at.intersects(output.text_clip_rect.expand2(egui::vec2(w, 0.0))) {
+                continue;
+            }
+            painter.text(egui::pos2(at.left() - w, at.center().y), egui::Align2::LEFT_CENTER, &r.new, FontId::monospace(font), color);
+        }
+    }
     if let Some(r) = st.rename.as_mut() {
         let box_id = id.with("rename-box");
+        // (Under the name's line: the name itself shows the new one.)
         let pos = output.galley.pos_from_cursor(CCursor::new(char_of(text, r.at.min(text.len())))).translate(output.galley_pos.to_vec2());
+        // Past its line's end (the line's places in sight); too far right:
+        // under the name.
+        let w_new = if r.previewed() { r.new.chars().count() as f32 * char_w } else { 0.0 };
+        let eol_x = output.galley.pos_from_cursor(CCursor::new(char_of(text, line_end(text, r.at.min(text.len()))))).translate(output.galley_pos.to_vec2()).left();
+        let box_w = (r.new.chars().count() as f32 + 4.0) * char_w;
+        let box_w = box_w.max(120.0) + 110.0;
+        let pos = if eol_x + 3.0 * char_w + box_w < ui.clip_rect().right() {
+            egui::Rect::from_min_size(egui::pos2(eol_x + 3.0 * char_w, pos.top() - 5.0), egui::Vec2::ZERO)
+        } else {
+            egui::Rect::from_min_size(egui::pos2(pos.left() - w_new, pos.bottom() + 9.0), egui::Vec2::ZERO)
+        };
         let n = r.places.len();
         let mut done: Option<bool> = None;
         egui::Area::new(id.with("rename")).order(egui::Order::Foreground).fixed_pos(pos.left_top() - egui::vec2(6.0, 5.0)).show(&ctx, |ui| {
