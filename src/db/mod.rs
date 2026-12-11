@@ -654,6 +654,9 @@ pub enum Req {
     Relations { schemas: Vec<String> },
     /// A table's partitions, for hints.
     Partitions { schema: String, table: String },
+    /// A column's most frequent values among its table's first rows
+    /// (`sql`: complete::values_query).
+    Values { schema: String, table: String, column: String, sql: String },
     Tx(TxOp),
     /// The server's session `id` ended (from the other session).
     Kill { id: String },
@@ -725,6 +728,8 @@ pub enum What {
     Routines(Vec<Routine>),
     Keys(Vec<Constraint>),
     Partitions { schema: String, table: String, parts: Vec<Part> },
+    /// (None found, or the query failed: none.)
+    Values { schema: String, table: String, column: String, values: Vec<(String, u64)> },
     /// Where the transaction stands (after a run or a commit).
     Tx { auto: bool, pending: bool },
     TxDone { op: TxOp, result: Result<(), String> },
@@ -1269,6 +1274,15 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
                     Err(Failure::new("no connection"))
                 };
                 tell(What::Searched { q, code, found: found.map_err(|f| f.message) });
+            }
+            Req::Values { schema, table, column, sql } => {
+                let mut values = Vec::new();
+                if ensure(&mut session) {
+                    if let Ok(Outcome::Rows(t)) = session.as_mut().unwrap().run_limit(&sql, 60, &mut |_| {}) {
+                        values = t.rows.into_iter().filter_map(|r| Some((r.first()?.clone()?, r.get(1).cloned().flatten().and_then(|n| n.trim().parse().ok()).unwrap_or(0)))).collect();
+                    }
+                }
+                tell(What::Values { schema, table, column, values });
             }
             Req::Partitions { schema, table } => {
                 // (Can't tell: none, not asked again soon.)

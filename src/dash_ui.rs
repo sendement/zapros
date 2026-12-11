@@ -905,7 +905,7 @@ fn source_picker(app: &mut App, ctx: &egui::Context, now: &dash::Source) -> Opti
                                 ui.label(RichText::new(format!("⚠ {}", t("не один SELECT", "not one SELECT"))).color(AMBER).small());
                             }
                         });
-                        let cx = crate::editor::Ctx { dialect: it.dialect, settings: &app.settings, dark, issues: &[], server_err: None, rels: &[], lent: &[], routines: &[], parts: &crate::sql::complete::NO_PARTS, rows: 1, read_only: true, outer_wheel: false };
+                        let cx = crate::editor::Ctx { dialect: it.dialect, settings: &app.settings, dark, issues: &[], server_err: None, rels: &[], lent: &[], routines: &[], db: crate::sql::complete::NO_DB, rows: 1, read_only: true, outer_wheel: false };
                         let job = crate::editor::layout(&head, &cx, None, font, mono_bold);
                         ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Truncate).selectable(false).sense(Sense::hover()));
                     })

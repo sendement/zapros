@@ -46,6 +46,9 @@ pub struct Live {
     /// Tables' partitions, asked for as hints want them.
     pub parts: Arc<crate::sql::complete::Parts>,
     pub parts_asked: HashMap<(String, String), std::time::Instant>,
+    /// Columns' values seen (see editor::want_values), asked for when.
+    pub values: Arc<crate::sql::complete::Values>,
+    pub values_asked: HashMap<(String, String, String), std::time::Instant>,
 }
 
 /// Tables and routines for hints, as last loaded.
@@ -56,6 +59,8 @@ pub struct Hints {
     pub keys: Arc<Vec<crate::db::Constraint>>,
     /// Tables' partitions (only while connected: they change daily).
     pub parts: Arc<crate::sql::complete::Parts>,
+    /// Columns' values (only while connected).
+    pub values: Arc<crate::sql::complete::Values>,
 }
 
 /// `Hints` on the disk.
@@ -682,7 +687,7 @@ impl App {
         // (What the tree had stays shown, looked at again once drawn.)
         self.mark_stale(&id, &[]);
         let seats = [(String::new(), Seat { worker: common, auto: crate::seats::starts_auto(&spec), pending: false, up: false })].into();
-        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default(), parts: Arc::default(), parts_asked: HashMap::new() });
+        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default(), parts: Arc::default(), parts_asked: HashMap::new(), values: Arc::default(), values_asked: HashMap::new() });
     }
 
     /// Commit, roll back, or switch auto-commit in a session; asks first
@@ -880,7 +885,7 @@ impl App {
             let Ok(s) = std::fs::read_to_string(hints_file(&id)) else { continue };
             if let Ok(h) = serde_json::from_str::<HintsFile>(&s) {
                 let routines = crate::sql::builtins::with_own(h.routines, self.dialect_of(Some(&id)));
-                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(routines), keys: Arc::new(h.keys), parts: Arc::default() });
+                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(routines), keys: Arc::new(h.keys), parts: Arc::default(), values: Arc::default() });
             }
         }
     }
@@ -917,7 +922,8 @@ impl App {
         let routines = live.map(|l| l.routines.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.routines.clone())).filter(|r| !r.is_empty()).unwrap_or_else(|| crate::sql::builtins::of(self.dialect_of(Some(c))));
         let keys = live.map(|l| l.keys.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.keys.clone())).unwrap_or_default();
         let parts = live.map(|l| l.parts.clone()).unwrap_or_default();
-        Hints { rels, routines, keys, parts }
+        let values = live.map(|l| l.values.clone()).unwrap_or_default();
+        Hints { rels, routines, keys, parts, values }
     }
 
     /// Partitions hints asked for (see editor::want_parts), from the
@@ -936,6 +942,27 @@ impl App {
             }
             l.parts_asked.insert(key, std::time::Instant::now());
             l.meta.send(Req::Partitions { schema, table });
+        }
+    }
+
+    /// Columns' values hints asked for (see editor::want_values): again
+    /// after five minutes.
+    fn ask_values(&mut self, ctx: &egui::Context) {
+        let want = crate::editor::take_wanted_values(ctx);
+        if want.is_empty() {
+            return;
+        }
+        let Some(conn) = self.tab_conn(self.ws(), self.tab()) else { return };
+        let Some(l) = self.live.get_mut(&conn) else { return };
+        let d = l.spec.kind.dialect();
+        for (schema, table, column) in want {
+            let key = crate::sql::complete::values_key(&schema, &table, &column);
+            if l.values_asked.get(&key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300)) {
+                continue;
+            }
+            l.values_asked.insert(key, std::time::Instant::now());
+            let sql = crate::sql::complete::values_query(&schema, &table, &column, d);
+            l.meta.send(Req::Values { schema, table, column, sql });
         }
     }
 
@@ -1811,6 +1838,7 @@ impl App {
 
     fn take_events(&mut self, ctx: &egui::Context) {
         self.ask_parts(ctx);
+        self.ask_values(ctx);
         while let Ok(ev) = self.rx.try_recv() {
             let Some(l) = self.live.get_mut(&ev.conn) else { continue };
             let from_meta = ev.generation == l.meta.generation;
@@ -2218,6 +2246,10 @@ impl App {
                     l.routines = Arc::new(crate::sql::builtins::with_own(r, l.spec.kind.dialect()));
                     let r = l.routines.clone();
                     self.keep_hints(&ev.conn, None, Some(r), None);
+                }
+                What::Values { schema, table, column, values } => {
+                    Arc::make_mut(&mut l.values).insert(crate::sql::complete::values_key(&schema, &table, &column), values);
+                    ctx.request_repaint();
                 }
                 What::Partitions { schema, table, parts } => {
                     Arc::make_mut(&mut l.parts).insert((schema.to_lowercase(), table.to_lowercase()), parts);

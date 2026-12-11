@@ -6528,3 +6528,74 @@ fn rename_cte_column() {
     h.step();
     assert_eq!(h.state().tab().text, script.replace("cnt", "total"));
 }
+
+/// A column's values asked of the database as its string's typed (the
+/// most frequent first), and JOIN … ON by the foreign key (Oracle).
+#[test]
+fn values_and_keys_hinted_live() {
+    let Ok(v) = std::env::var("ZAPROS_TEST_ORA") else { return };
+    let p: Vec<String> = v.split(':').map(String::from).collect();
+    let (mut h, _g) = harness("oravalues", "", false);
+    let ora = Spec { id: "ora".into(), name: "ora".into(), kind: Kind::Oracle, host: p[0].clone(), port: p[1].parse().unwrap(), database: p[2].clone(), user: p[3].clone(), save_password: true, ..Default::default() };
+    crate::secrets::set("ora", &p[4]).unwrap();
+    h.state_mut().conns.list.push(ora);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "ora", None);
+    settle(&mut h);
+    let apply = |h: &mut Harness<'static, App>, stmts: &[&str]| {
+        h.state().live["ora"].meta.send(crate::db::Req::Apply { key: "values".into(), stmts: stmts.iter().map(|s| s.to_string()).collect() });
+        settle(h);
+    };
+    let drop = ["BEGIN EXECUTE IMMEDIATE 'DROP TABLE zz_uival_o PURGE'; EXCEPTION WHEN OTHERS THEN NULL; END;", "BEGIN EXECUTE IMMEDIATE 'DROP TABLE zz_uival_c PURGE'; EXCEPTION WHEN OTHERS THEN NULL; END;"];
+    apply(&mut h, &drop);
+    apply(
+        &mut h,
+        &[
+            "CREATE TABLE zz_uival_c (id NUMBER PRIMARY KEY, kind VARCHAR2(20))",
+            "CREATE TABLE zz_uival_o (id NUMBER, cust NUMBER CONSTRAINT zz_uival_o_cust_fk REFERENCES zz_uival_c (id), status VARCHAR2(20))",
+            "INSERT INTO zz_uival_c VALUES (1, 'vip')",
+            "INSERT INTO zz_uival_o SELECT level, 1, CASE WHEN level <= 3 THEN 'paid' ELSE 'new' END FROM dual CONNECT BY level <= 4",
+            "COMMIT",
+        ],
+    );
+    h.state_mut().refresh_relations("ora");
+    settle(&mut h);
+    // (The keys come just after the tables.)
+    for _ in 0..400 {
+        h.step();
+        if h.state().hints_of(Some("ora")).keys.iter().any(|k| k.name == "ZZ_UIVAL_O_CUST_FK") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.state_mut().tab_mut().conn = Some("ora".into());
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, 0);
+    type_text(&mut h, "select * from zz_uival_o o where o.status = '");
+    let mut labels: Vec<String> = Vec::new();
+    for _ in 0..300 {
+        h.step();
+        labels = h.state().rt[&id].ed.popup.as_ref().map(|p| p.hints.items.iter().map(|i| i.label.clone()).collect()).unwrap_or_default();
+        if !labels.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(labels, ["paid", "new"]);
+    shot(&mut h, "values-hinted");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.step();
+    assert_eq!(h.state().tab().text.to_lowercase(), "select * from zz_uival_o o where o.status = 'paid'");
+    // JOIN … ON: the foreign key's condition first.
+    let text = "select * from zz_uival_c c join zz_uival_o o on ";
+    h.state_mut().tab_mut().text = text.into();
+    h.step();
+    focus_editor(&mut h, text.len());
+    key(&mut h, egui::Key::Space, egui::Modifiers::COMMAND);
+    h.step();
+    let first = h.state().rt[&id].ed.popup.as_ref().and_then(|p| p.hints.items.first().map(|i| (i.insert.clone(), i.detail.clone()))).expect("join hints");
+    assert_eq!(first.0.to_lowercase(), "o.cust = c.id");
+    assert!(first.1.contains("ZZ_UIVAL_O_CUST_FK"), "{first:?}");
+    shot(&mut h, "join-by-key");
+    apply(&mut h, &drop);
+}
