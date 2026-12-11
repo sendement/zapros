@@ -6510,3 +6510,21 @@ fn rename_alias_and_marks() {
     assert!(h.state().rt[&id].ed.rename.is_none());
     assert_eq!(h.state().tab().text, script);
 }
+
+/// F2 on a CTE's column read outside it: renamed in the CTE too.
+#[test]
+fn rename_cte_column() {
+    let script = "WITH t AS ( SELECT 123 cnt FROM dual )\nSELECT r.cnt FROM t r\n WHERE r.cnt > 0;\n";
+    let (mut h, _g) = harness("rename-cte", script, false);
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, script.find("r.cnt").unwrap() + 3);
+    key(&mut h, egui::Key::F2, egui::Modifiers::NONE);
+    h.step();
+    assert_eq!(h.state().rt[&id].ed.rename.as_ref().map(|r| r.places.len()), Some(3));
+    type_text(&mut h, "total");
+    h.step();
+    shot(&mut h, "rename-cte-live");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.step();
+    assert_eq!(h.state().tab().text, script.replace("cnt", "total"));
+}

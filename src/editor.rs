@@ -161,15 +161,15 @@ pub(crate) struct Words {
 
 /// A name being renamed (F2): its places, the new name typed so far.
 pub(crate) struct Rename {
-    places: Vec<Range<usize>>,
+    pub(crate) places: Vec<Range<usize>>,
     defs: Vec<Range<usize>>,
     /// The text it was asked for (an edit meanwhile ends it).
     of: u64,
     new: String,
     /// As it's written at the caret.
     old: String,
-    /// Its colour in the text.
-    color: Option<Color32>,
+    /// Its places' colours in the text.
+    colors: Vec<Option<Color32>>,
     /// The box's spot: the caret's place's start.
     at: usize,
     first: bool,
@@ -189,8 +189,9 @@ fn start_rename(st: &mut EditorState, text: &str, at: usize, cx: &Ctx) -> bool {
     st.popup = None;
     st.sig = None;
     // (The name's colour as laid out, for the new one drawn over it.)
-    let color = st.job.as_ref().and_then(|(_, j)| j.sections.iter().find(|x| x.byte_range.start.0 <= here.start && here.start < x.byte_range.end.0).map(|x| x.format.color)).filter(|c| c.a() > 0);
-    st.rename = Some(Rename { color, new: text[here.clone()].to_string(), old: text[here.clone()].to_string(), at: here.start, places: s.at, defs: s.defs, of: text_hash(text), first: true });
+    let color_at = |at: usize| st.job.as_ref().and_then(|(_, j)| j.sections.iter().find(|x| x.byte_range.start.0 <= at && at < x.byte_range.end.0).map(|x| x.format.color)).filter(|c| c.a() > 0);
+    let colors: Vec<Option<Color32>> = s.at.iter().map(|p| color_at(p.start)).collect();
+    st.rename = Some(Rename { colors, new: text[here.clone()].to_string(), old: text[here.clone()].to_string(), at: here.start, places: s.at, defs: s.defs, of: text_hash(text), first: true });
     true
 }
 
@@ -2805,8 +2806,9 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         // before it), as the code's text.
         let painter = ui.painter().with_clip_rect(output.text_clip_rect);
         let w = r.new.chars().count() as f32 * char_w;
-        let color = r.color.unwrap_or_else(|| ui.visuals().strong_text_color());
-        for p in r.places.iter().filter(|p| p.end <= text.len()) {
+        let strong = ui.visuals().strong_text_color();
+        for (k, p) in r.places.iter().enumerate().filter(|(_, p)| p.end <= text.len()) {
+            let color = r.colors.get(k).copied().flatten().unwrap_or(strong);
             let at = output.galley.pos_from_cursor(CCursor::new(char_of(text, p.start))).translate(output.galley_pos.to_vec2());
             if !at.intersects(output.text_clip_rect.expand2(egui::vec2(w, 0.0))) {
                 continue;
@@ -2824,7 +2826,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let n = r.places.len();
         let mut done: Option<bool> = None;
         egui::Area::new(id.with("rename")).order(egui::Order::Foreground).fixed_pos(pos.left_top() - egui::vec2(6.0, 5.0)).show(&ctx, |ui| {
-            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
+            egui::Frame::popup(ui.style()).shadow(egui::Shadow::NONE).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let w = (r.new.chars().count() as f32 + 4.0) * char_w;
                     let resp = ui.add(egui::TextEdit::singleline(&mut r.new).id(box_id).font(FontId::monospace(font)).desired_width(w.max(120.0)));

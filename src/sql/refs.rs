@@ -67,6 +67,10 @@ pub fn same_name(src: &str, d: Dialect, at: usize, blank_lines: bool) -> Option<
         (matches!(t.kind, Tk::Word | Tk::Quoted) || (t.kind == Tk::Keyword && (dotted_at(j) || next_is_dot(j)))) && key(src, t) == name
     };
     let stmt = super::statement_at(src, at, d, blank_lines).unwrap_or(0..src.len());
+    // A column a CTE or a subquery gives out: where it's read past it too.
+    if let Some((name, at, defs)) = super::through::column_places(src, d, stmt.clone(), at) {
+        return Some(Same { name, at, defs, scoped: true });
+    }
     let in_stmt: Vec<usize> = (0..code.len()).filter(|&j| toks[code[j]].start >= stmt.start && toks[code[j]].end <= stmt.end).collect();
     // The statement's places, as dotted as the caret's.
     let places: Vec<usize> = in_stmt.iter().copied().filter(|&j| same_at(j) && dotted_at(j) == dotted && (!dotted || qual_of(j) == qual)).collect();
@@ -249,6 +253,14 @@ mod tests {
         let s = places(q, "v_x", 0);
         assert_eq!(s.at.len(), 2);
         assert_eq!(renamed(q, &s.at, "v_total"), q.replace("  v_x", "  v_total").replace("|| v_x", "|| v_total"));
+    }
+
+    #[test]
+    fn a_ctes_column_renamed_where_read() {
+        let q = "WITH t AS ( SELECT 123 cnt FROM dual ) SELECT r.cnt FROM t r";
+        let s = rename_places(q, Dialect::Oracle, q.find("r.cnt").unwrap() + 3, true).unwrap();
+        assert_eq!(renamed(q, &s.at, "total"), "WITH t AS ( SELECT 123 total FROM dual ) SELECT r.total FROM t r");
+        assert_eq!(texts(q, &s.defs), vec!["cnt"]);
     }
 
     #[test]
