@@ -2816,19 +2816,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     }
     if let Some(r) = st.rename.as_mut() {
         let box_id = id.with("rename-box");
-        // (Under the name's line: the name itself shows the new one.)
         let pos = output.galley.pos_from_cursor(CCursor::new(char_of(text, r.at.min(text.len())))).translate(output.galley_pos.to_vec2());
-        // Past its line's end (the line's places in sight); too far right:
-        // under the name.
+        // Over the name itself (where it's being changed); the other places
+        // show the new name as it's typed.
         let w_new = if r.previewed() { r.new.chars().count() as f32 * char_w } else { 0.0 };
-        let eol_x = output.galley.pos_from_cursor(CCursor::new(char_of(text, line_end(text, r.at.min(text.len()))))).translate(output.galley_pos.to_vec2()).left();
-        let box_w = (r.new.chars().count() as f32 + 4.0) * char_w;
-        let box_w = box_w.max(120.0) + 110.0;
-        let pos = if eol_x + 3.0 * char_w + box_w < ui.clip_rect().right() {
-            egui::Rect::from_min_size(egui::pos2(eol_x + 3.0 * char_w, pos.top() - 5.0), egui::Vec2::ZERO)
-        } else {
-            egui::Rect::from_min_size(egui::pos2(pos.left() - w_new, pos.bottom() + 9.0), egui::Vec2::ZERO)
-        };
+        let pos = egui::Rect::from_min_size(egui::pos2(pos.left() - w_new, pos.top()), egui::Vec2::ZERO);
         let n = r.places.len();
         let mut done: Option<bool> = None;
         egui::Area::new(id.with("rename")).order(egui::Order::Foreground).fixed_pos(pos.left_top() - egui::vec2(6.0, 5.0)).show(&ctx, |ui| {
