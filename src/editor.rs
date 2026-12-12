@@ -177,12 +177,27 @@ pub struct EditorState {
     pub block: Option<crate::block::Block>,
     /// The mouse is making the block now.
     block_drag: bool,
+    /// Several carets (more than one), as of the text of this hash.
+    many: Option<(crate::multi::Carets, u64)>,
+    /// The caret(s) as they were before an Alt press (a click: one more).
+    alt_from: Option<crate::multi::Carets>,
+    /// The carets that went with texts by hash: Ctrl+Z gives them back too.
+    many_log: std::collections::VecDeque<(u64, crate::multi::Carets)>,
+    /// What was last done at them (the same again: the same undo step).
+    many_kind: Option<u8>,
     /// Where a Ctrl+click led (lit a moment).
     flash: Option<(Range<usize>, std::time::Instant)>,
     /// The text's rect, as of the last frame (where an Alt press lands).
     pub text_rect: Option<egui::Rect>,
     /// (text hash, cursor) → bracket pair and the statement there.
     around: Option<(u64, usize, Option<(usize, usize)>, Option<Range<usize>>)>,
+}
+
+impl EditorState {
+    /// How many carets there are, when more than one.
+    pub fn carets(&self) -> Option<usize> {
+        self.many.as_ref().map(|m| m.0.len())
+    }
 }
 
 #[cfg(test)]
@@ -1350,6 +1365,214 @@ fn edit(text: &mut String, r: Range<usize>, with: &str) -> usize {
     r.start + mark.unwrap_or(with.len())
 }
 
+/// These carets from now on (one: just the text's own).
+fn set_many(ctx: &egui::Context, id: egui::Id, text: &str, st: &mut EditorState, m: crate::multi::Carets) {
+    let c = m.main();
+    set_cursor(ctx, id, text, c.head, c.anchor);
+    st.many = (m.len() > 1).then(|| (m, text_hash(text)));
+    st.many_kind = None;
+    st.popup = None;
+    ctx.request_repaint();
+}
+
+/// The commands that add carets; with several, the typing, deletions,
+/// moves, copy and paste go to each. Whether the text changed.
+fn many_keys(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &mut String, st: &mut EditorState, cx: &Ctx) -> bool {
+    use crate::keys::Cmd;
+    use crate::multi::{Carets, Edit, Move};
+    enum Do {
+        Edit(Edit),
+        Paste(String),
+        Copy(bool),
+        Go(Move, bool),
+    }
+    let own = egui::text_edit::TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range()).map_or((text.len(), text.len()), |r| (byte_of(text, r.secondary.index.0), byte_of(text, r.primary.index.0)));
+    // The text or its caret changed by something else: one caret again.
+    if st.many.as_ref().is_some_and(|(m, h)| (m.main().anchor, m.main().head) != own || *h != text_hash(text)) {
+        st.many = None;
+    }
+    let cmds: Vec<Cmd> = ui.input_mut(|i| {
+        let mut v = Vec::new();
+        for c in [Cmd::NextSame, Cmd::AllSame, Cmd::DropSame, Cmd::CaretUp, Cmd::CaretDown] {
+            while crate::keys::take(i, &cx.settings.keys, c) {
+                v.push(c);
+            }
+        }
+        v
+    });
+    if !cmds.is_empty() {
+        let mut m = st.many.take().map_or_else(|| Carets::one(own.0, own.1), |m| m.0);
+        for c in cmds {
+            match c {
+                Cmd::NextSame => m.add_next(text),
+                Cmd::AllSame => m.add_all(text),
+                Cmd::DropSame => m.drop_last(),
+                _ => m.add_line(text, c == Cmd::CaretUp),
+            }
+        }
+        st.block = None;
+        set_many(ctx, id, text, st, m);
+    }
+    if st.many.is_none() {
+        return false;
+    }
+    let (tab, pairs) = (cx.settings.tab_width.max(1), cx.settings.auto_pairs);
+    let mac = cfg!(target_os = "macos");
+    let mut todo: Vec<Do> = Vec::new();
+    ui.input_mut(|i| {
+        i.events.retain(|e| {
+            let mut go = |d: Do| {
+                todo.push(d);
+                false
+            };
+            match e {
+                egui::Event::Text(t) => go(Do::Edit(Edit::Type(t.clone(), pairs))),
+                egui::Event::Ime(egui::ImeEvent::Commit(t)) => go(Do::Edit(Edit::Type(t.clone(), pairs))),
+                egui::Event::Ime(egui::ImeEvent::Preedit { .. }) => false,
+                egui::Event::Paste(t) => go(Do::Paste(t.clone())),
+                egui::Event::Copy => go(Do::Copy(false)),
+                egui::Event::Cut => go(Do::Copy(true)),
+                egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
+                    let word = if mac { m.alt } else { m.command };
+                    // (A Mac's ⌘← is the line's start.)
+                    let edge = mac && m.command;
+                    if m.alt && !mac {
+                        return true;
+                    }
+                    match key {
+                        Key::Backspace => go(Do::Edit(Edit::Backspace { word, pairs })),
+                        Key::Delete => go(Do::Edit(Edit::Delete { word })),
+                        Key::Enter if !m.command && !m.alt => go(Do::Edit(Edit::Enter { tab })),
+                        Key::Tab if !m.command && !m.alt => go(Do::Edit(if m.shift { Edit::Untab { tab } } else { Edit::Tab { tab } })),
+                        Key::ArrowLeft => go(Do::Go(if edge { Move::Home } else if word { Move::WordLeft } else { Move::Left }, m.shift)),
+                        Key::ArrowRight => go(Do::Go(if edge { Move::End } else if word { Move::WordRight } else { Move::Right }, m.shift)),
+                        Key::ArrowUp if !m.command && !m.alt => go(Do::Go(Move::Up, m.shift)),
+                        Key::ArrowDown if !m.command && !m.alt => go(Do::Go(Move::Down, m.shift)),
+                        Key::Home if !m.command => go(Do::Go(Move::Home, m.shift)),
+                        Key::End if !m.command => go(Do::Go(Move::End, m.shift)),
+                        _ => true,
+                    }
+                }
+                _ => true,
+            }
+        });
+    });
+    if todo.is_empty() {
+        return false;
+    }
+    let Some((mut m, mut hash)) = st.many.take() else { return false };
+    let mut changed = false;
+    for d in todo {
+        let edit = match d {
+            Do::Go(to, pick) => {
+                m.go(text, to, pick);
+                st.many_kind = None;
+                continue;
+            }
+            Do::Copy(cut) => {
+                let s = m.text(text);
+                if s.is_empty() {
+                    continue;
+                }
+                ctx.copy_text(s);
+                if !cut {
+                    continue;
+                }
+                // (What's picked goes; a bare caret takes nothing.)
+                Edit::Paste(vec![String::new()])
+            }
+            Do::Paste(t) => Edit::Paste(m.pieces(&t)),
+            Do::Edit(e) => e,
+        };
+        if cx.read_only {
+            continue;
+        }
+        let kind = match &edit {
+            Edit::Type(..) => Some(0),
+            Edit::Backspace { .. } => Some(1),
+            Edit::Delete { .. } => Some(2),
+            _ => None,
+        };
+        let was = (m.clone(), m.main());
+        if kind.is_none() || kind != st.many_kind {
+            undo_point(ctx, id, text, Some((was.1.anchor, was.1.head)));
+            st.many_log.push_back((hash, was.0));
+        }
+        st.many_kind = kind;
+        let edits = m.edit(text, &edit);
+        if edits.is_empty() {
+            continue;
+        }
+        // A keyword typed at each takes the style's case (the same length).
+        let fo = cx.settings.format;
+        if let (Edit::Type(s, _), true, true) = (&edit, fo.case_while_typing, m.len() <= 50) {
+            if s.len() == 1 {
+                let ends: Vec<_> = m.all().iter().filter(|c| c.anchor == c.head && text[..c.head].ends_with(s.as_str())).collect();
+                for c in ends {
+                    if let Some((r, w)) = crate::sql::autocase::on_typed(text, c.head - 1, cx.dialect, fo.keywords) {
+                        text.replace_range(r, &w);
+                    }
+                }
+            }
+        }
+        for f in st.folds.iter_mut() {
+            *f = crate::multi::moved(&edits, *f, false);
+        }
+        changed = true;
+        hash = text_hash(text);
+        st.many_log.push_back((hash, m.clone()));
+        while st.many_log.len() > 200 {
+            st.many_log.pop_front();
+        }
+    }
+    let c = m.main();
+    set_cursor(ctx, id, text, c.head, c.anchor);
+    st.many = (m.len() > 1).then_some((m, hash));
+    st.popup = None;
+    changed
+}
+
+/// The carets besides the text's own, and their picks (those on screen).
+fn paint_many(ui: &egui::Ui, text: &str, st: &EditorState, output: &egui::text_edit::TextEditOutput, under: egui::layers::ShapeIdx, radius: f32, dark: bool) {
+    // (While Alt is down for a click: those there were.)
+    let held = st.alt_from.as_ref().filter(|_| st.block.is_none_or(|b| b.anchor == b.head));
+    let Some(m) = st.many.as_ref().map(|m| &m.0).or(held).filter(|m| m.fit(text)) else { return };
+    let gp = output.galley_pos;
+    let clip = ui.clip_rect().intersect(output.text_clip_rect);
+    // (A huge text: only the shown part's counted through.)
+    let edge = |y: f32| output.galley.cursor_from_pos(egui::vec2(0.0, y - gp.y)).index.0;
+    let (from, to) = (line_start(text, byte_of(text, edge(clip.top()))), line_end(text, byte_of(text, edge(clip.bottom()))));
+    let (mut at, mut n) = (from, char_of(text, from));
+    let mut chars = |b: usize| {
+        let b = b.clamp(from, to).max(at);
+        n += text[at..b].chars().count();
+        at = b;
+        CCursor::new(n)
+    };
+    let base = ui.visuals().selection.bg_fill;
+    let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 120 } else { 100 });
+    let stroke = ui.visuals().text_cursor.stroke;
+    let stroke = Stroke::new(stroke.width.max(1.5), stroke.color);
+    let painter = ui.painter().with_clip_rect(clip);
+    let main = m.main();
+    let mut shapes = Vec::new();
+    for c in m.all().iter().filter(|c| c.range().end >= from && c.range().start <= to) {
+        let r = c.range();
+        let (a, b) = (chars(r.start), chars(r.end));
+        if *c != main && a != b {
+            let rows = selection_rows(&output.galley, gp - egui::vec2(output.galley.rect.left(), 0.0), &CCursorRange::two(a, b));
+            shapes.push(egui::Shape::mesh(rounded_rows(&rows, radius, fill)));
+        }
+        if (from..=to).contains(&c.head) {
+            let p = output.galley.pos_from_cursor(if c.head == r.start { a } else { b }).translate(gp.to_vec2());
+            painter.line_segment([p.center_top(), p.center_bottom()], stroke);
+        }
+    }
+    if st.block.is_none() {
+        ui.painter().set(under, egui::Shape::Vec(shapes));
+    }
+}
+
 /// The block selection: made by the mouse (Alt held), the text's caret
 /// kept at its head, its columns painted under the text, a tall caret when
 /// it's thin.
@@ -1374,6 +1597,16 @@ fn block_mouse_and_paint(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text:
         }
         if !ctx.input(|i| i.pointer.primary_down()) {
             st.block_drag = false;
+            let from = st.alt_from.take();
+            // Just a click: a caret more there (or one less).
+            if let Some(b) = st.block.filter(|b| b.anchor == b.head) {
+                st.block = None;
+                let spot = ctx.input(|i| i.pointer.interact_pos()).map(|p| byte_of(text, output.galley.cursor_from_pos(p - gp).index.0));
+                if let (Some(mut m), Some(at)) = (from.filter(|m| m.fit(text)), spot.or(Some(block::caret(text, &b)))) {
+                    m.toggle(at);
+                    set_many(ctx, id, text, st, m);
+                }
+            }
         }
     }
     let Some(b) = st.block else { return };
@@ -1774,6 +2007,25 @@ fn closers(text: &str, r: Range<usize>, d: Dialect) -> Option<String> {
     (need > 0).then(|| open[open.len() - need..].iter().rev().collect())
 }
 
+/// What Enter puts in place of `a..b`: a new line as far in as this one, a
+/// level more where a block or a bracket opens ("$0": the caret).
+pub(crate) fn new_line(text: &str, a: usize, b: usize, tab: usize) -> String {
+    let ls = line_start(text, a);
+    let line = &text[ls..a];
+    let mut ind = indent_of(line).to_string();
+    let trimmed = line.trim_end().to_ascii_uppercase();
+    if trimmed.ends_with('(') || ["BEGIN", "THEN", "LOOP", "ELSE", "DECLARE", "IS", "AS"].iter().any(|w| trimmed.ends_with(w) && trimmed[..trimmed.len() - w.len()].ends_with([' ', '\t']) || trimmed == *w) {
+        ind += &" ".repeat(tab);
+    }
+    // A directive's block (-- @for …, -- @else): its lines a level in.
+    if line.trim_start().starts_with("--") && text[a..line_end(text, a)].trim().is_empty() && matches!(crate::script::shape(line.trim()), Some(crate::script::Shape::Open | crate::script::Shape::Mid)) {
+        ind += &" ".repeat(tab);
+    }
+    // Between ( and ): the ) on a line of its own.
+    let closing = text[b..].starts_with(')') && line.trim_end().ends_with('(');
+    if closing { format!("\n{ind}$0\n{}", indent_of(line)) } else { format!("\n{ind}") }
+}
+
 fn accept(text: &mut String, p: &Popup, sel: usize) -> usize {
     let it = &p.hints.items[sel];
     edit(text, p.hints.range.clone(), &it.insert)
@@ -1960,6 +2212,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         st.quick = None;
         ctx.memory_mut(|m| m.request_focus(id));
     }
+    // (And several carets become one.)
+    if st.many.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        st.many = None;
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
     let focused = ctx.memory(|m| m.has_focus(id));
     // Pasted (or a bracket typed, maybe round a selection): laid out after,
     // when that's on (the text as it was, to see what changed).
@@ -2002,6 +2259,12 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     if !focused && !st.block_drag {
         st.block = None;
     }
+    if !focused && !st.block_drag {
+        st.many = None;
+    }
+    let took = focused && many_keys(ui, &ctx, id, text, st, cx);
+    out.changed |= took;
+    let undoing = focused && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Z | Key::Y, pressed: true, modifiers, .. } if modifiers.command)));
     // A block selection takes the typing, Backspace / Delete, copy, cut and
     // paste for all its lines; a move, Esc, Enter or undo ends it.
     if focused && st.block.is_some() {
@@ -2229,20 +2492,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                 out.changed = true;
             }
             if i.consume_key(Modifiers::NONE, Key::Enter) {
-                let ls = line_start(text, a);
-                let line = &text[ls..a];
-                let mut ind = indent_of(line).to_string();
-                let trimmed = line.trim_end().to_ascii_uppercase();
-                if trimmed.ends_with('(') || ["BEGIN", "THEN", "LOOP", "ELSE", "DECLARE", "IS", "AS"].iter().any(|w| trimmed.ends_with(w) && trimmed[..trimmed.len() - w.len()].ends_with([' ', '\t']) || trimmed == *w) {
-                    ind += &" ".repeat(tab);
-                }
-                // A directive's block (-- @for …, -- @else): its lines a level in.
-                if line.trim_start().starts_with("--") && text[a..line_end(text, a)].trim().is_empty() && matches!(crate::script::shape(line.trim()), Some(crate::script::Shape::Open | crate::script::Shape::Mid)) {
-                    ind += &" ".repeat(tab);
-                }
-                // Between ( and ): the ) on a line of its own.
-                let closing = text[b..].starts_with(')') && line.trim_end().ends_with('(');
-                let ins = if closing { format!("\n{ind}$0\n{}", indent_of(line)) } else { format!("\n{ind}") };
+                let ins = new_line(text, a, b, tab);
                 let c = edit(text, a..b, &ins);
                 new_sel = Some((c, c));
                 out.changed = true;
@@ -2337,7 +2587,8 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     let char_w = ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(font), '0'));
     // (Room for the fold marks too.)
     let gutter = digits * char_w + 30.0;
-    let cursor_now = egui::text_edit::TextEditState::load(&ctx, id).and_then(|s| s.cursor.char_range()).map(|r| byte_of(text, r.primary.index.0));
+    let cursor_sel = egui::text_edit::TextEditState::load(&ctx, id).and_then(|s| s.cursor.char_range()).map(|r| (byte_of(text, r.primary.index.0), byte_of(text, r.secondary.index.0)));
+    let cursor_now = cursor_sel.map(|c| c.0);
     let mono_bold = ctx.fonts(|f| f.families().iter().any(|fam| *fam == FontFamily::Name("mono-bold".into())));
     let (pair, _) = around(st, text, cursor_now, cx);
     let text_len = text.len();
@@ -2374,6 +2625,13 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     // The caret inside a fold: it opens.
     if let Some(c) = cursor_now {
         if let Some(r) = hidden.iter().find(|r| r.start < c && c <= r.end) {
+            let f = text[..r.start].rfind('\n').map_or(0, |i| i + 1);
+            st.folds.retain(|&x| x != f);
+            ctx.request_repaint();
+        }
+    }
+    if let Some((m, _)) = st.many.as_ref().filter(|_| !hidden.is_empty()) {
+        for r in hidden.iter().filter(|r| m.all().iter().any(|c| r.start < c.head && c.head <= r.end)) {
             let f = text[..r.start].rfind('\n').map_or(0, |i| i + 1);
             st.folds.retain(|&x| x != f);
             ctx.request_repaint();
@@ -2461,8 +2719,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     });
     if alt_press {
         st.block_drag = true;
+        let one = || cursor_sel.filter(|_| focused).map(|(p, s)| crate::multi::Carets::one(s, p));
+        st.alt_from = st.many.take().map(|m| m.0).or_else(one);
     }
     if plain_press {
+        st.many = None;
         st.block = None;
         st.block_drag = false;
     }
@@ -2496,12 +2757,22 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         // One char typed after a word: a keyword takes the style's case
         // (same length: the caret stays where it is).
         let fo = cx.settings.format;
-        if fo.case_while_typing && text.len() == before.len() + 1 && st.block.is_none() {
+        if fo.case_while_typing && text.len() == before.len() + 1 && st.block.is_none() && !undoing {
             let p = before.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
             if text.is_char_boundary(p) && text.is_char_boundary(p + 1) && before.is_char_boundary(p) && text[p + 1..] == before[p..] {
                 if let Some((r, w)) = crate::sql::autocase::on_typed(text, p, cx.dialect, fo.keywords) {
                     text.replace_range(r, &w);
                 }
+            }
+        }
+        // (Undone: the carets that were there with it.)
+        if undoing && !st.many_log.is_empty() {
+            let h = text_hash(text);
+            st.many = st.many_log.iter().rev().find(|x| x.0 == h).map(|x| (x.1.clone(), h)).filter(|m| m.0.fit(text));
+            st.many_kind = None;
+            if let Some((m, _)) = &st.many {
+                set_cursor(&ctx, id, text, m.main().head, m.main().anchor);
+                ctx.request_repaint();
             }
         }
         // Folds after the change move with the text.
@@ -2516,7 +2787,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     }
     // The paste's brackets closed, then the statements the paste (or the
     // brackets) touched laid out: an undo step after the paste's own.
-    if let (Some((w, w_cur)), true) = (&was, st.block.is_none()) {
+    if let (Some((w, w_cur)), true) = (&was, st.block.is_none() && !took) {
         let changed = match wrapped.clone() {
             None if pasting && w != text => {
                 Some(changed_span(w, text))
@@ -2575,6 +2846,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
     }
     block_mouse_and_paint(ui, &ctx, id, text, st, &output, alt_press, under_block, char_w);
+    paint_many(ui, text, st, &output, under_block, (font * 0.32).clamp(2.0, 6.0), cx.dark);
     paint_inlays(ui, text, st, &output, char_w, cx);
     paint_ai_marks(ui, text, st, &output);
     hover_calls(ui, text, st, &output);
@@ -3123,6 +3395,13 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                 ctx.memory_mut(|m| m.request_focus(id));
             }
         }
+        let sk = crate::keys::label(&cx.settings.keys, crate::keys::Cmd::AllSame);
+        if item(ui, tr("Курсоры на все такие же", "Carets on all of the same"), &sk, has_sel || crate::multi::word_at(text, b).is_some()) {
+            let mut m = crate::multi::Carets::one(a, b);
+            m.add_all(text);
+            set_many(&ctx, id, text, st, m);
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
         ui.separator();
         if item(ui, &format!("✨  {}", tr("Форматировать", "Format")), "Ctrl+Shift+F", true) {
             out.actions.push(Action::Format);
@@ -3179,7 +3458,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     if !has_focus {
         st.popup = None;
     }
-    if let Some(c) = cursor_b.filter(|_| has_focus && cx.settings.hints) {
+    if let Some(c) = cursor_b.filter(|_| has_focus && cx.settings.hints && st.many.is_none()) {
         // (A bracket or a comma: a call's parameters, when it's one.)
         // (A quote: a column's values, when it's one's.)
         let word_char = typed.as_deref().is_some_and(|s| s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') || s == "(" || s == "," || s == "'");
@@ -3236,7 +3515,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     // The likeliest next words, worked out when the text or the cursor moves.
     match cursor_b.filter(|_| has_focus && cx.settings.hints && cx.settings.ghost_hints && !cx.read_only) {
         Some(c) => {
-            let one = output.cursor_range.is_some_and(|r| r.primary == r.secondary);
+            let one = st.many.is_none() && output.cursor_range.is_some_and(|r| r.primary == r.secondary);
             let moved = st.cursor.is_none_or(|(p, _)| p != c);
             if out.changed || moved || st.ghost.as_ref().is_some_and(|(g, _)| *g != c) {
                 st.ghost = if one { complete::ghost(text, c, cx.dialect, cx.rels, cx.lent, cx.routines, cx.db.keys).map(|g| (c, g)) } else { None };
@@ -3273,7 +3552,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     // The parameters' hint: while typing in a call (where its names in the
     // text are hidden), till the caret leaves it or Esc.
     let one_caret = output.cursor_range.filter(|r| r.primary == r.secondary).map(|r| byte_of(text, r.primary.index.0));
-    match one_caret.filter(|_| focused && cx.settings.inlay_params) {
+    match one_caret.filter(|_| focused && cx.settings.inlay_params && st.many.is_none()) {
         Some(_) if ctx.input(|i| i.key_pressed(Key::Escape)) => st.sig = None,
         Some(c) if out.changed => st.sig = crate::sql::inlay::signature_at(text, cx.dialect, cx.routines, c),
         Some(c) if st.sig.is_some() => {

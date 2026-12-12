@@ -1486,6 +1486,9 @@ pub fn status(app: &mut App, ui: &mut egui::Ui) {
                         let line = crate::app::line_of(&tab.text, p);
                         let col = tab.text[..crate::editor::floor(&tab.text, p)].rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
                         ui.label(RichText::new(format!("{line}:{col}")).small());
+                        if let Some(n) = rt.ed.carets() {
+                            ui.label(RichText::new(format!("{}: {n}", t("курсоров", "carets"))).small().color(ui.visuals().selection.stroke.color));
+                        }
                     }
                     let e = rt.issues.iter().filter(|i| i.sev == Sev::Error).count();
                     let w = rt.issues.len() - e;

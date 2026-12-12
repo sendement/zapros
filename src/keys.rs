@@ -54,10 +54,15 @@ pub enum Cmd {
     Quick,
     Grow,
     Shrink,
+    NextSame,
+    AllSame,
+    DropSame,
+    CaretUp,
+    CaretDown,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 43] = [
+    pub const ALL: [Cmd; 48] = [
         Cmd::RunStatement,
         Cmd::RunScript,
         Cmd::Explain,
@@ -76,6 +81,11 @@ impl Cmd {
         Cmd::Quick,
         Cmd::Grow,
         Cmd::Shrink,
+        Cmd::NextSame,
+        Cmd::AllSame,
+        Cmd::DropSame,
+        Cmd::CaretUp,
+        Cmd::CaretDown,
         Cmd::Find,
         Cmd::Outline,
         Cmd::SidePanel,
@@ -122,6 +132,11 @@ impl Cmd {
             Cmd::Quick => t("Быстрые действия с запросом", "Quick actions on the query"),
             Cmd::Grow => t("Расширить выделение по смыслу", "Grow the selection by meaning"),
             Cmd::Shrink => t("Сузить выделение обратно", "Shrink the selection back"),
+            Cmd::NextSame => t("Курсоры: добавить следующее такое же", "Carets: add the next of the same"),
+            Cmd::AllSame => t("Курсоры: на все такие же", "Carets: on all of the same"),
+            Cmd::DropSame => t("Курсоры: убрать последний", "Carets: drop the last one"),
+            Cmd::CaretUp => t("Курсоры: добавить строкой выше", "Carets: add a line up"),
+            Cmd::CaretDown => t("Курсоры: добавить строкой ниже", "Carets: add a line down"),
             Cmd::Rename => t("Переименовать имя под курсором", "Rename the name at the caret"),
             Cmd::Find => t("Поиск", "Find"),
             Cmd::Outline => t("Структура скрипта", "Script outline"),
@@ -155,7 +170,7 @@ impl Cmd {
     pub fn group(self) -> &'static str {
         match self {
             Cmd::RunStatement | Cmd::RunScript | Cmd::Explain | Cmd::Cancel | Cmd::Commit | Cmd::Rollback => t("Выполнение", "Running"),
-            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick | Cmd::Grow | Cmd::Shrink | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
+            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick | Cmd::Grow | Cmd::Shrink | Cmd::NextSame | Cmd::AllSame | Cmd::DropSame | Cmd::CaretUp | Cmd::CaretDown | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
             Cmd::NextCell | Cmd::PrevCell | Cmd::NewCell => t("Блокнот", "Notebook"),
             Cmd::Commands | Cmd::NextArea | Cmd::PrevArea | Cmd::FocusTree | Cmd::FocusResults | Cmd::Menu => t("Навигация", "Navigation"),
             _ => t("Окно и вкладки", "Window and tabs"),
@@ -215,6 +230,11 @@ impl Cmd {
             Cmd::Shrink if cfg!(target_os = "macos") => vec![Chord::new(Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, Key::ArrowLeft)],
             Cmd::Grow => vec![Chord::new(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowRight)],
             Cmd::Shrink => vec![Chord::new(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowLeft)],
+            Cmd::NextSame => vec![Chord::new(Modifiers::ALT, Key::J)],
+            Cmd::AllSame => vec![Chord::new(Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, Key::J)],
+            Cmd::DropSame => vec![Chord::new(Modifiers::ALT | Modifiers::SHIFT, Key::J)],
+            Cmd::CaretUp => vec![ca(Key::ArrowUp)],
+            Cmd::CaretDown => vec![ca(Key::ArrowDown)],
         }
     }
 }
@@ -307,6 +327,17 @@ pub fn pressed(i: &egui::InputState) -> Option<Chord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No two commands on one key.
+    #[test]
+    fn usual_keys_apart() {
+        let map = Keymap::new();
+        for c in Cmd::ALL {
+            for ch in c.defaults() {
+                assert_eq!(taken_by(&map, &ch, c), None, "{c:?}: {}", ch.label());
+            }
+        }
+    }
 
     #[test]
     fn exact_keys() {

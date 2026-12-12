@@ -645,6 +645,15 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   the text goes right after each line's own (its trailing spaces gone,
   blank lines left alone), handy for closing quotes or brackets on many
   lines; the first Ctrl+Z gives the column back as it was padded.
+- **Several carets**: Alt+J picks the word at the caret, then adds the next
+  of the same (case aside, whole words only; a part of a word picked:
+  anywhere), Ctrl+Alt+Shift+J all of them at once, Alt+Shift+J drops the
+  last; Ctrl+Alt+↑ / ↓ add a caret a line up / down; Alt+click puts one
+  anywhere, or takes it off. Typing, Enter, Tab, Backspace / Delete, moves
+  and picks (Shift, Ctrl by words) go to every one, brackets and quotes in
+  pairs; a paste of as many lines as carets goes a line each. Ctrl+Z undoes
+  it at all of them and gives the carets back; Esc or a plain click leaves
+  one. How many there are is in the status bar.
 - **Right-click menu** in the editor: run, explain, cut / copy / paste,
   select all, format, comment, duplicate, upper / lower case.
 - **Charts**: a result switches between Table and Chart. One column goes
@@ -702,6 +711,8 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 | Alt+Shift+A · Ctrl+Shift+/ | block comment `/* */` round the pick (or the line); the `/* */` inside escaped (`/\*`, `*\/`, one more `\` each time), so they don't end it; inside a block comment: taken off, the inner ones as they were. A stray `*/` an inner comment left is marked |
 | Alt+Shift+↑ · Alt+Shift+↓ | move lines up · down |
 | Alt+Shift+→ · Alt+Shift+← | grow the pick by meaning (word, name, call, list item, condition, clause, query, statement) · back by the same steps |
+| Alt+J · Ctrl+Alt+Shift+J · Alt+Shift+J | several carets: add the next of the same · all of them · drop the last |
+| Ctrl+Alt+↑ · Ctrl+Alt+↓ · Alt+click | add a caret a line up · down · anywhere |
 | Ctrl+. | quick actions on the query: `*` into columns, GROUP BY completed, a JOIN's condition, names for expressions, a subquery or the query into a CTE |
 | Ctrl+B | side panel |
 | Ctrl+T · Ctrl+W · Ctrl+Tab | new · close · next tab |

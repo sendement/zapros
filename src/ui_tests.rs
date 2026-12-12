@@ -1479,6 +1479,136 @@ fn block_selection_with_alt() {
     assert!(h.state().rt[&id].ed.block.is_none());
 }
 
+/// Several carets: added by the same word, by line and by Alt+click;
+/// typed, undone, copied and pasted at each.
+#[test]
+fn several_carets() {
+    let alt = egui::Modifiers::ALT;
+    let ctrl = egui::Modifiers::COMMAND;
+    let src = "select o.id, o.total\nfrom orders o\nwhere o.id > 5\n  and o.total > 1;\n";
+    let (mut h, _g) = harness("carets", src, false);
+    let id = h.state().tab().id.clone();
+    let n = |h: &Harness<'static, App>| h.state().rt[&id].ed.carets();
+    let text = |h: &Harness<'static, App>| h.state().tab().text.clone();
+    // Alt+J: the word, then the next of it (the letter Alt types left out).
+    focus_editor(&mut h, 9);
+    for _ in 0..2 {
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::J, physical_key: None, pressed: true, repeat: false, modifiers: alt });
+        h.input_mut().events.push(egui::Event::Text("j".into()));
+        h.step();
+    }
+    assert_eq!(n(&h), Some(2));
+    h.step();
+    shot(&mut h, "carets-same");
+    type_text(&mut h, "code");
+    let typed = src.replace("o.id", "o.code");
+    assert_eq!(text(&h), typed);
+    assert!(h.state().rt[&id].ed.popup.is_none());
+    h.step();
+    shot(&mut h, "carets-typed");
+    // One undo for the word, the carets there still; again, and Esc.
+    key(&mut h, egui::Key::Z, ctrl);
+    assert_eq!((text(&h).as_str(), n(&h)), (src, Some(2)));
+    type_text(&mut h, "x");
+    assert_eq!(text(&h), src.replace("o.id", "o.x"));
+    key(&mut h, egui::Key::Z, ctrl);
+    assert_eq!(text(&h), src);
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(n(&h), None);
+    // The editor has the keys still: one caret's typing.
+    key(&mut h, egui::Key::End, egui::Modifiers::NONE);
+    type_text(&mut h, "0");
+    assert_eq!(text(&h), src.replace("> 5", "> 50"));
+    key(&mut h, egui::Key::Backspace, egui::Modifiers::NONE);
+
+    // A line down, twice; brackets in pairs, stepped over, Enter, Backspace.
+    focus_editor(&mut h, 0);
+    key(&mut h, egui::Key::ArrowDown, ctrl | alt);
+    key(&mut h, egui::Key::ArrowDown, ctrl | alt);
+    assert_eq!(n(&h), Some(3));
+    type_text(&mut h, "(a)");
+    assert!(text(&h).starts_with("(a)select o.id, o.total\n(a)from orders o\n(a)where"), "{}", text(&h));
+    for _ in 0..3 {
+        key(&mut h, egui::Key::Backspace, egui::Modifiers::NONE);
+    }
+    assert_eq!(text(&h), src);
+    // Picked by words, cut, pasted back a piece each.
+    key(&mut h, egui::Key::ArrowRight, ctrl | egui::Modifiers::SHIFT);
+    h.input_mut().events.push(egui::Event::Cut);
+    h.step();
+    let cut = text(&h);
+    assert!(!cut.contains("select") && !cut.contains("from") && !cut.contains("where"), "{cut}");
+    h.input_mut().events.push(egui::Event::Paste("SELECT \nFROM \nWHERE ".into()));
+    h.step();
+    assert!(text(&h).starts_with("SELECT o.id, o.total\nFROM orders o\nWHERE o.id"), "{}", text(&h));
+    key(&mut h, egui::Key::Z, ctrl);
+    assert_eq!(text(&h), cut);
+    key(&mut h, egui::Key::Z, ctrl);
+    assert_eq!(text(&h), src);
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+
+    // Alt and a click: one more; there again: one less. A plain click: one.
+    focus_editor(&mut h, 0);
+    h.step();
+    let r = h.state().rt[&id].ed.text_rect.unwrap();
+    let font = egui::FontId::monospace(h.state().settings.font_size);
+    let (cw, rh) = h.ctx.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
+    let click = |h: &mut Harness<'static, App>, line: f32, col: f32, m: egui::Modifiers| {
+        let pos = egui::pos2(r.left() + col * cw, r.top() + 4.0 + (line + 0.5) * rh);
+        h.input_mut().events.push(egui::Event::ModifiersChanged(m));
+        h.input_mut().events.push(egui::Event::PointerMoved(pos));
+        h.step();
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m });
+            h.step();
+        }
+        h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.step();
+    };
+    click(&mut h, 1.0, 5.0, alt);
+    click(&mut h, 3.0, 6.0, alt);
+    assert_eq!(n(&h), Some(3));
+    assert!(h.state().rt[&id].ed.block.is_none());
+    type_text(&mut h, "_");
+    assert_eq!(text(&h), "_select o.id, o.total\nfrom _orders o\nwhere o.id > 5\n  and _o.total > 1;\n");
+    shot(&mut h, "carets-click");
+    click(&mut h, 1.0, 6.0, alt);
+    assert_eq!(n(&h), Some(2));
+    click(&mut h, 2.0, 0.0, egui::Modifiers::NONE);
+    assert_eq!(n(&h), None);
+    type_text(&mut h, "-");
+    assert_eq!(text(&h), "_select o.id, o.total\nfrom _orders o\n-where o.id > 5\n  and _o.total > 1;\n");
+
+    // On all of them; a command of the editor's own: one caret again.
+    focus_editor(&mut h, 9);
+    key(&mut h, egui::Key::J, ctrl | alt | egui::Modifiers::SHIFT);
+    assert_eq!(n(&h), Some(4));
+    key(&mut h, egui::Key::D, ctrl);
+    h.step();
+    assert_eq!(n(&h), None);
+}
+
+/// The carets in a script of thousands of lines: quick to type at.
+#[test]
+fn many_carets_in_a_big_script() {
+    let src: String = (0..6000).map(|i| format!("select id, name from t{i} where id = {i};\n")).collect();
+    let (mut h, _g) = harness("carets-big", &src, false);
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, 8);
+    key(&mut h, egui::Key::J, egui::Modifiers::COMMAND | egui::Modifiers::ALT | egui::Modifiers::SHIFT);
+    assert_eq!(h.state().rt[&id].ed.carets(), Some(5000));
+    type_text(&mut h, "k");
+    assert!(h.state().tab().text.starts_with("select k, name from t0 where k = 0;"));
+    for _ in 0..3 {
+        h.step();
+    }
+    let t0 = std::time::Instant::now();
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(t0.elapsed().as_secs_f32() < 5.0, "a frame with them: {:?}", t0.elapsed() / 5);
+}
+
 #[test]
 fn wheel_scrolls_while_selecting() {
     let script: String = (1..=120).map(|i| format!("select {i} as n;\n")).collect();

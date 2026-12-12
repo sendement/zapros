@@ -30,6 +30,7 @@ mod export;
 mod fonts;
 mod i18n;
 mod md;
+mod multi;
 mod nav;
 mod icons;
 mod icons_data;
