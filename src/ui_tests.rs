@@ -6744,3 +6744,31 @@ fn pick_grows_and_shrinks() {
     assert_eq!(h.state().rt[&id].ed.cursor, c);
     assert_eq!(h.state().tab().text, src);
 }
+
+/// FROM a, b with nothing to tie them: marked, and tied by the lamp's menu.
+#[test]
+fn tables_not_tied() {
+    let src = "select c.name, o.total\n  from customers c,\n       orders o\n where o.total > 10;\n";
+    let (mut h, _g) = harness("cross", src, false);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, src.find("orders o").unwrap() + 2);
+    std::thread::sleep(Duration::from_millis(450));
+    for _ in 0..4 {
+        h.step();
+    }
+    let found: Vec<String> = h.state().rt[&id].issues.iter().map(|i| src[i.range.clone()].to_string()).collect();
+    assert_eq!(found, ["orders o"]);
+    key(&mut h, egui::Key::Period, egui::Modifiers::COMMAND);
+    h.step();
+    shot(&mut h, "cross-menu");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..4 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(h.state().tab().text.contains("o.customer_id = c.id") && h.state().rt[&id].issues.is_empty(), "{}", h.state().tab().text);
+}

@@ -417,7 +417,8 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   meant), `AND` closing a `CASE` (`END` meant), clauses out of their order
   (`WHERE` after `GROUP BY`…); a server's error on such a statement says
   the same. `UPDATE` / `DELETE` without `WHERE`, `JOIN` without
-  `ON`, tables and `alias.columns` the database doesn't have are underlined.
+  `ON`, tables of `FROM a, b` that no condition ties together (quick actions
+  put it in, or `CROSS JOIN` if it's meant so), tables and `alias.columns` the database doesn't have are underlined.
   Hover for the reason. Running a script with errors asks first.
 - **Hints**: the query's next clause first where it can go on
   ("where x > 1 g" — `GROUP BY`; `HAVING` after it, `ORDER BY`, `LIMIT` /

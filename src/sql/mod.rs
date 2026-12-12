@@ -6,6 +6,7 @@ pub mod bands;
 pub mod builtins;
 pub mod check;
 pub mod complete;
+pub mod cross;
 pub mod embed;
 pub mod fmt;
 pub mod grow;

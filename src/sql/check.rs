@@ -43,7 +43,7 @@ impl Known {
         k
     }
 
-    fn find(&self, schema: Option<&str>, name: &str) -> Option<Option<&HashSet<String>>> {
+    pub(super) fn find(&self, schema: Option<&str>, name: &str) -> Option<Option<&HashSet<String>>> {
         match schema {
             Some(s) => self.tables.get(s).map(|t| t.get(name)),
             None => Some(self.tables.values().find_map(|t| t.get(name))),
@@ -83,6 +83,7 @@ pub fn check(src: &str, d: Dialect, known: Option<&Known>) -> Vec<Issue> {
         let plsql = d == Dialect::Oracle && super::plsql_start(src, &st[..st.len().min(16)]) || my;
         brackets(src, &st, r.end, &mut out);
         blocks(src, &st, r.end, plsql, my, &mut out);
+        apart(src, &st, d, known, &mut out);
         if !plsql {
             clauses(src, &st, d, known, &mut out);
             // One clause word put for another, clauses out of order.
@@ -99,6 +100,7 @@ pub fn check(src: &str, d: Dialect, known: Option<&Known>) -> Vec<Issue> {
                 let inner: Vec<Tok> = lex::lex(&src[body.clone()], d).into_iter().map(|t| Tok { start: t.start + body.start, end: t.end + body.start, ..t }).collect();
                 brackets(src, &inner, body.end, &mut out);
                 blocks(src, &inner, body.end, true, false, &mut out);
+                apart(src, &inner, d, known, &mut out);
             }
         }
     }
@@ -126,6 +128,27 @@ pub fn check(src: &str, d: Dialect, known: Option<&Known>) -> Vec<Issue> {
     out.sort_by_key(|i| (i.range.start, std::cmp::Reverse(i.sev)));
     out.dedup_by(|a, b| a.range == b.range);
     out
+}
+
+/// Tables of FROM a, b with nothing to tie them.
+fn apart(src: &str, st: &[Tok], d: Dialect, known: Option<&Known>, out: &mut Vec<Issue>) {
+    let s: Vec<Tok> = st.iter().filter(|t| !t.trivia()).copied().collect();
+    let found = super::cross::loose(src, &s, known);
+    // (A script's &x may put the condition in.)
+    if found.is_empty() || s.iter().any(|t| t.open) || s.windows(2).any(|w| w[0].text(src) == "&" && w[0].end == w[1].start) && crate::script::has_directives(src, d) {
+        return;
+    }
+    for l in found {
+        let msg = format!(
+            "{} {} {} {}: {}",
+            l.name,
+            tr("и", "and"),
+            l.first,
+            tr("ничем не связаны", "aren't tied together"),
+            tr("каждая строка одной пойдёт с каждой строкой другой. Нужно условие в WHERE; если так и задумано — CROSS JOIN", "every row of one goes with every row of the other. A condition in WHERE is missing; if it's meant so, write CROSS JOIN")
+        );
+        out.push(Issue { range: s[l.at.start].start..s[l.at.end - 1].end, sev: Sev::Warning, msg });
+    }
 }
 
 fn brackets(src: &str, st: &[Tok], end: usize, out: &mut Vec<Issue>) {

@@ -47,7 +47,7 @@ impl Fix {
     }
 }
 
-const AGGS: &[&str] = &[
+pub(super) const AGGS: &[&str] = &[
     "COUNT", "SUM", "AVG", "MIN", "MAX", "ARRAY_AGG", "STRING_AGG", "LISTAGG", "GROUP_CONCAT", "JSON_AGG", "JSONB_AGG", "JSON_ARRAYAGG", "JSON_OBJECTAGG", "XMLAGG", "BOOL_AND", "BOOL_OR", "EVERY", "MEDIAN", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP", "CORR",
     "PERCENTILE_CONT", "PERCENTILE_DISC", "MODE", "COLLECT", "WM_CONCAT", "TOTAL", "UNIQ", "UNIQEXACT", "UNIQCOMBINED", "UNIQHLL12", "COUNTIF", "SUMIF", "AVGIF", "MINIF", "MAXIF", "ARGMAX", "ARGMIN", "ANY", "ANYLAST", "ANY_VALUE", "GROUPARRAY", "GROUPUNIQARRAY", "QUANTILE", "QUANTILES", "TOPK", "SUMMAP",
 ];
@@ -284,6 +284,7 @@ pub fn fixes(src: &str, sel: Range<usize>, d: Dialect, rels: &[Relation], lent: 
     star(&tx, &q, at, rels, lent, &mut out);
     group_by(&tx, &q, &mut out);
     join_on(&tx, &q, at, rels, lent, keys, &mut out);
+    tie(&tx, &q, rels, lent, keys, &mut out);
     names(&tx, &q, at, &mut out);
     to_cte(&tx, &opens, at, (picked).then(|| sel.start - stmt.start..(sel.end - stmt.start).min(text.len())), &mut out);
     for f in &mut out {
@@ -454,6 +455,58 @@ fn join_on(tx: &Text, q: &Query, at: usize, rels: &[Relation], lent: &[Relation]
         one.lit = true;
     }
     out.extend(made);
+}
+
+/// FROM a, b with nothing to tie them: the condition by their keys into
+/// WHERE, or CROSS JOIN said outright.
+fn tie(tx: &Text, q: &Query, rels: &[Relation], lent: &[Relation], keys: &[Constraint], out: &mut Vec<Fix>) {
+    // (Only the tables it names: there may be tens of thousands.)
+    let named: std::collections::HashSet<String> = tx.toks.iter().filter_map(|k| ident_text(tx.src, k)).map(|n| n.to_lowercase()).collect();
+    let all: Vec<Relation> = rels.iter().chain(lent).filter(|r| named.contains(&r.name.to_lowercase())).cloned().collect();
+    let known = super::check::Known::new(&all);
+    for l in super::cross::loose(tx.src, &tx.toks, Some(&known)).into_iter().filter(|l| l.select == q.sel) {
+        // The condition hints would give were it joined to one of the others.
+        let db = complete::Db { keys, ..complete::NO_DB };
+        let cond = l.others.iter().find_map(|o| {
+            let before = format!("SELECT 1 FROM {} JOIN {} ON ", tx.text(o), tx.text(&l.at));
+            let h = complete::hints(&before, before.len(), tx.d, rels, lent, &[], db, super::Case::AsIs, true, false)?;
+            h.items.iter().find(|i| i.kind == complete::Kind::Join).map(|i| i.insert.replace("$0", ""))
+        });
+        if let Some(cond) = cond {
+            let and = tx.kw(q, " AND ");
+            let mut edits = Vec::new();
+            if let Some(w) = l.wher {
+                let end = q.clauses.iter().find(|c| c.1 > w).map_or(q.end, |c| c.1);
+                let (a, b) = (tx.toks[w].end, tx.toks[end - 1].end);
+                if end == w + 1 {
+                    edits.push((a..a, format!(" {cond}")));
+                } else {
+                    // (… OR …: in brackets.)
+                    let or = (w + 1..end).any(|k| tx.up(k) == "OR");
+                    edits.push((a..a, format!(" {cond}{and}{}", if or { "(" } else { "" })));
+                    let s = tx.toks[w + 1].start;
+                    edits[0].0 = a..s;
+                    if or {
+                        edits.push((b..b, ")".into()));
+                    }
+                }
+            } else {
+                let e = tx.toks[l.from_end - 1].end;
+                let from = q.from.unwrap_or(q.sel);
+                let words = format!("{} {cond}", tx.kw(q, "WHERE"));
+                let with = if tx.leads_line(from) && from > q.sel {
+                    let pad = if tx.col(from) == tx.col(q.sel) + 2 { tx.col(q.sel) + 1 } else { tx.col(from) };
+                    format!("\n{}{words}", " ".repeat(pad))
+                } else {
+                    format!(" {words}")
+                };
+                edits.push((e..e, with));
+            }
+            out.push(Fix { title: format!("{}: {cond}", t("Связать таблицы условием", "Tie the tables by a condition")), edits, pick: None, lit: true });
+        }
+        let c = &tx.toks[l.comma];
+        out.push(Fix { title: format!("{} {}", t("Так и задумано: CROSS JOIN", "Meant so: CROSS JOIN"), l.name), edits: vec![(c.start..c.end, tx.kw(q, " CROSS JOIN"))], pick: None, lit: false });
+    }
 }
 
 /// A name for an expression: sum_total, cnt, …
@@ -751,6 +804,16 @@ mod tests {
     }
 
     #[test]
+    fn tables_tied() {
+        assert_eq!(done("select 1 from orders o, customers c|", "Tie"), "select 1 from orders o, customers c where c.id = o.customer_id");
+        assert_eq!(done("SELECT 1\n  FROM orders o,\n       customers c|\n ORDER BY 1", "Tie"), "SELECT 1\n  FROM orders o,\n       customers c\n WHERE c.id = o.customer_id\n ORDER BY 1");
+        assert_eq!(done("select 1 from orders o, customers c where o.id = 1| limit 1", "Tie"), "select 1 from orders o, customers c where c.id = o.customer_id and o.id = 1 limit 1");
+        assert_eq!(done("select 1 from orders o, customers c where o.id = 1| or o.id = 2", "Tie"), "select 1 from orders o, customers c where c.id = o.customer_id and (o.id = 1 or o.id = 2)");
+        assert_eq!(done("select 1 from orders o, customers c|", "Meant"), "select 1 from orders o cross join customers c");
+        assert!(!has("select 1 from orders o, customers c where c.id = o.customer_id|", "Tie"));
+    }
+
+    #[test]
     fn expressions_named() {
         assert_eq!(done("select sum(o.id|), count(*) from orders o", "Name the column"), "select sum(o.id) as sum_id, count(*) from orders o");
         assert_eq!(done("SELECT status, SUM(id), COUNT(*), MAX(id) m, COUNT(*)| FROM orders", "Name all"), "SELECT status, SUM(id) AS sum_id, COUNT(*) AS cnt, MAX(id) m, COUNT(*) AS cnt_2 FROM orders");
@@ -797,6 +860,7 @@ mod tests {
             "SELECT o.status, count(*), max(o.id) + 1, 'ё' -- итог\n  FROM orders o\n  JOIN customers c\n WHERE o.id > 0\n HAVING count(*) > 1\n ORDER BY 2",
             "with a as (select id, count(*) n from orders group by id), b as (select * from (select * from customers) z) select a.*, upper(b.name) from a, b where a.id = b.id",
             "select case when id > 1 then 'a' else 'b' end, sum(id) from (select id, status from orders union all select id, name from customers) u group by 1",
+            "select o.status, max(c.id) from orders o, customers c where o.id > 1 or o.id < 0 group by o.status",
             "select status, (select max(id) from customers c where c.id = o.id), count(*) over (partition by status) from orders o",
             "select * from (select id,\n       name -- имя\n  from customers) c left join (select customer_id, sum(id) from orders group by customer_id) o on o.customer_id = c.id",
             "insert into orders select id, name, count(*) from (select * from customers) x group by id, name",
