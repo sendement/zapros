@@ -79,7 +79,9 @@ pub fn check(src: &str, d: Dialect, known: Option<&Known>) -> Vec<Issue> {
     for r in split(src, d, false) {
         let k = toks.partition_point(|t| t.start < r.start);
         let st: Vec<Tok> = toks[k..].iter().take_while(|t| t.end <= r.end).copied().collect();
-        let my = super::is_routine_body(&src[r.clone()], d);
+        let words: Vec<String> = st.iter().filter(|t| !t.trivia()).take(4).map(|t| up(src, t)).collect();
+        // (SQLite's CREATE TRIGGER … BEGIN … END too.)
+        let my = super::is_routine_body(&src[r.clone()], d) || d == Dialect::Sqlite && words.first().is_some_and(|w| w == "CREATE") && words.iter().any(|w| w == "TRIGGER");
         let plsql = d == Dialect::Oracle && super::plsql_start(src, &st[..st.len().min(16)]) || my;
         brackets(src, &st, r.end, &mut out);
         blocks(src, &st, r.end, plsql, my, &mut out);
@@ -270,6 +272,8 @@ fn clauses(src: &str, st: &[Tok], d: Dialect, known: Option<&Known>, out: &mut V
     }
     let words: Vec<String> = s.iter().map(|t| up(src, t)).collect();
     let text = |k: usize| s[k].text(src);
+    // A word that begins a clause there: not a call (left(…), format(…)).
+    let clause_at = |k: usize| s.get(k).is_some_and(|t| t.kind == Tk::Keyword) && is_clause(&words[k]) && !(matches!(words[k].as_str(), "LEFT" | "RIGHT" | "FORMAT" | "VALUES") && s.get(k + 1).is_some_and(|t| t.kind == Tk::Open));
     let is_end = |k: usize| k >= s.len() || matches!(s[k].kind, Tk::Semi | Tk::Close | Tk::Slash);
     // Depth of each solid token.
     let mut depth = vec![0i32; s.len()];
@@ -285,6 +289,8 @@ fn clauses(src: &str, st: &[Tok], d: Dialect, known: Option<&Known>, out: &mut V
     }
     let err = |k: usize, msg: &str, out: &mut Vec<Issue>| out.push(Issue { range: s[k].start..s[k].end, sev: Sev::Error, msg: msg.into() });
     let warn = |k: usize, msg: &str, out: &mut Vec<Issue>| out.push(Issue { range: s[k].start..s[k].end, sev: Sev::Warning, msg: msg.into() });
+    // (MATCH_RECOGNIZE's PATTERN (a+ b*).)
+    let pattern = words.iter().any(|w| w == "MATCH_RECOGNIZE");
     for k in 0..s.len() {
         let w = words[k].as_str();
         let next_w = words.get(k + 1).map_or("", String::as_str);
@@ -297,14 +303,16 @@ fn clauses(src: &str, st: &[Tok], d: Dialect, known: Option<&Known>, out: &mut V
         }
         if NEEDS.contains(&w) && s[k].kind == Tk::Keyword {
             // DELETE FROM, ON CONFLICT, ON DELETE CASCADE … aren't clauses to fill.
-            let skip = (w == "ON" && matches!(next_w, "CONFLICT" | "DELETE" | "UPDATE" | "COMMIT" | "CLUSTER")) || (w == "SET" && k > 0 && matches!(words[k - 1].as_str(), "DO" | "UPDATE" | "CHARACTER"));
-            if !skip && (is_end(k + 1) || (is_clause(next_w) && s[k + 1].kind == Tk::Keyword && !(w == "FROM" && next_w == "ONLY") && next_w != "CASE")) {
+            let skip = (w == "SET" && next_w == "GLOBAL") || (w == "ON" && k > 0 && (text(k - 1) == "=" || words[k - 1] == "TO")) || (w == "ON" && matches!(next_w, "CONFLICT" | "DELETE" | "UPDATE" | "COMMIT" | "CLUSTER")) || (w == "SET" && k > 0 && matches!(words[k - 1].as_str(), "DO" | "UPDATE" | "CHARACTER"));
+            if !skip && (is_end(k + 1) || clause_at(k + 1)) {
                 err(k, &format!("{w}: {}", tr("пусто после него", "nothing after it")), out);
             }
         }
         // An operator with nothing to work on after it.
         let op = s[k].kind == Tk::Op && matches!(text(k), "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "+" | "-" | "/" | "||" | "%" | "::");
-        if (op || (matches!(w, "AND" | "OR") && s[k].kind == Tk::Keyword)) && (is_end(k + 1) || (is_clause(next_w) && s[k + 1].kind == Tk::Keyword && !matches!(next_w, "CASE"))) {
+        // (Oracle's (+), an operator named: USING >, WITH =; x = ON.)
+        let alone = op && k > 0 && (s[k - 1].kind == Tk::Open && s.get(k + 1).is_some_and(|t| t.kind == Tk::Close) || matches!(words[k - 1].as_str(), "USING" | "WITH") || text(k) == "=" && next_w == "ON" && matches!(words[0].as_str(), "SET" | "PRAGMA" | "ALTER" | "CREATE")) || op && pattern;
+        if !alone && (op || (matches!(w, "AND" | "OR") && s[k].kind == Tk::Keyword)) && (is_end(k + 1) || clause_at(k + 1)) {
             err(k, tr("После оператора нет выражения", "Nothing after the operator"), out);
         }
         if matches!(w, "AND" | "OR") && k > 0 && matches!(words[k - 1].as_str(), "WHERE" | "AND" | "OR" | "ON" | "HAVING") && s[k - 1].kind == Tk::Keyword {
@@ -313,7 +321,8 @@ fn clauses(src: &str, st: &[Tok], d: Dialect, known: Option<&Known>, out: &mut V
         // JOIN with no ON / USING.
         if w == "JOIN" && s[k].kind == Tk::Keyword {
             let prev = if k > 0 { words[k - 1].as_str() } else { "" };
-            let free = matches!(prev, "CROSS" | "NATURAL" | "ARRAY" | "PASTE") || (k > 1 && words[k - 2] == "ARRAY") || (prev == "LATERAL");
+            // (NATURAL LEFT OUTER JOIN; MySQL's USE INDEX FOR JOIN.)
+            let free = matches!(prev, "LATERAL" | "FOR") || words[..k].iter().rev().take_while(|w| super::join_word(w)).any(|w| matches!(w.as_str(), "CROSS" | "NATURAL" | "ARRAY" | "PASTE"));
             if !free {
                 let mut j = k + 1;
                 let mut found = false;
@@ -326,7 +335,9 @@ fn clauses(src: &str, st: &[Tok], d: Dialect, known: Option<&Known>, out: &mut V
                     j += 1;
                 }
                 // CH: comma joins and CROSS-like ones are fine; LEFT JOIN … with no ON isn't.
-                if !found && words.get(k + 1).is_none_or(|n| n != "LATERAL") {
+                // (MySQL, SQLite: JOIN t WHERE … is a join by that WHERE.)
+                let by_where = matches!(d, Dialect::MySql | Dialect::Sqlite) && (prev == "INNER" || !super::join_word(prev)) && (j..s.len()).take_while(|&i| depth[i] >= depth[k]).any(|i| depth[i] == depth[k] && words[i] == "WHERE");
+                if !found && !by_where && words.get(k + 1).is_none_or(|n| n != "LATERAL") {
                     warn(k, tr("JOIN без ON / USING", "JOIN without ON / USING"), out);
                 }
             }
@@ -339,6 +350,27 @@ fn clauses(src: &str, st: &[Tok], d: Dialect, known: Option<&Known>, out: &mut V
     }
     if let Some(known) = known.filter(|k| !k.tables.is_empty()) {
         unknown_names(src, &s, &words, &depth, d, known, out);
+    }
+}
+
+/// The word at `k` (FROM, JOIN, UPDATE, INTO…) is followed by a table, not
+/// a part of something else: extract(year FROM d), REVOKE … FROM u, ON
+/// UPDATE CASCADE, ARRAY JOIN arr, INTO OUTFILE.
+fn takes_table(s: &[&Tok], words: &[String], depth: &[i32], k: usize) -> bool {
+    let prev = if k > 0 { words[k - 1].as_str() } else { "" };
+    let first = words[0].as_str();
+    match words[k].as_str() {
+        "FROM" => {
+            let same = |j: &usize| depth[*j] == depth[k];
+            let from = (0..k).rev().take_while(|&j| depth[j] >= depth[k]).last().unwrap_or(k);
+            // (In a query: with a SELECT or such at its level, or FROM first.)
+            prev != "DISTINCT" && !matches!(first, "GRANT" | "REVOKE" | "SHOW" | "COPY" | "FETCH" | "IMPORT") && (k == from || s[k - 1].kind == Tk::Open || (from..k).filter(same).any(|j| matches!(words[j].as_str(), "SELECT" | "DELETE" | "UPDATE") && (j == 0 || !matches!(words[j - 1].as_str(), "ON" | "KEY"))))
+        }
+        "JOIN" => prev != "ARRAY" && prev != "FOR",
+        "UPDATE" => k == 0 || matches!(s[k - 1].kind, Tk::Open | Tk::Semi) || matches!(prev, "THEN" | "ELSE" | "BEGIN" | "LOOP" | "ANALYZE" | "EXPLAIN" | "ROW") && words.get(k + 1).is_some_and(|w| w != "SET") || s[k - 1].kind == Tk::Close && first == "WITH",
+        "INTO" => words[..k].iter().any(|w| matches!(w.as_str(), "INSERT" | "MERGE" | "REPLACE")) && words.get(k + 1).is_none_or(|w| w != "OUTFILE" && w != "DUMPFILE"),
+        "TRUNCATE" => k == 0,
+        _ => true,
     }
 }
 
@@ -356,8 +388,17 @@ fn unknown_names(src: &str, s: &[&Tok], words: &[String], depth: &[i32], d: Dial
     // CTE names.
     let mut ctes: HashSet<String> = HashSet::new();
     for k in 0..s.len() {
-        if words[k] == "AS" && s.get(k + 1).is_some_and(|t| t.kind == Tk::Open) && k > 0 && depth[k] == 0 {
-            if let Some(n) = name(k - 1) {
+        // name [(a, b)] AS [NOT] [MATERIALIZED] (
+        let mut o = k + 1;
+        while words.get(o).is_some_and(|w| matches!(w.as_str(), "NOT" | "MATERIALIZED")) {
+            o += 1;
+        }
+        if words[k] == "AS" && s.get(o).is_some_and(|t| t.kind == Tk::Open) && k > 0 {
+            let mut n = k - 1;
+            if s[n].kind == Tk::Close {
+                n = (0..n).rev().find(|&j| s[j].kind == Tk::Open && depth[j] == depth[k]).and_then(|j| j.checked_sub(1)).unwrap_or(n);
+            }
+            if let Some(n) = name(n) {
                 ctes.insert(n);
             }
         }
@@ -365,7 +406,7 @@ fn unknown_names(src: &str, s: &[&Tok], words: &[String], depth: &[i32], d: Dial
     let mut aliases: HashMap<String, (Option<String>, String)> = HashMap::new();
     for k in 0..s.len() {
         let w = words[k].as_str();
-        let starts = matches!(w, "FROM" | "JOIN" | "APPLY" | "UPDATE" | "INTO" | "TRUNCATE") && s[k].kind == Tk::Keyword;
+        let starts = matches!(w, "FROM" | "JOIN" | "APPLY" | "UPDATE" | "INTO" | "TRUNCATE") && s[k].kind == Tk::Keyword && takes_table(s, words, depth, k);
         // FROM a, b
         let comma_from = s[k].kind == Tk::Comma && (0..k).rev().take_while(|&j| depth[j] >= depth[k]).filter(|&j| depth[j] == depth[k]).find_map(|j| matches!(words[j].as_str(), "FROM" | "WHERE" | "SELECT" | "JOIN" | "SET" | "GROUP" | "ORDER" | "VALUES" | "BY").then(|| words[j].clone())).as_deref() == Some("FROM");
         if !starts && !comma_from {
@@ -492,4 +533,48 @@ mod tests {
         let e: Vec<String> = check(src, Dialect::Postgres, Some(&k)).into_iter().map(|i| src[i.range].to_string()).collect();
         assert_eq!(e, vec!["nmae", "orders"]);
     }
+}
+
+/// A notebook's cell ends its statement, with no ";" too: the next one's
+/// ON CLUSTER isn't its ON. What's wrong is still told.
+#[cfg(test)]
+#[test]
+fn cells_apart() {
+    let d = Dialect::ClickHouse;
+    let t = "select a from t where a = 1\n\n-- %% [markdown]\n-- ### x\n\n-- %%\ndrop table t on cluster 'c';\nselect (1\n-- %%\nselect 2";
+    let st: Vec<&str> = split(t, d, false).into_iter().map(|r| &t[r]).collect();
+    assert_eq!(st, ["select a from t where a = 1", "drop table t on cluster 'c';", "select (1", "select 2"]);
+    assert_eq!(check(t, d, None).len(), 1);
+    let n = |q: &str, d: Dialect| check(q, d, None).len();
+    let known = Known::new(&[crate::db::Relation { name: "t".into(), ..Default::default() }]);
+    assert!(n("select a from t on a = 1", d) > 0 && n("select a from t left join s where a = 1", Dialect::MySql) > 0 && n("select a from t where a = ", d) > 0 && n("select a from t join s", Dialect::Sqlite) > 0);
+    for q in ["select a from nope", "insert into nope values (1)", "update nope set a = 1 where b = 1", "select a from t, nope where t.a = nope.a", "select a from t where exists (select 1 from nope)", "with x as (select 1 from nope) select * from x"] {
+        assert!(check(q, d, Some(&known)).iter().any(|i| &q[i.range.clone()] == "nope"), "{q}");
+    }
+}
+
+/// Each database's own constructs, a statement a line: nothing's wrong there.
+#[cfg(test)]
+#[test]
+fn valid_ones_left_alone() {
+    use crate::db::Relation;
+    let col = |c: &str| (c.to_string(), String::new());
+    let known = Known::new(&["t", "s", "z", "t1", "t2"].map(|n| Relation { name: n.into(), cols: ["a", "b", "c", "d", "e"].map(col).to_vec(), ..Default::default() }));
+    let mut bad = Vec::new();
+    for (d, text) in [
+        (Dialect::ClickHouse, include_str!("../../tests_data/valid/ch.sql")),
+        (Dialect::Postgres, include_str!("../../tests_data/valid/pg.sql")),
+        (Dialect::Oracle, include_str!("../../tests_data/valid/ora.sql")),
+        (Dialect::MySql, include_str!("../../tests_data/valid/my.sql")),
+        (Dialect::Sqlite, include_str!("../../tests_data/valid/lite.sql")),
+    ] {
+        for q in text.lines() {
+            for k in [None, Some(&known)] {
+                for i in check(q, d, k) {
+                    bad.push(format!("{d:?} [{}] {}{}\n      {q}", &q[i.range.clone()], i.msg, if k.is_some() { " (known)" } else { "" }));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}\n{}", bad.len(), bad.join("\n"));
 }

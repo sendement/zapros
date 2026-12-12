@@ -58,13 +58,15 @@ pub fn slips(src: &str, d: Dialect) -> Vec<Slip> {
     let same = |a: usize, b: usize| depth[a] == depth[b] && stmt[a] == stmt[b];
     // The clause word for token k ("GROUP BY" at GROUP).
     let clause = |k: usize| -> Option<String> {
-        if toks[k].kind != Tk::Keyword {
+        if toks[k].kind != Tk::Keyword && up[k] != "STRAIGHT_JOIN" {
             return None;
         }
         match up[k].as_str() {
             "GROUP" | "ORDER" if kw(k + 1, "BY") => Some(format!("{} BY", up[k])),
             "FROM" | "WHERE" | "HAVING" | "LIMIT" | "JOIN" | "ON" | "SELECT" | "SET" | "USING" => Some(up[k].clone()),
             "FETCH" if d == Dialect::Oracle => Some("LIMIT".into()),
+            // (MySQL.)
+            "STRAIGHT_JOIN" => Some("JOIN".into()),
             _ => None,
         }
     };
@@ -100,7 +102,7 @@ pub fn slips(src: &str, d: Dialect) -> Vec<Slip> {
         let nearest = back.iter().find(|(b, _)| b != "ON").map(|(b, _)| b.as_str());
         match c.as_str() {
             // ON with no JOIN before it: a WHERE meant.
-            "ON" if in_select && !matches!(up.get(k + 1).map(String::as_str), Some("CONFLICT" | "DELETE" | "UPDATE" | "COMMIT")) => {
+            "ON" if in_select && !matches!(up.get(k + 1).map(String::as_str), Some("CONFLICT" | "DUPLICATE" | "CLUSTER" | "DELETE" | "UPDATE" | "COMMIT")) => {
                 if matches!(nearest, Some("FROM" | "WHERE" | "GROUP BY" | "HAVING" | "ORDER BY")) {
                     out.push(say(k, "ON бывает только у JOIN — условие на строки пишется после WHERE", "ON belongs to a JOIN: a condition on rows goes after WHERE"));
                 }
@@ -108,7 +110,9 @@ pub fn slips(src: &str, d: Dialect) -> Vec<Slip> {
             "WHERE" | "GROUP BY" | "HAVING" | "ORDER BY" | "LIMIT" if in_select => {
                 // Right after a JOIN's table: its ON is missing.
                 if c == "WHERE" && nearest == Some("JOIN") {
-                    let cross = back.iter().find(|(b, _)| b == "JOIN").is_some_and(|(_, j)| *j > 0 && matches!(up[j - 1].as_str(), "CROSS" | "NATURAL" | "ARRAY" | "PASTE"));
+                    // (MySQL, SQLite: a plain JOIN may go with a WHERE only.)
+                    let lax = matches!(d, Dialect::MySql | Dialect::Sqlite) && back.iter().find(|(b, _)| b == "JOIN").is_some_and(|(_, j)| *j > 0 && (up[j - 1] == "INNER" || !super::join_word(&up[j - 1])));
+                    let cross = lax || back.iter().find(|(b, _)| b == "JOIN").is_some_and(|(_, j)| *j > 0 && matches!(up[j - 1].as_str(), "CROSS" | "NATURAL" | "ARRAY" | "PASTE"));
                     if !cross && !back.iter().take_while(|(b, _)| b != "JOIN").any(|(b, _)| b == "ON" || b == "USING") {
                         out.push(say(k, "После JOIN нужно ON с условием соединения, а WHERE — уже после него", "A JOIN needs ON with the join's condition; WHERE comes after it"));
                         continue;
@@ -131,7 +135,7 @@ pub fn slips(src: &str, d: Dialect) -> Vec<Slip> {
                 let grouped = back.iter().any(|(b, _)| b == "GROUP BY");
                 if c == "WHERE" && agg.is_some() {
                     out.push(say(k, "В WHERE нельзя агрегаты (count, sum…) — условие на них пишется в HAVING после GROUP BY", "Aggregates (count, sum…) can't be in WHERE: a condition on them goes in HAVING after GROUP BY"));
-                } else if c == "HAVING" && !grouped && agg.is_none() && !body.is_empty() && !back.iter().any(|(_, j)| (*j..k).any(|x| AGGS.contains(&up[x].as_str()))) {
+                } else if c == "HAVING" && d != Dialect::MySql && !grouped && agg.is_none() && !body.is_empty() && !back.iter().any(|(_, j)| (*j..k).any(|x| AGGS.contains(&up[x].as_str()))) {
                     out.push(say(k, "HAVING — условие на группы после GROUP BY; условие на строки пишется в WHERE", "HAVING is a condition on groups after GROUP BY; a condition on rows goes in WHERE"));
                 }
             }

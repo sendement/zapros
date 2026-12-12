@@ -173,6 +173,9 @@ impl Text<'_> {
                 let Some((s, next)) = self.source(k + 1, item, select, known, &sources) else { return };
                 sources.push(s);
                 k = next;
+            } else if self.w(k) == "ARRAY" && self.w(k + 1) == "JOIN" {
+                // (ClickHouse: arrays, not tables, to the next join.)
+                k = self.until(k + 2, |j| j >= from_end || matches!(self.w(j), "JOIN" | "APPLY"));
             } else if self.w(k) == "ON" {
                 let e = self.until(k + 1, |j| j >= from_end || self.is(j, Tk::Comma) || matches!(self.w(j), "JOIN" | "APPLY"));
                 conds.push(k + 1..e.min(from_end));

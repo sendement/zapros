@@ -387,6 +387,12 @@ pub fn split(src: &str, d: Dialect, blank_lines: bool) -> Vec<Range<usize>> {
                 out.push(s..end);
                 start = None;
             }
+            // A notebook's next cell ("-- %%"), whatever's left open here.
+            Tk::LineComment if t.text(src).starts_with(notebook::MARK) && src[..t.start].lines().next_back().is_none_or(|l| l.trim().is_empty() || src[..t.start].ends_with('\n')) => {
+                let end = toks[first_tok..k].iter().rev().find(|t| !t.trivia()).map_or(t.start, |t| t.end);
+                out.push(s..end);
+                start = None;
+            }
             Tk::Space if blank_lines && !block && depth <= 0 && t.text(src).matches('\n').count() >= 2 => {
                 let end = toks[first_tok..k].iter().rev().find(|t| !t.trivia()).map_or(t.start, |t| t.end);
                 // A comment alone above: not a statement.
