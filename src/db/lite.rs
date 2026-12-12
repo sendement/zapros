@@ -208,6 +208,19 @@ impl Session for Lite {
         Ok(super::pg::group_relations(rows))
     }
 
+    fn about(&mut self, _schema: &str, table: &str) -> Res<super::About> {
+        let cols = self
+            .rows("SELECT name, type, CASE WHEN \"notnull\" THEN 'N' ELSE 'Y' END, coalesce(dflt_value, '') FROM pragma_table_info(?1) ORDER BY cid", &[table])?
+            .into_iter()
+            .map(|r| crate::design::Column { name: r[0].clone(), ty: r[1].clone(), nullable: r[2] == "Y", default: r[3].clone(), ..Default::default() })
+            .collect();
+        let view = self.rows("SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?1 COLLATE NOCASE", &[table])?.first().is_some();
+        // (Counted only while it's quick.)
+        let q = format!("SELECT count(*) FROM (SELECT 1 FROM {} LIMIT 200001)", crate::sql::complete::quote(table, crate::sql::Dialect::Sqlite));
+        let rows = if view { None } else { self.rows(&q, &[])?.first().and_then(|r| r[0].parse().ok()).filter(|&n: &u64| n <= 200_000) };
+        Ok(super::About { view, cols, rows, exact: true, ..Default::default() })
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         let mut rows = self.rows("SELECT 'p', 'main', m.name, 'primary key', p.name, '', '', '' FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND p.pk > 0 ORDER BY m.name, p.pk", &[])?;
         rows.extend(self.rows("SELECT 'f', 'main', m.name, 'fk' || f.id, f.\"from\", 'main', f.\"table\", coalesce(f.\"to\", '') FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, f.id, f.seq", &[])?);

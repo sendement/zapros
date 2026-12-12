@@ -649,6 +649,42 @@ impl Session for Ora {
         Ok(out)
     }
 
+    fn about(&mut self, schema: &str, table: &str) -> Res<super::About> {
+        let cols = self
+            .rows(
+                "SELECT c.column_name,
+                        CASE WHEN c.data_type IN ('VARCHAR2', 'NVARCHAR2', 'CHAR', 'NCHAR') THEN c.data_type || '(' || c.char_length || CASE WHEN c.char_used = 'C' AND c.data_type IN ('VARCHAR2', 'CHAR') THEN ' CHAR' END || ')'
+                             WHEN c.data_type = 'RAW' THEN 'RAW(' || c.data_length || ')'
+                             WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL THEN 'NUMBER(' || c.data_precision || CASE WHEN c.data_scale <> 0 THEN ',' || c.data_scale END || ')'
+                             WHEN c.data_type = 'NUMBER' AND c.data_scale = 0 THEN 'INTEGER'
+                             ELSE c.data_type END,
+                        c.nullable, c.data_default, NVL(m.comments, '')
+                   FROM all_tab_columns c LEFT JOIN all_col_comments m ON m.owner = c.owner AND m.table_name = c.table_name AND m.column_name = c.column_name
+                  WHERE c.owner = :1 AND c.table_name = :2 ORDER BY c.column_id",
+                &[&schema, &table],
+            )?
+            .into_iter()
+            .map(|r| crate::design::Column { name: r[0].clone(), ty: r[1].clone(), nullable: r[2] == "Y", default: r[3].trim().to_string(), comment: r[4].clone(), pk: false })
+            .collect();
+        let first = |v: Vec<Vec<String>>| v.into_iter().next();
+        let comment = first(self.rows("SELECT NVL(comments, '') FROM all_tab_comments WHERE owner = :1 AND table_name = :2", &[&schema, &table]).unwrap_or_default()).map(|r| r[0].clone()).unwrap_or_default();
+        let mut a = super::About { view: true, cols, comment, ..Default::default() };
+        // (The statistics' blocks: another's segments aren't shown.)
+        if let Some(r) = first(self.rows("SELECT TO_CHAR(num_rows), TO_CHAR(blocks * 8192), TO_CHAR(last_analyzed, 'YYYY-MM-DD'), partitioned FROM all_tables WHERE owner = :1 AND table_name = :2", &[&schema, &table])?) {
+            a.view = false;
+            a.rows = r[0].parse().ok();
+            a.bytes = r[1].parse().ok();
+            a.when = r[2].clone();
+            if r[3] == "YES" {
+                a.parts = first(self.rows("SELECT TO_CHAR(COUNT(*)) FROM all_tab_partitions WHERE table_owner = :1 AND table_name = :2", &[&schema, &table]).unwrap_or_default()).and_then(|r| r[0].parse().ok()).unwrap_or(0);
+            }
+            if let Some(b) = first(self.rows("SELECT TO_CHAR(SUM(bytes)) FROM user_segments WHERE segment_name = :2 AND USER = :1", &[&table, &schema]).unwrap_or_default()).and_then(|r| r[0].parse().ok()) {
+                a.bytes = Some(b);
+            }
+        }
+        Ok(a)
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         let rows = self.rows(
             "SELECT DECODE(c.constraint_type, 'P', 'p', 'f'), c.owner, c.table_name, c.constraint_name, cc.column_name,

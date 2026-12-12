@@ -14,6 +14,7 @@ use crate::config::{self, Connections, Session, Settings, Tab, ThemePref, Worksp
 use crate::db::{Event, Kind, Obj, Outcome, Relation, Req, Spec, Stmt, Table, TxOp, What, Worker};
 use crate::editor::{self, Action, EditorState};
 use crate::i18n::t;
+use crate::ran::How;
 use crate::sql::check::{self, Issue, Known, Sev};
 use crate::sql::{self, Dialect};
 
@@ -49,6 +50,9 @@ pub struct Live {
     /// Columns' values seen (see editor::want_values), asked for when.
     pub values: Arc<crate::sql::complete::Values>,
     pub values_asked: HashMap<(String, String, String), std::time::Instant>,
+    /// What the server says of tables, asked for as their cards want it.
+    pub about: Arc<crate::sql::complete::Abouts>,
+    pub about_asked: HashMap<(String, String), std::time::Instant>,
 }
 
 /// Tables and routines for hints, as last loaded.
@@ -61,6 +65,8 @@ pub struct Hints {
     pub parts: Arc<crate::sql::complete::Parts>,
     /// Columns' values (only while connected).
     pub values: Arc<crate::sql::complete::Values>,
+    /// What the server says of tables (only while connected).
+    pub about: Arc<crate::sql::complete::Abouts>,
 }
 
 /// `Hints` on the disk.
@@ -687,7 +693,7 @@ impl App {
         // (What the tree had stays shown, looked at again once drawn.)
         self.mark_stale(&id, &[]);
         let seats = [(String::new(), Seat { worker: common, auto: crate::seats::starts_auto(&spec), pending: false, up: false })].into();
-        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default(), parts: Arc::default(), parts_asked: HashMap::new(), values: Arc::default(), values_asked: HashMap::new() });
+        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default(), parts: Arc::default(), parts_asked: HashMap::new(), values: Arc::default(), values_asked: HashMap::new(), about: Arc::default(), about_asked: HashMap::new() });
     }
 
     /// Commit, roll back, or switch auto-commit in a session; asks first
@@ -793,6 +799,7 @@ impl App {
             let Some(rt) = self.rt.get_mut(&k) else { continue };
             let Some(r) = rt.run.take() else { continue };
             self.runs.remove(&r.run);
+            rt.ed.ran.over(r.run, true);
             rt.last_run = Some((r.since.elapsed(), true));
             if let Some(f) = rt.flag.as_mut() {
                 f.kind = Flag::Warn;
@@ -885,7 +892,7 @@ impl App {
             let Ok(s) = std::fs::read_to_string(hints_file(&id)) else { continue };
             if let Ok(h) = serde_json::from_str::<HintsFile>(&s) {
                 let routines = crate::sql::builtins::with_own(h.routines, self.dialect_of(Some(&id)));
-                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(routines), keys: Arc::new(h.keys), parts: Arc::default(), values: Arc::default() });
+                self.hint_cache.insert(id, Hints { rels: Arc::new(h.rels), routines: Arc::new(routines), keys: Arc::new(h.keys), parts: Arc::default(), values: Arc::default(), about: Arc::default() });
             }
         }
     }
@@ -923,7 +930,8 @@ impl App {
         let keys = live.map(|l| l.keys.clone()).filter(|r| !r.is_empty()).or_else(|| cached.map(|h| h.keys.clone())).unwrap_or_default();
         let parts = live.map(|l| l.parts.clone()).unwrap_or_default();
         let values = live.map(|l| l.values.clone()).unwrap_or_default();
-        Hints { rels, routines, keys, parts, values }
+        let about = live.map(|l| l.about.clone()).unwrap_or_default();
+        Hints { rels, routines, keys, parts, values, about }
     }
 
     /// Partitions hints asked for (see editor::want_parts), from the
@@ -966,6 +974,25 @@ impl App {
         }
     }
 
+    /// Tables whose cards are shown (see editor::want_about): asked of the
+    /// server, again after five minutes.
+    fn ask_about(&mut self, ctx: &egui::Context) {
+        let want = crate::card::take_wanted(ctx);
+        if want.is_empty() {
+            return;
+        }
+        let Some(conn) = self.tab_conn(self.ws(), self.tab()) else { return };
+        let Some(l) = self.live.get_mut(&conn) else { return };
+        for (schema, table) in want {
+            let key = (schema.to_lowercase(), table.to_lowercase());
+            if l.about_asked.get(&key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300)) {
+                continue;
+            }
+            l.about_asked.insert(key, std::time::Instant::now());
+            l.meta.send(Req::About { schema, table });
+        }
+    }
+
     fn save_tree(&mut self) {
         if !self.tree_dirty {
             return;
@@ -987,6 +1014,7 @@ impl App {
         if let Some(l) = self.live.get_mut(conn) {
             if !l.rels_loading {
                 l.rels_loading = true;
+                l.about_asked.clear();
                 l.meta.send(Req::Relations { schemas: Vec::new() });
             }
         }
@@ -1596,6 +1624,7 @@ impl App {
         rt.results.clear();
         rt.shown = Pane::Messages;
         rt.server_err = None;
+        rt.ed.ran.begin();
         rt.run = Some(Running { run, conn: conn.to_string(), seat: sid.clone(), since: Instant::now(), stop_asked: None, progress: None });
         rt.flag = Some(CellFlag { kind: Flag::Running, quiet: None, from: rt.log.len(), warn: false });
         let go_on = self.settings.continue_on_error;
@@ -1630,6 +1659,7 @@ impl App {
         rt.results.clear();
         rt.shown = Pane::Messages;
         rt.server_err = None;
+        rt.ed.ran.begin();
         rt.run = Some(Running { run, conn: conn.to_string(), seat: sid.clone(), since: Instant::now(), stop_asked: None, progress: None });
         rt.flag = Some(CellFlag { kind: Flag::Running, quiet: None, from: rt.log.len(), warn: false });
         let go_on = self.settings.continue_on_error;
@@ -1761,6 +1791,7 @@ impl App {
             let Some(rt) = self.rt.get_mut(&k) else { continue };
             let Some(r) = rt.run.take() else { continue };
             self.runs.remove(&r.run);
+            rt.ed.ran.over(r.run, true);
             dropped.push(r.run);
             rt.last_run = Some((r.since.elapsed(), true));
             if let Some(f) = rt.flag.as_mut() {
@@ -1839,6 +1870,7 @@ impl App {
     fn take_events(&mut self, ctx: &egui::Context) {
         self.ask_parts(ctx);
         self.ask_values(ctx);
+        self.ask_about(ctx);
         while let Ok(ev) = self.rx.try_recv() {
             let Some(l) = self.live.get_mut(&ev.conn) else { continue };
             let from_meta = ev.generation == l.meta.generation;
@@ -1948,8 +1980,10 @@ impl App {
                     }
                 }
                 What::Started { run, index: _, at, sql } => {
+                    let d = self.dialect_of(Some(&ev.conn));
                     if let Some(rt) = self.runs.get(&run).and_then(|t| self.rt.get_mut(t)) {
                         rt.log.push(LogLine { err: None, when: now(), kind: LogKind::Run, text: head(&sql, 200), at: Some(at) });
+                        rt.ed.ran.started(run, at, &sql, d);
                     }
                 }
                 What::Progress { run, text } => {
@@ -1980,6 +2014,7 @@ impl App {
                     if let Some(tab) = self.runs.get(&run).cloned() {
                         let rt = self.rt.entry(tab.clone()).or_default();
                         rt.log.push(LogLine { err: None, when: now(), kind: LogKind::Ok, text: format!("{} {} ({}) · {}", table.rows.len(), t("строк", "rows"), t("есть ещё — догружаются по запросу", "more to load on demand"), fmt_took(took)), at: Some(at) });
+                        rt.ed.ran.ended(run, How::Rows(table.rows.len(), true), took, now());
                         let mut v = ResultView::new(sql, table, took, Some((run, conn)));
                         v.arrange(&rt.col_orders);
                         rt.results.push(v);
@@ -2002,6 +2037,7 @@ impl App {
                         let from = v.table.rows.len();
                         v.table.rows.extend(rows);
                         v.table.more = more;
+                        rt.ed.ran.rows(run, v.table.rows.len(), more);
                         v.totals_stale = true;
                         if !v.sort.is_empty() || !v.filter.is_empty() {
                             crate::results::reorder(v);
@@ -2037,6 +2073,12 @@ impl App {
                     let ddl = matches!(sql::first_word(&sql).to_ascii_uppercase().as_str(), "CREATE" | "DROP" | "ALTER" | "RENAME" | "TRUNCATE" | "COMMENT");
                     if let Some(rt) = self.runs.get(&run).and_then(|t| self.rt.get_mut(t)) {
                         let ms = fmt_took(took);
+                        let how = match &outcome {
+                            Ok(Outcome::Rows(t)) => How::Rows(t.rows.len(), t.more),
+                            Ok(Outcome::Done(n)) => How::Done(*n),
+                            Err(f) => How::Failed(crate::db::errors::understand(&f.message, f.at, &sql, &rels, &keys, dialect).0.sentence()),
+                        };
+                        rt.ed.ran.ended(run, how, took, now());
                         match outcome {
                             Ok(Outcome::Rows(table)) => {
                                 let more = if table.more { format!(" ({})", t("есть ещё", "more exist")) } else { String::new() };
@@ -2103,6 +2145,7 @@ impl App {
                             if rt.run.as_ref().is_some_and(|r| r.run == run) {
                                 let took = rt.run.take().map(|r| r.since.elapsed()).unwrap_or_default();
                                 rt.last_run = Some((took, cancelled));
+                                rt.ed.ran.over(run, cancelled);
                                 if let Some(f) = rt.flag.as_mut() {
                                     let failed = rt.log.get(f.from..).is_some_and(|l| l.iter().any(|l| l.kind == LogKind::Error));
                                     // (Stopped by hand: a warning, whatever the server said about it.)
@@ -2249,6 +2292,10 @@ impl App {
                 }
                 What::Values { schema, table, column, values } => {
                     Arc::make_mut(&mut l.values).insert(crate::sql::complete::values_key(&schema, &table, &column), values);
+                    ctx.request_repaint();
+                }
+                What::About { schema, table, about } => {
+                    Arc::make_mut(&mut l.about).insert((schema.to_lowercase(), table.to_lowercase()), about);
                     ctx.request_repaint();
                 }
                 What::Partitions { schema, table, parts } => {

@@ -1557,6 +1557,8 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                 ui.add_enabled(s.hints, egui::Checkbox::new(&mut s.ghost_hints, t("Подсказывать продолжение блёклым текстом после курсора (Tab — принять): GROUP BY из SELECT, условие ON, параметры функции…", "Show the likely continuation dimmed after the cursor (Tab takes it): GROUP BY from SELECT, the ON condition, a function's parameters…")));
                 ui.checkbox(&mut s.inlay_union, t("Имена колонок у нижних частей UNION — блёкло после поля (берутся из первого SELECT)", "Column names in a UNION's lower sides, dimmed after the field (the first SELECT's)"));
                 ui.checkbox(&mut s.inlay_params, t("Имена параметров перед аргументами вызова — блёкло: f(p_id => 42)", "Parameter names before a call's arguments, dimmed: f(p_id => 42)"));
+                ui.checkbox(&mut s.hover_cards, t("Карточка таблицы или колонки под указателем: тип, ключи, комментарий, размер", "A card about the table or column under the pointer: type, keys, comment, size"));
+                ui.checkbox(&mut s.run_marks, t("Итог последнего выполнения после каждого запроса: строки, время, ошибка", "Each statement's last run after its end: rows, time, the error"));
                 ui.add_enabled(s.hints, egui::Checkbox::new(&mut s.hint_quote_schemas, t("Схемы в кавычках (\"sales\".orders; в ClickHouse — `sales`.orders)", "Schemas in quotes (\"sales\".orders; in ClickHouse `sales`.orders)")));
             }
             3 => {

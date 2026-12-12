@@ -357,6 +357,21 @@ pub struct Part {
     pub bound: String,
 }
 
+/// What the server says of a table (or a view), for its card.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct About {
+    pub view: bool,
+    pub cols: Vec<crate::design::Column>,
+    pub comment: String,
+    /// Its rows: as the statistics have them, or (`exact`) counted.
+    pub rows: Option<u64>,
+    pub exact: bool,
+    pub bytes: Option<u64>,
+    pub parts: usize,
+    /// When the statistics were gathered.
+    pub when: String,
+}
+
 /// A function or procedure, with its parameters (for hints in its call).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -465,6 +480,8 @@ pub trait Session: Send {
     fn partitions(&mut self, _schema: Option<&str>, _table: &str) -> Res<Vec<Part>> {
         Ok(Vec::new())
     }
+    /// A table's columns, size and the like, for its card.
+    fn about(&mut self, schema: &str, table: &str) -> Res<About>;
     /// Primary and foreign keys of the user's tables.
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         Ok(Vec::new())
@@ -657,6 +674,8 @@ pub enum Req {
     /// A column's most frequent values among its table's first rows
     /// (`sql`: complete::values_query).
     Values { schema: String, table: String, column: String, sql: String },
+    /// What the server says of a table, for its card.
+    About { schema: String, table: String },
     Tx(TxOp),
     /// The server's session `id` ended (from the other session).
     Kill { id: String },
@@ -730,6 +749,8 @@ pub enum What {
     Partitions { schema: String, table: String, parts: Vec<Part> },
     /// (None found, or the query failed: none.)
     Values { schema: String, table: String, column: String, values: Vec<(String, u64)> },
+    /// (Couldn't tell: empty.)
+    About { schema: String, table: String, about: About },
     /// Where the transaction stands (after a run or a commit).
     Tx { auto: bool, pending: bool },
     TxDone { op: TxOp, result: Result<(), String> },
@@ -1288,6 +1309,10 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
                 // (Can't tell: none, not asked again soon.)
                 let parts = if ensure(&mut session) { session.as_mut().unwrap().partitions((!schema.is_empty()).then_some(schema.as_str()), &table).unwrap_or_default() } else { Vec::new() };
                 tell(What::Partitions { schema, table, parts });
+            }
+            Req::About { schema, table } => {
+                let about = if ensure(&mut session) { session.as_mut().unwrap().about(&schema, &table).unwrap_or_default() } else { About::default() };
+                tell(What::About { schema, table, about });
             }
             Req::Locate { schema, name, call } => {
                 let found = if ensure(&mut session) { session.as_mut().unwrap().locate(schema.as_deref(), &name, call) } else { Err(Failure::new("no connection")) };

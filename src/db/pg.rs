@@ -610,6 +610,38 @@ impl Session for Pg {
             .collect())
     }
 
+    fn about(&mut self, schema: &str, table: &str) -> Res<super::About> {
+        let rel = format!("{}.{}", ident(schema), ident(table));
+        let cols = self
+            .rows(
+                "select a.attname::text, format_type(a.atttypid, a.atttypmod), (not a.attnotnull)::text, coalesce(pg_get_expr(d.adbin, d.adrelid), ''), coalesce(col_description(a.attrelid, a.attnum), '')
+                   from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+                  where a.attrelid = $1::text::regclass and a.attnum > 0 and not a.attisdropped order by a.attnum",
+                &[&rel],
+            )?
+            .into_iter()
+            .map(|r| crate::design::Column { name: r[0].clone(), ty: r[1].clone(), nullable: r[2] == "true", default: r[3].clone(), comment: r[4].clone(), pk: false })
+            .collect();
+        // (A partitioned table has nothing itself: its partitions' sums.
+        // Never analyzed: -1 rows.)
+        let r = self
+            .rows(
+                "with recursive p(oid) as (select $1::text::regclass::oid union all select i.inhrelid from pg_inherits i join p on i.inhparent = p.oid)
+                 select (select relkind::text from pg_class where oid = $1::text::regclass),
+                        (select sum(nullif(reltuples, -1))::bigint::text from pg_class c join p using (oid) where c.relkind <> 'p'),
+                        (select sum(pg_total_relation_size(c.oid))::bigint::text from pg_class c join p using (oid) where c.relkind in ('r', 'm')),
+                        (select count(*)::text from pg_inherits where inhparent = $1::text::regclass),
+                        coalesce(obj_description($1::text::regclass, 'pg_class'), ''),
+                        (select to_char(max(greatest(last_analyze, last_autoanalyze)), 'YYYY-MM-DD') from pg_stat_all_tables where relid in (select oid from p))",
+                &[&rel],
+            )?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| vec![String::new(); 6]);
+        let view = r[0] == "v";
+        Ok(super::About { view, cols, comment: r[4].clone(), rows: r[1].parse().ok().filter(|_| !view), exact: false, bytes: r[2].parse().ok(), parts: if r[0] == "p" { r[3].parse().unwrap_or(0) } else { 0 }, when: r[5].clone() })
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         let rows = self.rows(
             "select case c.contype when 'p' then 'p' else 'f' end, n.nspname::text, t.relname::text, c.conname::text, a.attname::text,

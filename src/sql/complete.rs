@@ -74,6 +74,11 @@ pub static NO_PARTS: Parts = Parts::new();
 pub type Values = std::collections::BTreeMap<(String, String, String), Vec<(String, u64)>>;
 pub static NO_VALUES: Values = Values::new();
 
+/// What the server says of tables (the card at the pointer), by (schema,
+/// table) in lower case.
+pub type Abouts = std::collections::BTreeMap<(String, String), crate::db::About>;
+pub static NO_ABOUTS: Abouts = Abouts::new();
+
 /// What hints know of the database beyond its tables and routines.
 #[derive(Clone, Copy)]
 pub struct Db<'a> {
@@ -81,9 +86,10 @@ pub struct Db<'a> {
     /// Primary and foreign keys (JOIN … ON by its foreign key).
     pub keys: &'a [crate::db::Constraint],
     pub values: &'a Values,
+    pub about: &'a Abouts,
 }
 
-pub static NO_DB: Db<'static> = Db { parts: &NO_PARTS, keys: &[], values: &NO_VALUES };
+pub static NO_DB: Db<'static> = Db { parts: &NO_PARTS, keys: &[], values: &NO_VALUES, about: &NO_ABOUTS };
 
 /// Column types whose values aren't worth hinting (big, binary, dates
 /// written many ways).
@@ -364,12 +370,12 @@ fn chain(parent: &[usize], mut p: usize) -> Vec<usize> {
 /// What's seen from `at`: the tables named in its query and those around
 /// it (the nearest first), its CTEs and subqueries (an alias given twice:
 /// the one of the nearest query).
-struct Seen {
-    refs: Vec<Ref>,
-    made: Vec<(Relation, bool)>,
+pub(super) struct Seen {
+    pub(super) refs: Vec<Ref>,
+    pub(super) made: Vec<(Relation, bool)>,
 }
 
-fn seen(src: &str, at: usize, d: Dialect, bases: &[&[Relation]]) -> Seen {
+pub(super) fn seen(src: &str, at: usize, d: Dialect, bases: &[&[Relation]]) -> Seen {
     let toks: Vec<Tok> = lex::lex(src, d).into_iter().filter(|t| !t.trivia()).collect();
     let (of, parent) = super::follow::scopes(src, &toks);
     let ch = chain(&parent, part_at(&toks, &of, &parent, at));
@@ -1188,7 +1194,7 @@ fn ghost_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
     Some(g[prefix.len()..].to_string())
 }
 
-fn find<'a>(rels: &'a [Relation], r: &Ref) -> Option<&'a Relation> {
+pub(super) fn find<'a>(rels: &'a [Relation], r: &Ref) -> Option<&'a Relation> {
     rels.iter().find(|x| x.name.eq_ignore_ascii_case(&r.table) && r.schema.as_ref().is_none_or(|s| s.eq_ignore_ascii_case(&x.schema)))
 }
 
@@ -2487,7 +2493,7 @@ mod value_and_key_tests {
     }
 
     fn labels(src: &str, forced: bool, v: &Values) -> Option<(Vec<String>, Vec<String>, Range<usize>)> {
-        let db = Db { parts: &NO_PARTS, keys: &[], values: v };
+        let db = Db { values: v, ..NO_DB };
         let at = src.find('|').unwrap();
         let src = src.replace('|', "");
         let h = hints(&src, at, Dialect::Postgres, &rels(), &[], &[], db, Case::Upper, forced, false)?;
@@ -2530,7 +2536,7 @@ mod value_and_key_tests {
     #[test]
     fn join_by_foreign_key_first() {
         let keys = vec![Constraint { schema: "public".into(), table: "orders".into(), name: "orders_buyer_fk".into(), cols: vec!["buyer".into()], ref_schema: "public".into(), ref_table: "users".into(), ref_cols: vec!["id".into()] }];
-        let db = Db { parts: &NO_PARTS, keys: &keys, values: &NO_VALUES };
+        let db = Db { keys: &keys, ..NO_DB };
         let src = "select * from users u join orders o on ";
         let h = hints(src, src.len(), Dialect::Postgres, &rels(), &[], &[], db, Case::Upper, true, false).unwrap();
         assert_eq!(h.items[0].insert, "o.buyer = u.id");

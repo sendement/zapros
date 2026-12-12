@@ -225,6 +225,10 @@ pub struct Settings {
     /// first side's), a call's parameter names before its arguments.
     pub inlay_union: bool,
     pub inlay_params: bool,
+    /// A card about the table or column under the pointer.
+    pub hover_cards: bool,
+    /// How each statement's last run went, after its last line.
+    pub run_marks: bool,
     pub format: FmtOptions,
     /// Keys set instead of the usual ones (by command).
     pub keys: crate::keys::Keymap,
@@ -344,6 +348,8 @@ impl Default for Settings {
             hide_hint_marks: true,
             inlay_union: true,
             inlay_params: true,
+            hover_cards: true,
+            run_marks: true,
             close_always: false,
             touchpad_scroll: TOUCHPAD_SCROLL,
             scheme: String::new(),

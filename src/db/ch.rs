@@ -522,6 +522,21 @@ impl Session for Ch {
         Ok(qualify(super::pg::group_relations(rows), &[current]))
     }
 
+    fn about(&mut self, schema: &str, table: &str) -> Res<super::About> {
+        let (db, t) = (literal(schema), literal(table));
+        let cols = self
+            .rows(&format!("SELECT name, type, if(default_kind IN ('', 'DEFAULT'), default_expression, concat(default_kind, ' ', default_expression)), comment FROM system.columns WHERE database = {db} AND table = {t} ORDER BY position"))?
+            .into_iter()
+            .map(|r| crate::design::Column { name: r[0].clone(), nullable: r[1].contains("Nullable("), ty: r[1].clone(), default: r[2].clone(), comment: r[3].clone(), pk: false })
+            .collect();
+        let r = self
+            .rows(&format!("SELECT engine, toString(total_rows), toString(total_bytes), comment, toString((SELECT uniqExact(partition) FROM system.parts WHERE active AND partition != 'tuple()' AND database = {db} AND table = {t})) FROM system.tables WHERE database = {db} AND name = {t}"))?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| vec![String::new(); 5]);
+        Ok(super::About { view: r[0].ends_with("View"), cols, comment: r[3].clone(), rows: r[1].parse().ok(), exact: true, bytes: r[2].parse().ok(), parts: r[4].parse().unwrap_or(0), when: String::new() })
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         // (No foreign keys here: the primary key only.)
         let rows = self.rows("SELECT 'p', database, table, 'primary key', name, '', '', '' FROM system.columns WHERE is_in_primary_key AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') ORDER BY database, table, position")?;

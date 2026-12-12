@@ -1509,3 +1509,97 @@ fn plain_hints_on_real_servers() {
         eprintln!("plain hints: {kind:?}, {} cases", cases.len());
     }
 }
+
+/// A table's card from each server: columns with NULL, default, comment;
+/// rows, size, partitions; a view's a view.
+#[test]
+fn about_from_real_servers() {
+    let dir = std::env::temp_dir().join(format!("zapros-about-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lite = Spec { kind: Kind::Sqlite, database: dir.join("a.db").to_string_lossy().into_owned(), ..Default::default() };
+    type Case<'a> = (Option<(Spec, String)>, &'a [&'a str], &'a [&'a str], usize);
+    let cases: [Case; 5] = [
+        (Some((lite, String::new())), &["drop view if exists zab_v", "drop table if exists zab"], &["create table zab (id int not null, kind text default 'a')", "insert into zab values (1, 'a'), (2, 'b'), (3, 'c')", "create view zab_v as select * from zab"], 0),
+        (
+            spec("ZAPROS_TEST_PG", Kind::Postgres),
+            &["drop view if exists zab_v", "drop table if exists zab"],
+            &[
+                "create table zab (id int not null, kind text default 'a') partition by range (id)",
+                "create table zab_1 partition of zab for values from (0) to (10)",
+                "create table zab_2 partition of zab for values from (10) to (20)",
+                "insert into zab values (1, 'a'), (2, 'b'), (13, 'c')",
+                "comment on table zab is 'the table'",
+                "comment on column zab.kind is 'the kind'",
+                "create view zab_v as select * from zab",
+                "analyze zab_1",
+                "analyze zab_2",
+            ],
+            2,
+        ),
+        (
+            spec("ZAPROS_TEST_MY", Kind::MySql),
+            &["drop view if exists zab_v", "drop table if exists zab"],
+            &[
+                "create table zab (id int not null, kind varchar(10) default 'a' comment 'the kind') comment 'the table' partition by hash (id) partitions 2",
+                "insert into zab values (1, 'a'), (2, 'b'), (3, 'c')",
+                "create view zab_v as select * from zab",
+                "analyze table zab",
+            ],
+            2,
+        ),
+        (
+            spec("ZAPROS_TEST_CH", Kind::ClickHouse),
+            &["drop table if exists zab_v", "drop table if exists zab"],
+            &[
+                "create table zab (id Int32, kind Nullable(String) default 'a' comment 'the kind') engine = MergeTree order by id partition by id % 2 comment 'the table'",
+                "insert into zab values (1, 'a'), (2, 'b'), (3, 'c')",
+                "create view zab_v as select * from zab",
+            ],
+            2,
+        ),
+        (
+            spec("ZAPROS_TEST_ORA", Kind::Oracle),
+            &["begin execute immediate 'drop view zab_v'; exception when others then null; end;", "begin execute immediate 'drop table zab purge'; exception when others then null; end;"],
+            &[
+                "create table zab (id number not null, kind varchar2(10) default 'a') partition by range (id) (partition p1 values less than (10), partition p2 values less than (20))",
+                "insert into zab select level, 'a' from dual connect by level <= 3",
+                "comment on table zab is 'the table'",
+                "comment on column zab.kind is 'the kind'",
+                "create view zab_v as select * from zab",
+                "begin dbms_stats.gather_table_stats(user, 'ZAB'); end;",
+            ],
+            2,
+        ),
+    ];
+    for (sp, away, make, parts) in cases {
+        let Some((sp, pw)) = sp else { continue };
+        let kind = sp.kind;
+        let mut s = open(&sp, &pw).unwrap();
+        for q in away {
+            s.run_limit(q, 0, &mut |_| {}).unwrap_or_else(|e| panic!("{kind:?} {q}: {}", e.message));
+        }
+        let made: Vec<_> = make.iter().map(|q| s.run_limit(q, 0, &mut |_| {}).err().map(|e| format!("{kind:?} {q}: {}", e.message))).collect();
+        // (The schema and names as the hints have them.)
+        let rels = s.relations(&[]);
+        let of = |s: &mut Box<dyn Session>, n: &str| {
+            let r = rels.as_ref().ok()?.iter().find(|r| r.name.eq_ignore_ascii_case(n))?;
+            Some(s.about(&r.schema, &r.name))
+        };
+        let (t, v) = (of(&mut s, "zab"), of(&mut s, "zab_v"));
+        for q in away {
+            s.run_limit(q, 0, &mut |_| {}).ok();
+        }
+        assert!(made.iter().all(Option::is_none), "{made:?}");
+        let (t, v) = (t.unwrap().unwrap_or_else(|e| panic!("{kind:?}: {}", e.message)), v.unwrap().unwrap_or_else(|e| panic!("{kind:?} view: {}", e.message)));
+        eprintln!("{kind:?}: {t:?}");
+        assert!(!t.view && v.view, "{kind:?}");
+        assert_eq!((t.rows, t.parts, t.cols.len(), v.cols.len()), (Some(3), parts, 2, 2), "{kind:?}");
+        assert!(!t.cols[0].nullable && t.cols[1].nullable, "{kind:?}: {t:?}");
+        assert!(t.cols[1].default.contains('a'), "{kind:?}: {t:?}");
+        if kind != Kind::Sqlite {
+            assert_eq!((t.comment.as_str(), t.cols[1].comment.as_str()), ("the table", "the kind"), "{kind:?}");
+            assert!(t.bytes.is_some_and(|b| b > 0), "{kind:?}: {t:?}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -6599,3 +6599,62 @@ fn values_and_keys_hinted_live() {
     shot(&mut h, "join-by-key");
     apply(&mut h, &drop);
 }
+
+/// Where a piece of the editor's text is on screen (its middle).
+fn place_of(h: &Harness<'static, App>, piece: &str) -> egui::Pos2 {
+    let tab = h.state().tab();
+    let at = tab.text.find(piece).unwrap();
+    let before = &tab.text[..at];
+    let line = before.matches('\n').count() as f32;
+    let col = before.rsplit('\n').next().unwrap().chars().count() as f32 + piece.chars().count() as f32 / 2.0;
+    let r = h.state().rt[&tab.id].ed.text_rect.unwrap();
+    let font = egui::FontId::monospace(h.state().settings.font_size);
+    let cw = h.ctx.fonts_mut(|f| f.glyph_width(&font, '0'));
+    let rows = tab.text.matches('\n').count() as f32 + 1.0;
+    let g = h.ctx.fonts_mut(|f| f.row_height(&font));
+    let _ = rows;
+    egui::pos2(r.left() + col * cw, r.top() + (line + 0.5) * g)
+}
+
+/// The card about what's under the pointer; each statement's last run
+/// after it, gone once the statement's changed.
+#[test]
+fn hover_card_and_run_marks() {
+    use crate::ran::How;
+    let src = "select c.name, o.total\n  from customers c\n  join orders o on o.customer_id = c.id;\n\nselect * from no_such;\n\nselect 1;\n";
+    let (mut h, _g) = harness("hovercard", src, false);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    settle(&mut h);
+    h.state_mut().settings.continue_on_error = true;
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, 0);
+    key(&mut h, egui::Key::F5, egui::Modifiers::NONE);
+    settle(&mut h);
+    let hows: Vec<How> = h.state().rt[&id].ed.ran.list().iter().map(|m| m.how.clone()).collect();
+    assert_eq!(hows.len(), 3, "{hows:?}");
+    assert!(matches!(hows[0], How::Rows(..)) && matches!(hows[1], How::Failed(_)) && hows[2] == How::Rows(1, false), "{hows:?}");
+    shot(&mut h, "ran-marks");
+    let hover = |h: &mut Harness<'static, App>, piece: &str, name: &str| {
+        let p = place_of(h, piece);
+        h.input_mut().events.push(egui::Event::PointerMoved(p));
+        for _ in 0..60 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        shot(h, name);
+    };
+    hover(&mut h, "customer_id", "card-column");
+    assert!(!h.state().live["lite"].about.is_empty());
+    h.get_by_label_contains("→ customers.id");
+    hover(&mut h, "orders", "card-table");
+    h.get_by_label_contains("main.orders");
+    // Typing in the second one: its mark goes, the third's moves along.
+    focus_editor(&mut h, src.find("no_such").unwrap());
+    type_text(&mut h, "x");
+    assert!(h.query_by_label_contains("main.orders").is_none());
+    let text = h.state().tab().text.clone();
+    let left: Vec<String> = h.state().rt[&id].ed.ran.list().iter().map(|m| text[m.at.clone()].to_string()).collect();
+    assert_eq!(left.len(), 2);
+    assert_eq!(left[1], "select 1");
+}

@@ -692,6 +692,31 @@ impl Session for My {
         Ok(out)
     }
 
+    fn about(&mut self, schema: &str, table: &str) -> Res<super::About> {
+        let cols = self
+            .rows(
+                "SELECT column_name, column_type, is_nullable, coalesce(column_default, ''), column_comment, extra
+                   FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
+                &[schema, table],
+            )?
+            .into_iter()
+            .map(|r| crate::design::Column { name: r[0].clone(), ty: if r[5].contains("auto_increment") { format!("{} AUTO_INCREMENT", r[1]) } else { r[1].clone() }, nullable: r[2] == "YES", default: r[3].clone(), comment: r[4].clone(), pk: false })
+            .collect();
+        let r = self
+            .rows(
+                "SELECT table_type, coalesce(table_rows, ''), coalesce(data_length + index_length, ''), coalesce(table_comment, ''),
+                        (SELECT count(*) FROM information_schema.partitions p WHERE p.table_schema = t.table_schema AND p.table_name = t.table_name AND p.partition_name IS NOT NULL)
+                   FROM information_schema.tables t WHERE table_schema = ? AND table_name = ?",
+                &[schema, table],
+            )?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| vec![String::new(); 5]);
+        let view = r[0].contains("VIEW");
+        // (A view's comment is just "VIEW".)
+        Ok(super::About { view, cols, comment: if view { String::new() } else { r[3].clone() }, rows: r[1].parse().ok(), exact: false, bytes: r[2].parse().ok(), parts: r[4].parse().unwrap_or(0), when: String::new() })
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         let rows = self.rows(
             &format!(

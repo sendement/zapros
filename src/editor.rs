@@ -101,6 +101,10 @@ pub struct EditorState {
     parts_wait: Option<(String, String)>,
     /// A column's values asked for, hinted once they're in.
     values_wait: Option<(String, String, String)>,
+    /// The card about the name under the pointer.
+    pub(crate) hover: crate::card::Hover,
+    /// How the statements' last runs went.
+    pub ran: crate::ran::Marks,
     job: Option<(u64, LayoutJob)>,
     /// Dimmed words between the text's (UNION sides' names, parameters'),
     /// as of the text with this hash.
@@ -834,6 +838,137 @@ fn paint_inlays(ui: &egui::Ui, text: &str, st: &EditorState, output: &egui::text
         }
         painter.rect_filled(r, 3.0, fill);
         painter.text(egui::pos2(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, &i.label, font.clone(), color);
+    }
+}
+
+/// How each statement's last run went: a strip by its lines in the
+/// gutter, a note after its last line (its time and error in a tip).
+fn paint_ran(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &EditorState, output: &egui::text_edit::TextEditOutput, char_w: f32, gutter: f32, cx: &Ctx) {
+    use crate::ran::How;
+    let list = st.ran.list();
+    // (A notebook's cell with one statement: its header says it.)
+    if !cx.settings.run_marks || list.is_empty() || (cx.outer_wheel && list.len() < 2) {
+        return;
+    }
+    let rows = &output.galley.rows;
+    let gp = output.galley_pos.to_vec2();
+    let clip = ui.clip_rect();
+    let painter = ui.painter();
+    let font = FontId::monospace(cx.settings.font_size * INLAY_SCALE);
+    let weak = ui.visuals().weak_text_color();
+    let (green, red, blue, amber) = if cx.dark {
+        (Color32::from_rgb(95, 180, 110), Color32::from_rgb(235, 95, 90), Color32::from_rgb(100, 155, 245), Color32::from_rgb(220, 170, 70))
+    } else {
+        (Color32::from_rgb(40, 140, 65), Color32::from_rgb(200, 45, 45), Color32::from_rgb(40, 95, 210), Color32::from_rgb(170, 110, 0))
+    };
+    let pointer = ctx.pointer_hover_pos().filter(|p| clip.contains(*p) && output.response.contains_pointer());
+    let line_of = |b: usize| text.as_bytes()[..b.min(text.len())].iter().filter(|&&c| c == b'\n').count();
+    // Already there after a line: the dimmed guess, a UNION's names.
+    let mut taken: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+    if let Some((at, g)) = st.ghost.as_ref() {
+        taken.insert(line_of(*at), (g.lines().next().unwrap_or("").chars().count() + 1) as f32 * char_w);
+    }
+    for i in st.inlays_shown.iter().filter(|i| i.call.is_none()) {
+        *taken.entry(line_of(i.at)).or_insert(char_w * 3.0) += inlay_width(&i.label, char_w);
+    }
+    for m in list {
+        let (l0, l1) = m.lines;
+        if l1 >= rows.len() {
+            continue;
+        }
+        let c = match m.how {
+            How::Running => blue,
+            How::Rows(..) | How::Done(_) => green,
+            How::Failed(_) => red,
+            How::Stopped => amber,
+        };
+        let (top, bottom) = (rows[l0].rect().top() + gp.y, rows[l1].rect().bottom() + gp.y);
+        if bottom < clip.top() || top > clip.bottom() {
+            continue;
+        }
+        let x = output.galley_pos.x - gutter + 1.0;
+        painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x, top + 1.5), egui::pos2(x + 2.5, bottom - 1.5)), 1.0, c.gamma_multiply(0.75));
+        // (Its last line folded away: the strip only.)
+        let r = rows[l1].rect().translate(gp);
+        if rows.len() > 1 && r.height() < 1.0 {
+            continue;
+        }
+        let time = crate::app::fmt_took(m.time());
+        let loops = if m.times > 1 { format!("×{} · ", m.times) } else { String::new() };
+        let what = match &m.how {
+            How::Running => format!("{loops}{} · {time}", crate::i18n::t("выполняется", "running")),
+            How::Rows(n, more) => format!("{loops}{}{} · {time}", crate::card::rows_text(*n as u64), if *more { crate::i18n::t(" (есть ещё)", " (more exist)") } else { "" }),
+            How::Done(Some(n)) => format!("{loops}{} {} · {time}", crate::i18n::t("затронуто", "affected"), crate::card::rows_text(*n)),
+            How::Done(None) => format!("{loops}{} · {time}", crate::i18n::t("готово", "done")),
+            How::Failed(e) => {
+                let e = e.lines().next().unwrap_or("");
+                format!("{loops}{}", if e.chars().count() > 90 { e.chars().take(89).chain(['…']).collect() } else { e.to_string() })
+            }
+            How::Stopped => format!("{loops}{} · {time}", crate::i18n::t("остановлено", "stopped")),
+        };
+        let used = taken.entry(l1).or_insert(0.0);
+        let (x, y, s) = (r.right() + char_w * 2.0 + *used, r.center().y, cx.settings.font_size * 0.28);
+        // A tick, a cross, a dot: drawn, whatever the font has.
+        let line = Stroke::new(1.6, c);
+        let at = |dx: f32, dy: f32| egui::pos2(x + s + dx * s, y + dy * s);
+        match m.how {
+            How::Rows(..) | How::Done(_) => {
+                painter.add(egui::Shape::line(vec![at(-1.0, 0.1), at(-0.3, 0.8), at(1.0, -0.8)], line));
+            }
+            How::Failed(_) => {
+                painter.line_segment([at(-0.8, -0.8), at(0.8, 0.8)], line);
+                painter.line_segment([at(0.8, -0.8), at(-0.8, 0.8)], line);
+            }
+            How::Running => {
+                painter.circle_filled(at(0.0, 0.0), s * 0.8, c);
+            }
+            How::Stopped => {
+                painter.rect_filled(egui::Rect::from_center_size(at(0.0, 0.0), egui::Vec2::splat(s * 1.5)), 1.0, c);
+            }
+        }
+        let text_c = if matches!(m.how, How::Failed(_)) { c } else { weak };
+        let w = painter.text(egui::pos2(x + s * 2.0 + 5.0, y), egui::Align2::LEFT_CENTER, what, font.clone(), text_c);
+        *used += w.right() - x + char_w * 1.5;
+        let whole = egui::Rect::from_min_max(egui::pos2(x, r.top()), egui::pos2(w.right(), r.bottom()));
+        if pointer.is_some_and(|p| whole.contains(p)) && m.how != How::Running {
+            egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), id.with("ran"), egui::PopupAnchor::Pointer).show(|ui| {
+                if let How::Failed(e) = &m.how {
+                    ui.label(e);
+                }
+                ui.label(egui::RichText::new(format!("{} {} · {time}", crate::i18n::t("Выполнялся в", "Ran at"), m.when)).small().weak());
+            });
+        }
+    }
+}
+
+/// The card about the table or column the pointer rests on.
+fn hover_card(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &mut EditorState, output: &egui::text_edit::TextEditOutput, cx: &Ctx, not_now: bool) {
+    if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { pressed: true, .. }))) {
+        st.hover.typed();
+    }
+    if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+        st.hover.moved();
+    }
+    let busy = not_now || !cx.settings.hover_cards || st.popup.is_some() || st.rename.is_some() || ctx.input(|i| i.pointer.any_down() || i.modifiers.command);
+    let Some(pos) = output.response.hover_pos().filter(|_| !busy) else {
+        st.hover.clear();
+        return;
+    };
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '#';
+    let b = byte_of(text, output.galley.cursor_from_pos(pos - output.galley_pos).index.0);
+    // (The caret's place is between letters: the word on either side.)
+    let a = text[..b].char_indices().rev().take_while(|(_, c)| is_word(*c)).last().map_or(b, |(i, _)| i);
+    let z = text[b..].char_indices().find(|(_, c)| !is_word(*c)).map_or(text.len(), |(i, _)| b + i);
+    let at = |b: usize| output.galley.pos_from_cursor(CCursor::new(char_of(text, b))).translate(output.galley_pos.to_vec2());
+    let rect = egui::Rect::from_min_max(at(a).min, at(z).max);
+    if a == z || !rect.contains(pos) {
+        st.hover.clear();
+        return;
+    }
+    let key = st.job.as_ref().map_or(0, |j| j.0);
+    let tell = || crate::sql::hover::at(text, a, cx.dialect, cx.rels, cx.lent, cx.settings.blank_line_splits).map(|(_, n)| n);
+    if let Some(name) = st.hover.of(ctx, key, a..z, cx.rels.len(), tell) {
+        egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), id.with("card"), egui::PopupAnchor::ParentRect(rect)).gap(4.0).show(|ui| crate::card::show(ui, name, cx.db));
     }
 }
 
@@ -2100,6 +2235,8 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     paint_ai_marks(ui, text, st, &output);
     hover_calls(ui, text, st, &output);
     follow_links(ui, &ctx, id, text, st, &output, cx, &mut out);
+    st.ran.sync(text);
+    paint_ran(ui, &ctx, id, text, st, &output, char_w, gutter, cx);
 
     // Line numbers, error dots.
     let painter = ui.painter().clone();
@@ -2545,6 +2682,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     }
 
     // Problems under the pointer: what they are.
+    let mut said = false;
     if let Some(pos) = output.response.hover_pos() {
         let c = output.galley.cursor_from_pos(pos - output.galley_pos);
         let b = byte_of(text, c.index.0);
@@ -2555,6 +2693,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             .map(|i| format!("{} {}", if i.sev == Sev::Error { "⛔" } else { "⚠" }, i.msg))
             .chain(cx.server_err.filter(|(r, _)| r.start <= b && b <= r.end).map(|(_, m)| format!("⚡ {m}")))
             .collect();
+        said = !msgs.is_empty();
         if !msgs.is_empty() {
             egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), id.with("issue"), egui::PopupAnchor::Pointer).show(|ui| {
                 for m in msgs {
@@ -2563,6 +2702,8 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             });
         }
     }
+
+    hover_card(ui, &ctx, id, text, st, &output, cx, said || out.changed);
 
     // Right click: the caret goes there (unless inside the selection),
     // then a menu of what can be done there.
