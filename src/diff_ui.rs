@@ -222,7 +222,7 @@ fn side_editor(app: &mut App, ui: &mut Ui, tab_id: &str, k: usize, c: &mut Compa
     let dark = ui.visuals().dark_mode;
     let mut rt = app.rt.remove(&key).unwrap_or_default();
     let server_err = rt.server_err.clone();
-    let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &[], server_err: server_err.as_ref(), rels: &rels, lent: &[], routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about }, rows: 6, read_only: false, outer_wheel: false };
+    let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &[], server_err: server_err.as_ref(), rels: &rels, lent: &[], routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about }, rows: 6, read_only: false, outer_wheel: false, under: None };
     let v = ui.visuals();
     let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.045 } else { 0.035 });
     let mut text = side(c, k).text.clone();

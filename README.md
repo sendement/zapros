@@ -409,6 +409,7 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 - **Sticky lines**: scrolled into a long text, the first lines of what the
   top line is in stay on top (up to 5) — the package, its procedure, the
   loop or `IF`, the query, its `FROM` / `WHERE`…; a click goes to the line.
+  In a notebook they're under the cell's own header.
   Off in the settings.
 - **Static analysis while typing**: unclosed strings, comments and
   brackets, `CASE` without `END` — and in PL/SQL and PL/pgSQL bodies

@@ -6836,3 +6836,68 @@ fn caret_y(h: &Harness<'static, App>) -> f32 {
     let id = h.state().tab().id.clone();
     h.state().rt[&id].ed.caret_top.unwrap()
 }
+
+/// In a notebook: under the cell's own stuck header.
+#[test]
+fn lines_stay_under_cell_header() {
+    let cols: String = (0..80).map(|i| format!("       o.col_{i},\n")).collect();
+    let cell = format!("select c.name,\n{cols}       o.total\n  from customers c\n where c.id > 1\n{}   and c.id < 9;", "   and c.id <> 5\n".repeat(60));
+    let (mut h, _g) = harness("nb-lines", &format!("-- %%\n{cell}\n-- %%\nselect 1;\n"), false);
+    h.state_mut().toggle_notebook();
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    let cell0 = h.state().tab().notebook.as_ref().unwrap().cells[0].id.clone();
+    let key0 = crate::app::App::cell_key(&id, &cell0);
+    let text = h.state().tab().notebook.as_ref().unwrap().cells[0].text.clone();
+    let lines: Vec<String> = text.lines().map(|l| l.trim().to_string()).collect();
+    let on = |h: &Harness<'static, App>| h.state().rt[&key0].ed.sticky_now.iter().map(|&l| lines[l].clone()).collect::<Vec<_>>();
+    assert!(on(&h).is_empty());
+    let wheel = |h: &mut Harness<'static, App>, dy: f32| {
+        h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(700.0, 400.0)));
+        for _ in 0..10 {
+            h.input_mut().events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move });
+            h.step();
+        }
+        for _ in 0..30 {
+            h.step();
+        }
+    };
+    wheel(&mut h, -60.0);
+    assert_eq!(on(&h), ["select c.name,"]);
+    wheel(&mut h, -150.0);
+    assert_eq!(on(&h), ["select c.name,", "where c.id > 1"]);
+    shot(&mut h, "notebook-lines");
+    // Below the header, its buttons free.
+    let r = h.state().rt[&key0].ed.sticky_spot().unwrap();
+    let head = h.get_all_by_label("[1]").next().unwrap().rect();
+    assert!(head.max.y as f32 <= r.top() + 1.0 && r.top() - (head.max.y as f32) < 16.0, "{head:?} {r:?}");
+    // A click goes to WHERE, in sight under what stays.
+    let pos = egui::pos2(r.left() + 250.0, r.bottom() - 5.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    for _ in 0..10 {
+        h.step();
+    }
+    let at = text.find("where").unwrap();
+    let hid = |h: &Harness<'static, App>| {
+        let ed = &h.state().rt[&key0].ed;
+        ed.sticky_bottom().is_some_and(|b| ed.caret_top.unwrap() < b - 0.5) || ed.caret_top.unwrap() < r.top() - 0.5
+    };
+    assert_eq!(h.state().rt[&key0].ed.cursor, Some((at, at)));
+    assert!(!hid(&h), "{:?} {:?}", h.state().rt[&key0].ed.caret_top, h.state().rt[&key0].ed.sticky_spot());
+    // Up by keys: never under them.
+    for _ in 0..40 {
+        key(&mut h, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        h.step();
+        h.step();
+        assert!(!hid(&h), "{:?} {:?}", h.state().rt[&key0].ed.caret_top, h.state().rt[&key0].ed.sticky_spot());
+    }
+    shot(&mut h, "notebook-lines-up");
+    // Past the cell: gone.
+    wheel(&mut h, -600.0);
+    assert!(on(&h).is_empty());
+}

@@ -239,8 +239,16 @@ pub(crate) struct QuickMenu {
 }
 
 /// How many lines may stay on top in so high a view.
-fn sticky_most(view: egui::Rect, row_h: f32) -> usize {
-    ((view.height() / row_h.max(1.0) / 4.0) as usize).min(crate::sql::sticky::MOST)
+fn sticky_most(view: egui::Rangef, row_h: f32) -> usize {
+    ((view.span() / row_h.max(1.0) / 4.0) as usize).min(crate::sql::sticky::MOST)
+}
+
+/// How much of the top the lines kept there will take once the caret's row
+/// is scrolled up to it.
+fn sticky_room(st: &EditorState, output: &egui::text_edit::TextEditOutput, clip: egui::Rect, at: CCursor, cx: &Ctx) -> f32 {
+    let Some((_, v)) = st.sticky.as_ref().filter(|_| cx.settings.sticky_lines) else { return 0.0 };
+    let h = output.galley.pos_from_cursor(at).height();
+    crate::sql::sticky::over(v, output.galley.layout_from_cursor(at).row, sticky_most(cx.under.unwrap_or(clip.y_range()), h)) as f32 * h
 }
 
 /// The first lines of what the top line is in, kept on top: a click goes
@@ -252,9 +260,13 @@ fn sticky_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &
     {
         st.caret_top = output.cursor_range.map(|c| output.galley.pos_from_cursor(c.primary).top() + output.galley_pos.y);
     }
-    let view = ui.clip_rect();
-    // (A notebook's cell has its own header there.)
-    if !cx.settings.sticky_lines || cx.outer_wheel || text.len() >= 2_000_000 || output.response.rect.height() <= view.height() {
+    let mut view = ui.clip_rect();
+    // (Under the header of a notebook's cell.)
+    if let Some(u) = cx.under {
+        view.min.y = view.min.y.max(u.min);
+    }
+    let whole = output.response.rect;
+    if !cx.settings.sticky_lines || cx.outer_wheel && cx.under.is_none() || text.len() >= 2_000_000 || output.galley_pos.y >= view.top() || whole.bottom() <= view.top() {
         return;
     }
     let Some((_, job)) = st.job.as_ref().filter(|(_, j)| j.text == *text) else { return };
@@ -296,7 +308,7 @@ fn sticky_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &
             on.push((s.line, z.bottom()));
         }
     }
-    let most = sticky_most(view, row_h);
+    let most = sticky_most(cx.under.unwrap_or(view.y_range()), row_h);
     crate::sql::sticky::fit(&mut on, most);
     while on.last().is_some_and(|(l, _)| rect(*l).is_none_or(|r| r.top() >= top + (on.len() - 1) as f32 * row_h - 0.5)) {
         on.pop();
@@ -464,6 +476,9 @@ pub struct Ctx<'a> {
     /// notebook's), left for it in `OUTER_WHEEL` — scroll areas between
     /// (a cell's results below) would take it otherwise.
     pub outer_wheel: bool,
+    /// The view's part under what covers its top (a notebook cell's header
+    /// stuck there); None: the whole of it.
+    pub under: Option<egui::Rangef>,
 }
 
 /// Where a notebook cell's editor leaves the wheel for the notebook.
@@ -2727,6 +2742,12 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             let p = output.galley.pos_from_cursor(CCursor::new(char_of(text, a))).translate(gp);
             let q = output.galley.pos_from_cursor(CCursor::new(char_of(text, b))).translate(gp);
             ui.scroll_to_rect(p.union(q).expand(20.0), Some(egui::Align::Center));
+            // (The cell's sideways scroll area takes that: the notebook's told.)
+            if cx.outer_wheel {
+                let mut r = p.union(q).expand(row_h);
+                r.min.y -= 40.0 + sticky_room(st, &output, clip, CCursor::new(char_of(text, a.min(b))), cx);
+                ctx.data_mut(|d| d.insert_temp(outer_caret_id(), Some(r)));
+            }
         }
         let has_focus = ctx.memory(|m| m.has_focus(id));
         let sel = output.cursor_range.map(|r| (byte_of(text, r.primary.index.0), byte_of(text, r.secondary.index.0)));
@@ -3238,14 +3259,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     if let (true, Some(cr)) = (focused && by_keys && (now != st.cursor || out.changed), output.cursor_range) {
         let at = output.galley.pos_from_cursor(cr.primary).translate(output.galley_pos.to_vec2());
         if cx.outer_wheel {
-            let r = egui::Rect::from_min_max(at.min - egui::vec2(0.0, 40.0 + row_h), at.max + egui::vec2(0.0, row_h));
+            let r = egui::Rect::from_min_max(at.min - egui::vec2(0.0, 40.0 + row_h + sticky_room(st, &output, clip, cr.primary, cx)), at.max + egui::vec2(0.0, row_h));
             ctx.data_mut(|d| d.insert_temp(outer_caret_id(), Some(r)));
         } else {
             // (And room for the lines that stay on top.)
-            let over = match (&st.sticky, st.sticky_rect.is_some() || clip.top() > output.galley_pos.y - 8.0) {
-                (Some((_, v)), true) if cx.settings.sticky_lines => crate::sql::sticky::over(v, output.galley.layout_from_cursor(cr.primary).row, sticky_most(clip, at.height())) as f32 * at.height(),
-                _ => 0.0,
-            };
+            let over = sticky_room(st, &output, clip, cr.primary, cx);
             let mut r = at.expand2(egui::vec2(0.0, row_h));
             r.min.y -= over;
             ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
