@@ -133,6 +133,13 @@ pub struct EditorState {
     /// Calls the mouse is over: their parameters' names hidden (till the
     /// mouse leaves their lines, so the text moved under it stays still).
     hover_calls: Vec<Range<usize>>,
+    /// Parameters' names always shown: the caret stands left of the one at
+    /// this byte (None: right of it, by its argument; the byte's the same).
+    pub(crate) inlay_left: Option<usize>,
+    /// Where the mouse was pressed (the caret comes there a frame later).
+    inlay_press: Option<egui::Pos2>,
+    /// The caret as drawn (its place, its side), and since when: it blinks.
+    caret_blink: Option<((usize, bool), f64)>,
     /// The parameters' hint shown while typing in a call.
     pub(crate) sig: Option<crate::sql::inlay::Sig>,
     /// Places the model changed (bytes of `ai_marks_for`): marked till the
@@ -1067,6 +1074,53 @@ fn paint_inlays(ui: &egui::Ui, text: &str, st: &EditorState, output: &egui::text
         }
         painter.rect_filled(r, 3.0, fill);
         painter.text(egui::pos2(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, &i.label, font.clone(), color);
+    }
+}
+
+/// A parameter's name is shown right before this byte.
+fn name_before(st: &EditorState, at: usize) -> bool {
+    st.inlays_shown.iter().any(|i| i.call.is_some() && i.at == at)
+}
+
+/// The next key steps over the name by the caret (which is `left` of it, or
+/// right): it's taken, the side it comes to (true: left).
+fn hop_key(i: &mut egui::InputState, left: bool) -> Option<bool> {
+    // (What's typed before it goes first: the caret isn't there by then.)
+    let k = i.events.iter().position(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Ime(_) | egui::Event::Key { pressed: true, .. }))?;
+    let egui::Event::Key { key, modifiers: m, .. } = &i.events[k] else { return None };
+    let over = match key {
+        Key::ArrowLeft => !left && m.is_none(),
+        Key::ArrowRight => left && m.is_none(),
+        Key::Backspace => !left && !m.alt,
+        Key::Delete => left && !m.alt && !m.shift,
+        _ => false,
+    };
+    over.then(|| {
+        i.events.remove(k);
+        !left
+    })
+}
+
+fn row_height_of(ctx: &egui::Context, font: f32) -> f32 {
+    ctx.fonts_mut(|f| f.row_height(&FontId::monospace(font)))
+}
+
+/// The caret, on its side of a parameter's name.
+fn paint_caret(ui: &egui::Ui, text: &str, st: &mut EditorState, output: &egui::text_edit::TextEditOutput, char_w: f32, row_h: f32, changed: bool) {
+    let Some(r) = output.cursor_range else { return };
+    let c = byte_of(text, r.primary.index.0);
+    let mut at = egui::text_selection::text_cursor_state::cursor_rect(&output.galley, &r.primary, row_h).translate(output.galley_pos.to_vec2() - egui::vec2(output.galley.rect.left(), 0.0));
+    if let Some(i) = st.inlays_shown.iter().find(|i| i.call.is_some() && st.inlay_left == Some(c) && i.at == c) {
+        at = at.translate(egui::vec2(1.0 - inlay_width(&i.label, char_w), 0.0));
+    }
+    let (now, shown) = ui.input(|i| (i.time, i.focused));
+    let spot = (c, st.inlay_left.is_some());
+    if changed || st.caret_blink.is_none_or(|(s, _)| s != spot) {
+        st.caret_blink = Some((spot, now));
+    }
+    if shown {
+        let since = now - st.caret_blink.map_or(now, |x| x.1);
+        egui::text_selection::visuals::paint_text_cursor(ui, &ui.painter().with_clip_rect(output.text_clip_rect.expand(1.0)), at, since);
     }
 }
 
@@ -2355,6 +2409,14 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
     }
     let cur = egui::text_edit::TextEditState::load(&ctx, id).and_then(|s| s.cursor.char_range()).map(|r| (byte_of(text, r.primary.index.0), byte_of(text, r.secondary.index.0)));
+    // By a parameter's name that stays: ← → Backspace Delete step over it.
+    let keep = cx.settings.inlay_params && cx.settings.inlay_keep;
+    let was_left = keep && cur.is_some_and(|(p, s)| p == s && st.inlay_left == Some(p));
+    let hop = match cur {
+        Some((p, s)) if keep && focused && p == s && st.many.is_none() && st.block.is_none() && name_before(st, p) => ui.input_mut(|i| hop_key(i, was_left)),
+        _ => None,
+    };
+    let (went_right, went_home) = ctx.input(|i| (i.key_pressed(Key::ArrowRight), i.key_pressed(Key::Home)));
     let mut typed: Option<String> = None;
     let mut forced = false;
     if focused {
@@ -2642,6 +2704,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     // The text as laid out (egui's own copy has the selection's glyphs
     // recoloured): the selected part is drawn again from it.
     let mut plain: Option<Arc<egui::Galley>> = None;
+    let names_there = st.inlays_shown.iter().any(|i| i.call.is_some());
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| -> Arc<egui::Galley> {
         let s = buf.as_str();
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2667,7 +2730,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         // (A parameter's name not while the caret or the mouse is in its
         // call: typed at, the text would jump.)
         let in_call = |c: &Range<usize>| caret_shown.is_some_and(|x| c.start <= x && x <= c.end) || st.hover_calls.contains(c);
-        let shown: Vec<crate::sql::inlay::Inlay> = st.inlays.as_ref().map_or(Vec::new(), |(_, v)| v.iter().filter(|i| !hidden.iter().chain(&veiled).any(|r| r.start < i.at && i.at <= r.end) && !i.call.as_ref().is_some_and(in_call)).cloned().collect());
+        let shown: Vec<crate::sql::inlay::Inlay> = st.inlays.as_ref().map_or(Vec::new(), |(_, v)| v.iter().filter(|i| !hidden.iter().chain(&veiled).any(|r| r.start < i.at && i.at <= r.end) && (keep || !i.call.as_ref().is_some_and(in_call))).cloned().collect());
         // (A UNION side's name takes no room: it's drawn past its line's end.)
         let mut room: Vec<(usize, f32)> = shown.iter().filter(|i| i.call.is_some()).map(|i| (i.at, inlay_width(&i.label, char_w))).collect();
         st.inlays_shown = shown;
@@ -2728,6 +2791,9 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         st.block_drag = false;
     }
     let blocky = st.block.is_some() || st.block_drag;
+    // By names that stay the caret has two places at one byte: it's drawn
+    // here then, not by egui (which knows one).
+    let own_caret = keep && focused && !cx.read_only && !blocky && st.many.is_none() && names_there;
     // Under the text: the block's columns.
     let under_block = ui.painter().add(egui::Shape::Noop);
     let output = ui
@@ -2737,6 +2803,9 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             // the text, the text keeping its colours).
             ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
             ui.visuals_mut().selection.stroke.color = Color32::TRANSPARENT;
+            if own_caret {
+                ui.visuals_mut().text_cursor.stroke.color = Color32::TRANSPARENT;
+            }
             let ro_text = if cx.read_only { text.clone() } else { String::new() };
             let mut ro: &str = &ro_text;
             egui::TextEdit::multiline(if cx.read_only { &mut ro as &mut dyn egui::TextBuffer } else { text as &mut dyn egui::TextBuffer })
@@ -2848,8 +2917,35 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     block_mouse_and_paint(ui, &ctx, id, text, st, &output, alt_press, under_block, char_w);
     paint_many(ui, text, st, &output, under_block, (font * 0.32).clamp(2.0, 6.0), cx.dark);
     paint_inlays(ui, text, st, &output, char_w, cx);
+    // Which side of a parameter's name the caret came to.
+    if plain_press {
+        st.inlay_press = ctx.input(|i| i.pointer.interact_pos());
+    }
+    let press = st.inlay_press;
+    if !plain_press && !ctx.input(|i| i.pointer.primary_down()) {
+        st.inlay_press = None;
+    }
+    let one_at = output.cursor_range.filter(|r| keep && r.primary == r.secondary && st.many.is_none()).map(|r| byte_of(text, r.primary.index.0)).filter(|&c| name_before(st, c));
+    st.inlay_left = one_at.filter(|&c| {
+        let from = cur.map_or(c, |x| x.0);
+        match hop {
+            Some(left) => left,
+            None if press.is_some() => {
+                let w = st.inlays_shown.iter().find(|i| i.call.is_some() && i.at == c).map_or(0.0, |i| inlay_width(&i.label, char_w));
+                let x = output.galley.pos_from_cursor(CCursor::new(char_of(text, c))).min.x + output.galley_pos.x;
+                press.is_some_and(|p| p.x < x - w / 2.0)
+            }
+            // (Come to from the left, or typed there: it stays there.)
+            None => went_home || went_right && c > from || was_left && (c == from || out.changed),
+        }
+    });
+    if own_caret && output.response.has_focus() {
+        paint_caret(ui, text, st, &output, char_w, row_height_of(&ctx, font), out.changed);
+    }
     paint_ai_marks(ui, text, st, &output);
-    hover_calls(ui, text, st, &output);
+    if !keep {
+        hover_calls(ui, text, st, &output);
+    }
     follow_links(ui, &ctx, id, text, st, &output, cx, &mut out);
     st.ran.sync(text);
     paint_ran(ui, &ctx, id, text, st, &output, char_w, gutter, cx);

@@ -225,6 +225,9 @@ pub struct Settings {
     /// first side's), a call's parameter names before its arguments.
     pub inlay_union: bool,
     pub inlay_params: bool,
+    /// The parameters' names stay by the caret and under the mouse (else
+    /// hidden in the call they're in).
+    pub inlay_keep: bool,
     /// A card about the table or column under the pointer.
     pub hover_cards: bool,
     /// How each statement's last run went, after its last line.
@@ -352,6 +355,7 @@ impl Default for Settings {
             hide_hint_marks: true,
             inlay_union: true,
             inlay_params: true,
+            inlay_keep: false,
             hover_cards: true,
             run_marks: true,
             quick_lamp: true,

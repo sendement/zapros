@@ -449,6 +449,11 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   `HAVING` its aggregate, after `ON` the join's condition, in a call its
   next parameter (`p_id => `), in `INSERT INTO t (` the table's columns.
   A setting turns it off.
+- **Parameter names in calls**, dimmed before the arguments
+  (`f(p_id => 42)`); hidden in the call the caret or the mouse is in, or
+  always shown (Settings → Checks and hints). Always shown, the caret
+  stands on either side of a name: ← and Backspace right of it, → and
+  Delete left of it step over it and delete nothing.
 - **Ctrl+click on a SELECT's `*`**: the columns it stands for (with their
   tables when there are several), to copy comma-separated or one a line,
   or to put in its place — all or those ticked.

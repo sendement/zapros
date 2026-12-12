@@ -262,6 +262,12 @@ fn settings_and_workspace_windows() {
     h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-page"), 3usize));
     settle(&mut h);
     shot(&mut h, "settings-formatter");
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-page"), 2usize));
+    settle(&mut h);
+    shot(&mut h, "settings-hints");
+    h.get_by_label("показывать всегда").click();
+    settle(&mut h);
+    assert!(h.state().settings.inlay_keep);
     // One size on every page.
     let mut sizes = Vec::new();
     for page in 0..7usize {
@@ -5313,6 +5319,90 @@ fn inlays_and_hidden_hint_marks() {
     h.state_mut().settings.inlay_params = false;
     h.run();
     assert!(h.state().rt[&id].ed.inlays_shown.is_empty());
+}
+
+/// Parameters' names that stay: the caret has a side of them, the keys step
+/// over them and delete nothing.
+#[test]
+fn inlays_that_stay() {
+    let none = egui::Modifiers::NONE;
+    let src = "select substr(note, 2, 10) from orders;\n";
+    let (mut h, _g) = harness("inlays-stay", src, false);
+    h.state_mut().settings.inlay_keep = true;
+    let id = h.state().tab().id.clone();
+    let x = src.find("2,").unwrap();
+    let names = |h: &Harness<'static, App>| h.state().rt[&id].ed.inlays_shown.iter().filter(|i| i.call.is_some()).map(|i| i.at).collect::<Vec<_>>();
+    let at = |h: &Harness<'static, App>| (h.state().rt[&id].ed.cursor.unwrap().0, h.state().rt[&id].ed.inlay_left.is_some());
+    let text = |h: &Harness<'static, App>| h.state().tab().text.clone();
+    focus_editor(&mut h, x + 1);
+    h.step();
+    h.step();
+    assert!(names(&h).contains(&x), "shown with the caret in the call: {:?}", names(&h));
+    // ← from after the 2: right of the name, left of it, then on.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        key(&mut h, egui::Key::ArrowLeft, none);
+        seen.push(at(&h));
+    }
+    assert_eq!(seen, [(x, false), (x, true), (x - 1, false)]);
+    // And back.
+    seen.clear();
+    for k in 0..3 {
+        key(&mut h, egui::Key::ArrowRight, none);
+        seen.push(at(&h));
+        if k < 2 {
+            shot(&mut h, if k == 0 { "inlays-stay-left" } else { "inlays-stay-right" });
+        }
+    }
+    assert_eq!(seen, [(x, true), (x, false), (x + 1, false)]);
+    key(&mut h, egui::Key::ArrowLeft, none);
+    // Backspace right of it: over, then it deletes; the name moves along.
+    key(&mut h, egui::Key::Backspace, none);
+    assert_eq!((at(&h), text(&h).as_str()), ((x, true), src));
+    // Delete left of it: over, then it deletes.
+    key(&mut h, egui::Key::Delete, none);
+    assert_eq!((at(&h), text(&h).as_str()), ((x, false), src));
+    key(&mut h, egui::Key::Backspace, none);
+    key(&mut h, egui::Key::Backspace, none);
+    assert_eq!((at(&h), text(&h)), ((x - 1, true), src.replace("note, 2", "note,2")));
+    type_text(&mut h, " ");
+    assert_eq!((at(&h), text(&h).as_str()), ((x, true), src));
+    key(&mut h, egui::Key::Delete, none);
+    type_text(&mut h, "1");
+    assert_eq!((at(&h), text(&h)), ((x + 1, false), src.replace("2,", "12,")));
+    key(&mut h, egui::Key::Delete, none);
+    assert_eq!(text(&h), src.replace("2,", "1,"));
+    // With a pick, the keys are the usual ones.
+    key(&mut h, egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
+    key(&mut h, egui::Key::Backspace, none);
+    assert_eq!(text(&h), src.replace("2,", ","));
+    // The mouse: the half of the name clicked says the side; it stays there.
+    h.state_mut().tab_mut().text = src.into();
+    focus_editor(&mut h, 0);
+    h.step();
+    h.step();
+    let r = h.state().rt[&id].ed.text_rect.unwrap();
+    let font = egui::FontId::monospace(h.state().settings.font_size);
+    let (cw, rh) = h.ctx.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
+    for (dx, left) in [(10.0, true), (5.0 * cw * 0.85 + 6.0, false)] {
+        let pos = egui::pos2(r.left() + x as f32 * cw + dx, r.top() + 4.0 + rh / 2.0);
+        h.input_mut().events.push(egui::Event::PointerMoved(pos));
+        h.step();
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: none });
+            h.step();
+        }
+        h.step();
+        assert_eq!(at(&h), (x, left), "clicked {dx} into it");
+        assert!(names(&h).contains(&x));
+    }
+    // Hiding, as before: gone in the caret's call, the keys the usual ones.
+    h.state_mut().settings.inlay_keep = false;
+    h.step();
+    h.step();
+    assert!(!names(&h).contains(&x));
+    key(&mut h, egui::Key::Backspace, none);
+    assert_eq!(text(&h), src.replace("note, 2", "note,2"));
 }
 
 /// Left alone (or only looked at), the window marks nothing to write.
