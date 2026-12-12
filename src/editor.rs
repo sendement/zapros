@@ -116,6 +116,9 @@ pub struct EditorState {
     sticky_wait: Option<(u64, std::time::Instant)>,
     /// Those lines' numbers.
     pub(crate) sticky_now: Vec<usize>,
+    /// Each with where it's drawn and where its line is.
+    #[cfg(test)]
+    pub(crate) sticky_at: Vec<(usize, f32, f32)>,
     /// The caret's row's top, on the screen.
     #[cfg(test)]
     pub(crate) caret_top: Option<f32>,
@@ -280,6 +283,7 @@ fn sticky_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &
     st.sticky_now.clear();
     #[cfg(test)]
     {
+        st.sticky_at.clear();
         st.caret_top = output.cursor_range.map(|c| output.galley.pos_from_cursor(c.primary).top() + output.galley_pos.y);
     }
     let mut view = ui.clip_rect();
@@ -317,24 +321,30 @@ fn sticky_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &
     let rect = |l: usize| rows.get(l).map(|r| r.rect().translate(output.galley_pos.to_vec2()));
     let Some(row_h) = rows.iter().map(|r| r.rect().height()).find(|h| *h >= 1.0) else { return };
     let top = view.top();
-    // (line, its scope's last line's bottom), the outermost first.
-    let mut on: Vec<(usize, f32)> = Vec::new();
+    let most = sticky_most(cx.under.unwrap_or(view.y_range()), row_h);
+    if most == 0 {
+        return;
+    }
+    // (line, its scope's last line's bottom, that line), the outermost first.
+    let mut on: Vec<(usize, f32, usize)> = Vec::new();
     for s in &st.sticky.as_ref().unwrap().1 {
-        let y = top + on.len() as f32 * row_h;
+        // Its place: under those it's in (not those on their way out: they
+        // are gone by the time it gets there); the last one when full.
+        let deep = on.iter().filter(|x| x.2 >= s.line).count();
+        let y = top + deep.min(most - 1) as f32 * row_h;
         let (Some(a), Some(z)) = (rect(s.line), rect(s.end)) else { break };
         if a.top() >= y - 0.5 {
             break;
         }
+        // (When full, one that's over gives its place back at once, to the
+        // one left out for it: else it goes up under the one above.)
+        let over = if deep >= most { y + row_h } else { y };
         // (Folded away, or over.)
-        if a.height() >= 1.0 && z.bottom() > y + 1.0 {
-            on.push((s.line, z.bottom()));
+        if a.height() >= 1.0 && z.bottom() > over + 1.0 {
+            on.push((s.line, z.bottom(), s.end));
         }
     }
-    let most = sticky_most(cx.under.unwrap_or(view.y_range()), row_h);
     crate::sql::sticky::fit(&mut on, most);
-    while on.last().is_some_and(|(l, _)| rect(*l).is_none_or(|r| r.top() >= top + (on.len() - 1) as f32 * row_h - 0.5)) {
-        on.pop();
-    }
     if on.is_empty() {
         return;
     }
@@ -347,9 +357,11 @@ fn sticky_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &
     let mut bottom = top;
     let mut go = None;
     // The innermost first: one pushed out goes under those over it.
-    for (n, &(l, end)) in on.iter().enumerate().rev() {
+    for (n, &(l, end, _)) in on.iter().enumerate().rev() {
         let y = top + n as f32 * row_h;
         let y = y + (end - (y + row_h)).min(0.0);
+        #[cfg(test)]
+        st.sticky_at.insert(0, (l, y, rect(l).map_or(0.0, |r| r.top())));
         let r = egui::Rect::from_min_max(egui::pos2(view.left(), y), egui::pos2(view.right(), y + row_h));
         let resp = ui.interact(r.intersect(view), id.with(("sticky", n)), egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if n + 1 == on.len() {

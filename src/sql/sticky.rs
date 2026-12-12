@@ -53,7 +53,28 @@ pub fn scopes(text: &str, d: Dialect, blank_lines: bool, blocks: &[(usize, usize
     });
     out.sort_unstable_by_key(|s| (s.line, std::cmp::Reverse(s.end)));
     out.dedup_by_key(|s| s.line);
+    nest(&mut out);
     out
+}
+
+/// One in another or apart: a scope that another one, begun in it, goes on
+/// past ("), b as (" on the last line of "a as (") ends before that one's
+/// line. `v`: by their lines, one a line.
+fn nest(v: &mut Vec<Scope>) {
+    let mut open: Vec<usize> = Vec::new();
+    for k in 0..v.len() {
+        while let Some(&o) = open.last() {
+            if v[o].end >= v[k].end {
+                break;
+            }
+            if v[o].end >= v[k].line {
+                v[o].end = v[k].line - 1;
+            }
+            open.pop();
+        }
+        open.push(k);
+    }
+    v.retain(|s| s.end > s.line);
 }
 
 fn solid(src: &str, d: Dialect, base: usize) -> Vec<Tok> {
@@ -160,6 +181,14 @@ mod tests {
         assert_eq!(at(f, Dialect::Postgres, 6), ["create function f() returns int as $$", "where c = 1"]);
         let s = "-- @for i in 1..3\nselect 1;\nselect 2;\n-- @end for";
         assert_eq!(at(s, Dialect::Postgres, 2), ["-- @for i in 1..3"]);
+    }
+
+    #[test]
+    fn one_in_another_or_apart() {
+        let s = |line, end| Scope { line, end };
+        let mut v = vec![s(0, 20), s(1, 5), s(2, 5), s(5, 9), s(6, 7), s(7, 8), s(9, 12)];
+        nest(&mut v);
+        assert_eq!(v, [s(0, 20), s(1, 4), s(2, 4), s(5, 8), s(7, 8), s(9, 12)]);
     }
 
     #[test]

@@ -7086,6 +7086,61 @@ fn lines_stay_on_top() {
     assert!(on(&h).is_empty());
 }
 
+/// Scrolled by a few points: a line stays the moment it gets to its place,
+/// no gap between those that stay, no jump as one leaves.
+#[test]
+fn lines_stay_without_gaps() {
+    let fill = |n: usize, ind: usize| (0..n).map(|i| format!("{}c_{i},\n", " ".repeat(ind))).collect::<String>();
+    let mut src = String::from("with a as (\n  select\n") + &fill(4, 4) + "    1\n  from t\n  where x in (\n    1,\n    2\n  )\n), b as (\n  select\n" + &fill(4, 4) + "    2\n)\n";
+    // Eight deep, then back out, and a sibling after.
+    for k in 0..4 {
+        src += &format!("{}select\n{}{}z\n{}from (\n", " ".repeat(k * 2), fill(2, k * 2 + 2), " ".repeat(k * 2 + 2), " ".repeat(k * 2));
+    }
+    src += &format!("        select\n{}        z from u\n", fill(6, 10));
+    for k in (0..4).rev() {
+        src += &format!("{}) q{k}\n{}where a = 1\n{}and b = 2\n{}and c = 3\n", " ".repeat(k * 2), " ".repeat(k * 2), " ".repeat(k * 2 + 2), " ".repeat(k * 2 + 2));
+    }
+    src += &format!(";\nselect\n{}  1;\n{}", fill(30, 2), "\n".repeat(60));
+    let (mut h, _g) = harness("sticky-fine", &src, false);
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, 0);
+    let r = h.state().rt[&id].ed.text_rect.unwrap();
+    h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(r.left() + 300.0, r.top() + 100.0)));
+    h.step();
+    let font = egui::FontId::monospace(h.state().settings.font_size);
+    let mut was: Vec<(usize, f32, f32)> = Vec::new();
+    let mut top = r.top();
+    let (mut deepest, mut shots) = (0, 0);
+    let rh = h.ctx.fonts_mut(|f| f.row_height(&font));
+    for _ in 0..900 {
+        h.input_mut().events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -3.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move });
+        h.step();
+        let ed = &h.state().rt[&id].ed;
+        let now = ed.sticky_at.clone();
+        let here = ed.text_rect.unwrap().top();
+        let step = (top - here).abs() + 1.5;
+        top = here;
+        for w in now.windows(2) {
+            let gap = w[1].1 - w[0].1;
+            assert!(gap <= rh.ceil() + 0.5, "a gap of {gap} (a row is {rh}): {now:?}");
+        }
+        for (l, y, at) in &now {
+            assert!(*at <= y + 0.1, "line {l} shown before it got there: {now:?}");
+        }
+        if let (Some(a), Some(b)) = (was.last(), now.last()) {
+            assert!(a.1 - b.1 <= step, "jumped up by {} in a step of {step}:\n{was:?}\n{now:?}", a.1 - b.1);
+            assert!(b.1 - a.1 <= step || b.1 - b.2 <= step, "line {} came late:\n{was:?}\n{now:?}", b.0);
+        }
+        deepest = deepest.max(now.len());
+        if now.len() == 5 && shots < 1 {
+            shots += 1;
+            shot(&mut h, "sticky-deep");
+        }
+        was = now;
+    }
+    assert!(deepest >= 4 && top < r.top() - 900.0, "{deepest} {top}");
+}
+
 /// The caret's row's top, on the screen.
 fn caret_y(h: &Harness<'static, App>) -> f32 {
     let id = h.state().tab().id.clone();
