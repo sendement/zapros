@@ -1560,6 +1560,7 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                 ui.checkbox(&mut s.hover_cards, t("Карточка таблицы или колонки под указателем: тип, ключи, комментарий, размер", "A card about the table or column under the pointer: type, keys, comment, size"));
                 ui.checkbox(&mut s.run_marks, t("Итог последнего выполнения после каждого запроса: строки, время, ошибка", "Each statement's last run after its end: rows, time, the error"));
                 ui.checkbox(&mut s.quick_lamp, t("Лампочка у строки, где есть быстрое действие: раскрыть *, дописать GROUP BY, условие JOIN… (Ctrl+. — всегда)", "A lamp by the line where a quick action fits: expand *, complete GROUP BY, a JOIN's condition… (Ctrl+. always)"));
+                ui.checkbox(&mut s.sticky_lines, t("Липкий заголовок: сверху остаются строки, внутри которых вы находитесь (процедура, цикл, запрос, WHERE…)", "Sticky lines: the first lines of what you are in stay on top (the procedure, loop, query, WHERE…)"));
                 ui.add_enabled(s.hints, egui::Checkbox::new(&mut s.hint_quote_schemas, t("Схемы в кавычках (\"sales\".orders; в ClickHouse — `sales`.orders)", "Schemas in quotes (\"sales\".orders; in ClickHouse `sales`.orders)")));
             }
             3 => {

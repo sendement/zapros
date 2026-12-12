@@ -6772,3 +6772,67 @@ fn tables_not_tied() {
     }
     assert!(h.state().tab().text.contains("o.customer_id = c.id") && h.state().rt[&id].issues.is_empty(), "{}", h.state().tab().text);
 }
+
+/// Scrolled into a long text: the lines it's in stay on top; a click goes
+/// to one; the caret moved up isn't hidden under them.
+#[test]
+fn lines_stay_on_top() {
+    let cols: String = (0..60).map(|i| format!("       o.col_{i},\n")).collect();
+    let src = format!("select 1;\n\nselect c.name,\n{cols}       o.total\n  from customers c\n  join (\n    select id, customer_id,\n{cols}           total\n      from orders\n  ) o on o.customer_id = c.id\n where c.id > 1\n{}   and c.id < 9;\nselect 2;\n{}", "   and c.id <> 5\n".repeat(60), "\n".repeat(40));
+    let lines: Vec<&str> = src.lines().collect();
+    let starts: Vec<usize> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let (mut h, _g) = harness("sticky", &src, false);
+    let id = h.state().tab().id.clone();
+    let on = |h: &Harness<'static, App>| h.state().rt[&id].ed.sticky_now.iter().map(|&l| lines[l].trim().to_string()).collect::<Vec<_>>();
+    focus_editor(&mut h, 0);
+    assert!(on(&h).is_empty());
+    let inner = lines.iter().position(|l| l.contains("select id, customer_id")).unwrap();
+    focus_editor(&mut h, starts[inner + 50]);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(on(&h), ["select c.name,", "from customers c", "join (", "select id, customer_id,"]);
+    shot(&mut h, "sticky");
+    // Up by keys, line by line: the caret always below them.
+    for _ in 0..40 {
+        key(&mut h, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        h.step();
+        let ed = &h.state().rt[&id].ed;
+        let (line, n) = (starts.partition_point(|&s| s <= ed.cursor.unwrap().0) - 1, ed.sticky_now.len());
+        let y = caret_y(&h);
+        assert!(n == 0 || y >= ed.sticky_bottom().unwrap() - 0.5, "line {line}: {y} under {:?}", ed.sticky_bottom());
+    }
+    // The wheel: by the WHERE's end, then past the query.
+    focus_editor(&mut h, src.find("c.id < 9").unwrap() - 200);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(on(&h), ["select c.name,", "where c.id > 1"]);
+    shot(&mut h, "sticky-where");
+    // A click on the first: there.
+    let r = h.state().rt[&id].ed.sticky_spot().unwrap();
+    let pos = egui::pos2(r.left() + 200.0, r.top() + 5.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().rt[&id].ed.cursor, Some((starts[2], starts[2])));
+    assert!(on(&h).is_empty(), "{:?}", on(&h));
+    // Turned off: none.
+    focus_editor(&mut h, starts[inner + 50]);
+    h.state_mut().settings.sticky_lines = false;
+    h.step();
+    h.step();
+    assert!(on(&h).is_empty());
+}
+
+/// The caret's row's top, on the screen.
+fn caret_y(h: &Harness<'static, App>) -> f32 {
+    let id = h.state().tab().id.clone();
+    h.state().rt[&id].ed.caret_top.unwrap()
+}

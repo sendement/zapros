@@ -108,6 +108,17 @@ pub struct EditorState {
     /// The lamp: (text, caret, pick's other end) looked at, when, whether
     /// something offers itself.
     lamp: Option<((u64, usize, usize), std::time::Instant, Option<bool>)>,
+    /// What may stay on top of a scrolled text, as of a text with such
+    /// blocks; and where the lines that do are now.
+    sticky: Option<(u64, Vec<crate::sql::sticky::Scope>)>,
+    sticky_rect: Option<egui::Rect>,
+    /// A long text changed: looked through again once the typing pauses.
+    sticky_wait: Option<(u64, std::time::Instant)>,
+    /// Those lines' numbers.
+    pub(crate) sticky_now: Vec<usize>,
+    /// The caret's row's top, on the screen.
+    #[cfg(test)]
+    pub(crate) caret_top: Option<f32>,
     /// The pick grown by meaning.
     grown: Grown,
     /// How the statements' last runs went.
@@ -174,6 +185,17 @@ pub struct EditorState {
     around: Option<(u64, usize, Option<(usize, usize)>, Option<Range<usize>>)>,
 }
 
+#[cfg(test)]
+impl EditorState {
+    pub(crate) fn sticky_spot(&self) -> Option<egui::Rect> {
+        self.sticky_rect
+    }
+
+    pub(crate) fn sticky_bottom(&self) -> Option<f32> {
+        self.sticky_rect.map(|r| r.bottom())
+    }
+}
+
 /// Where the name at `at` is used (and defined), as of the layout `key`.
 pub(crate) struct Words {
     key: u64,
@@ -214,6 +236,125 @@ pub(crate) struct QuickMenu {
     of: u64,
     /// Where it opens: by the caret as it was (bytes).
     at: usize,
+}
+
+/// How many lines may stay on top in so high a view.
+fn sticky_most(view: egui::Rect, row_h: f32) -> usize {
+    ((view.height() / row_h.max(1.0) / 4.0) as usize).min(crate::sql::sticky::MOST)
+}
+
+/// The first lines of what the top line is in, kept on top: a click goes
+/// to the line; the next one pushes the last out as it ends.
+fn sticky_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &mut EditorState, output: &egui::text_edit::TextEditOutput, cx: &Ctx) {
+    st.sticky_rect = None;
+    st.sticky_now.clear();
+    #[cfg(test)]
+    {
+        st.caret_top = output.cursor_range.map(|c| output.galley.pos_from_cursor(c.primary).top() + output.galley_pos.y);
+    }
+    let view = ui.clip_rect();
+    // (A notebook's cell has its own header there.)
+    if !cx.settings.sticky_lines || cx.outer_wheel || text.len() >= 2_000_000 || output.response.rect.height() <= view.height() {
+        return;
+    }
+    let Some((_, job)) = st.job.as_ref().filter(|(_, j)| j.text == *text) else { return };
+    let key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (text, cx.dialect, cx.settings.blank_line_splits, &st.foldable).hash(&mut h);
+        h.finish()
+    };
+    let changed = st.sticky.as_ref().is_none_or(|(k, _)| *k != key);
+    let pause = std::time::Duration::from_millis(250);
+    let wait = changed && st.sticky.is_some() && text.len() > 100_000 && {
+        if st.sticky_wait.is_none_or(|(k, _)| k != key) {
+            st.sticky_wait = Some((key, std::time::Instant::now()));
+        }
+        st.sticky_wait.is_some_and(|(_, t)| t.elapsed() < pause)
+    };
+    if wait {
+        ctx.request_repaint_after(pause);
+    } else if changed {
+        let pal = if cx.dark { &cx.settings.dark } else { &cx.settings.light };
+        // (What folds has the blocks, unless they're not looked for.)
+        let blocks = if pal.bands || pal.frames { st.foldable.clone() } else { crate::sql::bands::analyse(text, cx.dialect).1.into_iter().map(|b| (b.range.start, b.range.end)).collect() };
+        st.sticky = Some((key, crate::sql::sticky::scopes(text, cx.dialect, cx.settings.blank_line_splits, &blocks)));
+    }
+    let rows = &output.galley.rows;
+    let rect = |l: usize| rows.get(l).map(|r| r.rect().translate(output.galley_pos.to_vec2()));
+    let Some(row_h) = rows.iter().map(|r| r.rect().height()).find(|h| *h >= 1.0) else { return };
+    let top = view.top();
+    // (line, its scope's last line's bottom), the outermost first.
+    let mut on: Vec<(usize, f32)> = Vec::new();
+    for s in &st.sticky.as_ref().unwrap().1 {
+        let y = top + on.len() as f32 * row_h;
+        let (Some(a), Some(z)) = (rect(s.line), rect(s.end)) else { break };
+        if a.top() >= y - 0.5 {
+            break;
+        }
+        // (Folded away, or over.)
+        if a.height() >= 1.0 && z.bottom() > y + 1.0 {
+            on.push((s.line, z.bottom()));
+        }
+    }
+    let most = sticky_most(view, row_h);
+    crate::sql::sticky::fit(&mut on, most);
+    while on.last().is_some_and(|(l, _)| rect(*l).is_none_or(|r| r.top() >= top + (on.len() - 1) as f32 * row_h - 0.5)) {
+        on.pop();
+    }
+    if on.is_empty() {
+        return;
+    }
+    let v = ui.visuals();
+    let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.085 } else { 0.07 });
+    let hot = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.15 } else { 0.13 });
+    let (weak, line_c) = (v.weak_text_color(), v.widgets.noninteractive.bg_stroke.color);
+    let painter = ui.painter().with_clip_rect(view);
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let mut bottom = top;
+    let mut go = None;
+    // The innermost first: one pushed out goes under those over it.
+    for (n, &(l, end)) in on.iter().enumerate().rev() {
+        let y = top + n as f32 * row_h;
+        let y = y + (end - (y + row_h)).min(0.0);
+        let r = egui::Rect::from_min_max(egui::pos2(view.left(), y), egui::pos2(view.right(), y + row_h));
+        let resp = ui.interact(r.intersect(view), id.with(("sticky", n)), egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if n + 1 == on.len() {
+            let sh = if v.dark_mode { 70 } else { 28 };
+            for i in 0..4 {
+                let yy = r.bottom() + 1.0 + i as f32;
+                painter.hline(view.x_range(), yy, Stroke::new(1.0, Color32::from_black_alpha(sh / (i + 1) as u8)));
+            }
+        }
+        painter.rect_filled(r, 0.0, if resp.hovered() { hot } else { ground });
+        if n + 1 == on.len() {
+            painter.hline(view.x_range(), r.bottom(), Stroke::new(1.0, line_c));
+        }
+        // The line with its colours, as laid out in the text.
+        let (a, b) = (starts[l], starts.get(l + 1).map_or(text.len(), |e| e - 1));
+        let mut line = LayoutJob { text: text[a..b].to_string(), ..Default::default() };
+        line.wrap.max_width = f32::INFINITY;
+        let from = job.sections.partition_point(|s| s.byte_range.end.0 <= a);
+        for s in job.sections[from..].iter().take_while(|s| s.byte_range.start.0 < b) {
+            let (x, z) = (s.byte_range.start.0.max(a) - a, s.byte_range.end.0.min(b) - a);
+            let mut format = s.format.clone();
+            format.background = Color32::TRANSPARENT;
+            format.underline = Stroke::NONE;
+            line.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: egui::text::ByteIndex(x)..egui::text::ByteIndex(z), format });
+        }
+        let g = ui.fonts_mut(|f| f.layout_job(line));
+        painter.galley(egui::pos2(output.galley_pos.x, y), g, v.text_color());
+        painter.text(egui::pos2(output.galley_pos.x - 18.0, r.center().y), egui::Align2::RIGHT_CENTER, (l + 1).to_string(), FontId::monospace(cx.settings.font_size * 0.85), weak);
+        if resp.clicked() {
+            go = Some(a + text[a..b].len() - text[a..b].trim_start().len());
+        }
+        bottom = bottom.max(r.bottom());
+    }
+    st.sticky_rect = Some(egui::Rect::from_min_max(view.min, egui::pos2(view.right(), bottom)));
+    st.sticky_now = on.iter().map(|x| x.0).collect();
+    if let Some(b) = go {
+        st.select = Some((b, b));
+        ctx.request_repaint();
+    }
 }
 
 /// The picks before each growth (primary, secondary), to go back by; good
@@ -2299,7 +2440,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     // Alt and a press on the text: a block selection starts; a press
     // without Alt ends one.
     let (alt_press, plain_press) = ctx.input(|i| {
-        let on = i.pointer.interact_pos().is_some_and(|p| st.text_rect.is_some_and(|r| r.contains(p)));
+        let on = i.pointer.interact_pos().is_some_and(|p| st.text_rect.is_some_and(|r| r.contains(p)) && !st.sticky_rect.is_some_and(|r| r.contains(p)));
         let pressed = on && i.pointer.primary_pressed();
         (pressed && i.modifiers.alt, pressed && !i.modifiers.alt)
     });
@@ -3100,7 +3241,14 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             let r = egui::Rect::from_min_max(at.min - egui::vec2(0.0, 40.0 + row_h), at.max + egui::vec2(0.0, row_h));
             ctx.data_mut(|d| d.insert_temp(outer_caret_id(), Some(r)));
         } else {
-            ui.scroll_to_rect_animation(at.expand2(egui::vec2(0.0, row_h)), None, egui::style::ScrollAnimation::none());
+            // (And room for the lines that stay on top.)
+            let over = match (&st.sticky, st.sticky_rect.is_some() || clip.top() > output.galley_pos.y - 8.0) {
+                (Some((_, v)), true) if cx.settings.sticky_lines => crate::sql::sticky::over(v, output.galley.layout_from_cursor(cr.primary).row, sticky_most(clip, at.height())) as f32 * at.height(),
+                _ => 0.0,
+            };
+            let mut r = at.expand2(egui::vec2(0.0, row_h));
+            r.min.y -= over;
+            ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
         }
     }
     st.cursor = now;
@@ -3248,6 +3396,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
     }
     quick_ui(ui, &ctx, id, text, st, &output, gutter, row_h, cx, &mut out);
+    sticky_ui(ui, &ctx, id, text, st, &output, cx);
     let mut picked: Option<usize> = None;
     if let (Some(pop), Some(cr)) = (st.popup.as_ref(), output.cursor_range) {
         let at = output.galley.pos_from_cursor(cr.primary).translate(output.galley_pos.to_vec2());

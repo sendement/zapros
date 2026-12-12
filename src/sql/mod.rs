@@ -22,6 +22,7 @@ pub mod quick;
 pub mod refs;
 pub mod through;
 pub mod slips;
+pub mod sticky;
 pub mod outline;
 
 use std::ops::Range;

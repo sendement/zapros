@@ -231,6 +231,8 @@ pub struct Settings {
     pub run_marks: bool,
     /// A lamp by the line where a quick action fits (Ctrl+. always).
     pub quick_lamp: bool,
+    /// The first lines of what the top line is in, kept over the text.
+    pub sticky_lines: bool,
     pub format: FmtOptions,
     /// Keys set instead of the usual ones (by command).
     pub keys: crate::keys::Keymap,
@@ -353,6 +355,7 @@ impl Default for Settings {
             hover_cards: true,
             run_marks: true,
             quick_lamp: true,
+            sticky_lines: true,
             close_always: false,
             touchpad_scroll: TOUCHPAD_SCROLL,
             scheme: String::new(),
