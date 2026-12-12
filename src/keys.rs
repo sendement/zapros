@@ -52,10 +52,12 @@ pub enum Cmd {
     Ai,
     Rename,
     Quick,
+    Grow,
+    Shrink,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 41] = [
+    pub const ALL: [Cmd; 43] = [
         Cmd::RunStatement,
         Cmd::RunScript,
         Cmd::Explain,
@@ -72,6 +74,8 @@ impl Cmd {
         Cmd::MoveDown,
         Cmd::Rename,
         Cmd::Quick,
+        Cmd::Grow,
+        Cmd::Shrink,
         Cmd::Find,
         Cmd::Outline,
         Cmd::SidePanel,
@@ -116,6 +120,8 @@ impl Cmd {
             Cmd::MoveUp => t("Переместить строки вверх", "Move the lines up"),
             Cmd::MoveDown => t("Переместить строки вниз", "Move the lines down"),
             Cmd::Quick => t("Быстрые действия с запросом", "Quick actions on the query"),
+            Cmd::Grow => t("Расширить выделение по смыслу", "Grow the selection by meaning"),
+            Cmd::Shrink => t("Сузить выделение обратно", "Shrink the selection back"),
             Cmd::Rename => t("Переименовать имя под курсором", "Rename the name at the caret"),
             Cmd::Find => t("Поиск", "Find"),
             Cmd::Outline => t("Структура скрипта", "Script outline"),
@@ -149,7 +155,7 @@ impl Cmd {
     pub fn group(self) -> &'static str {
         match self {
             Cmd::RunStatement | Cmd::RunScript | Cmd::Explain | Cmd::Cancel | Cmd::Commit | Cmd::Rollback => t("Выполнение", "Running"),
-            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
+            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick | Cmd::Grow | Cmd::Shrink | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
             Cmd::NextCell | Cmd::PrevCell | Cmd::NewCell => t("Блокнот", "Notebook"),
             Cmd::Commands | Cmd::NextArea | Cmd::PrevArea | Cmd::FocusTree | Cmd::FocusResults | Cmd::Menu => t("Навигация", "Navigation"),
             _ => t("Окно и вкладки", "Window and tabs"),
@@ -204,6 +210,11 @@ impl Cmd {
             Cmd::Ai => vec![cs(Key::I)],
             Cmd::Rename => vec![n(Key::F2)],
             Cmd::Quick => vec![c(Key::Period)],
+            // (On a Mac ⌥⇧ with an arrow picks words.)
+            Cmd::Grow if cfg!(target_os = "macos") => vec![Chord::new(Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, Key::ArrowRight)],
+            Cmd::Shrink if cfg!(target_os = "macos") => vec![Chord::new(Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, Key::ArrowLeft)],
+            Cmd::Grow => vec![Chord::new(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowRight)],
+            Cmd::Shrink => vec![Chord::new(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowLeft)],
         }
     }
 }

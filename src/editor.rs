@@ -108,6 +108,8 @@ pub struct EditorState {
     /// The lamp: (text, caret, pick's other end) looked at, when, whether
     /// something offers itself.
     lamp: Option<((u64, usize, usize), std::time::Instant, Option<bool>)>,
+    /// The pick grown by meaning.
+    grown: Grown,
     /// How the statements' last runs went.
     pub ran: crate::ran::Marks,
     job: Option<(u64, LayoutJob)>,
@@ -212,6 +214,31 @@ pub(crate) struct QuickMenu {
     of: u64,
     /// Where it opens: by the caret as it was (bytes).
     at: usize,
+}
+
+/// The picks before each growth (primary, secondary), to go back by; good
+/// while the text (`of`) and the last one (`now`) are as they were left.
+#[derive(Default)]
+struct Grown {
+    of: u64,
+    now: (usize, usize),
+    back: Vec<(usize, usize)>,
+}
+
+/// The pick a step larger (or back): the new (primary, secondary).
+fn resize_pick(g: &mut Grown, text: &str, (p, s): (usize, usize), larger: bool, cx: &Ctx) -> Option<(usize, usize)> {
+    let of = text_hash(text);
+    if g.of != of || g.now != (p, s) {
+        *g = Grown { of, now: (p, s), back: Vec::new() };
+    }
+    if larger {
+        let r = crate::sql::grow::grow(text, floor(text, p.min(s))..floor(text, p.max(s)), cx.dialect, cx.settings.blank_line_splits)?;
+        g.back.push((p, s));
+        g.now = (r.end, r.start);
+    } else {
+        g.now = g.back.pop()?;
+    }
+    Some(g.now)
 }
 
 fn open_quick(st: &mut EditorState, text: &str, a: usize, b: usize, cx: &Ctx) {
@@ -1994,6 +2021,14 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             if !cx.read_only && crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Rename) {
                 start_rename(st, text, p, cx);
             }
+            for (cmd, larger) in [(crate::keys::Cmd::Grow, true), (crate::keys::Cmd::Shrink, false)] {
+                while crate::keys::take(i, &cx.settings.keys, cmd) {
+                    st.popup = None;
+                    if let Some(n) = resize_pick(&mut st.grown, text, new_sel.unwrap_or((p, s)), larger, cx) {
+                        new_sel = Some(n);
+                    }
+                }
+            }
             if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::BlockComment) {
                 let (s, e) = toggle_block(text, a, b, cx.dialect);
                 new_sel = Some((e, s));
@@ -2918,6 +2953,13 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
         if item(ui, tr("Выделить всё", "Select all"), "Ctrl+A", !text.is_empty()) {
             set_cursor(&ctx, id, text, text.len(), 0);
+        }
+        let gk = crate::keys::label(&cx.settings.keys, crate::keys::Cmd::Grow);
+        if item(ui, tr("Расширить выделение", "Grow the selection"), &gk, !text.is_empty()) {
+            if let Some((p, s)) = resize_pick(&mut st.grown, text, (b, a), true, cx) {
+                set_cursor(&ctx, id, text, p, s);
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
         }
         ui.separator();
         if item(ui, &format!("✨  {}", tr("Форматировать", "Format")), "Ctrl+Shift+F", true) {

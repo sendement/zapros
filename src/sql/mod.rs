@@ -8,6 +8,7 @@ pub mod check;
 pub mod complete;
 pub mod embed;
 pub mod fmt;
+pub mod grow;
 pub mod help;
 pub mod hover;
 pub mod inlay;

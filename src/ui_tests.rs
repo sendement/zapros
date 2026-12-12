@@ -6702,3 +6702,45 @@ fn quick_actions_menu() {
     type_text(&mut h, "spent");
     assert!(h.state().tab().text.starts_with("select c.name, sum(o.total) as spent\n"), "{}", h.state().tab().text);
 }
+
+/// Alt+Shift+→ grows the pick by meaning, Alt+Shift+← goes back by the same
+/// steps to the caret.
+#[test]
+fn pick_grows_and_shrinks() {
+    let src = "select c.name, sum(o.total)\n  from customers c\n  join orders o on o.customer_id = c.id;\nselect 2;\n";
+    let (mut h, _g) = harness("grow", src, false);
+    let id = h.state().tab().id.clone();
+    let at = src.find("total").unwrap() + 2;
+    focus_editor(&mut h, at);
+    let m = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+    let picked = |h: &Harness<'static, App>| {
+        let (p, s) = h.state().rt[&id].ed.cursor.unwrap();
+        src[p.min(s)..p.max(s)].to_string()
+    };
+    let want = ["total", "o.total", "sum(o.total)", "c.name, sum(o.total)", "select c.name, sum(o.total)"];
+    for w in want {
+        key(&mut h, egui::Key::ArrowRight, m);
+        h.step();
+        assert_eq!(picked(&h), w);
+    }
+    shot(&mut h, "grow");
+    for w in want.iter().rev().skip(1) {
+        key(&mut h, egui::Key::ArrowLeft, m);
+        h.step();
+        assert_eq!(picked(&h), *w);
+    }
+    for _ in 0..2 {
+        key(&mut h, egui::Key::ArrowLeft, m);
+        h.step();
+        assert_eq!(h.state().rt[&id].ed.cursor, Some((at, at)));
+    }
+    // The caret moved: the steps left aren't gone back to.
+    key(&mut h, egui::Key::ArrowRight, m);
+    key(&mut h, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    h.step();
+    let c = h.state().rt[&id].ed.cursor;
+    key(&mut h, egui::Key::ArrowLeft, m);
+    h.step();
+    assert_eq!(h.state().rt[&id].ed.cursor, c);
+    assert_eq!(h.state().tab().text, src);
+}
