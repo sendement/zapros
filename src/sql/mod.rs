@@ -16,6 +16,7 @@ pub mod lex;
 pub mod names;
 pub mod notebook;
 pub mod params;
+pub mod quick;
 pub mod refs;
 pub mod through;
 pub mod slips;

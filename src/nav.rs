@@ -334,7 +334,7 @@ pub fn do_cmd(app: &mut App, ctx: &egui::Context, c: Cmd) {
         Cmd::Format => app.queued.push(Action::Format),
         Cmd::Save => app.queued.push(Action::Save),
         // The editor's own: its key, once it has the focus.
-        Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename => {
+        Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick => {
             focus_editor(app);
             if let Some(ch) = chords(&app.settings.keys, c).into_iter().next() {
                 app.pending_key = Some((ch, 2));

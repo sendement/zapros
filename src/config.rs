@@ -229,6 +229,8 @@ pub struct Settings {
     pub hover_cards: bool,
     /// How each statement's last run went, after its last line.
     pub run_marks: bool,
+    /// A lamp by the line where a quick action fits (Ctrl+. always).
+    pub quick_lamp: bool,
     pub format: FmtOptions,
     /// Keys set instead of the usual ones (by command).
     pub keys: crate::keys::Keymap,
@@ -350,6 +352,7 @@ impl Default for Settings {
             inlay_params: true,
             hover_cards: true,
             run_marks: true,
+            quick_lamp: true,
             close_always: false,
             touchpad_scroll: TOUCHPAD_SCROLL,
             scheme: String::new(),

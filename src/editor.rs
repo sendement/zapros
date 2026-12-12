@@ -103,6 +103,11 @@ pub struct EditorState {
     values_wait: Option<(String, String, String)>,
     /// The card about the name under the pointer.
     pub(crate) hover: crate::card::Hover,
+    /// Ctrl+.: what can be done with the query there.
+    pub(crate) quick: Option<QuickMenu>,
+    /// The lamp: (text, caret, pick's other end) looked at, when, whether
+    /// something offers itself.
+    lamp: Option<((u64, usize, usize), std::time::Instant, Option<bool>)>,
     /// How the statements' last runs went.
     pub ran: crate::ran::Marks,
     job: Option<(u64, LayoutJob)>,
@@ -197,6 +202,32 @@ impl Rename {
     fn previewed(&self) -> bool {
         !self.new.is_empty() && self.new != self.old
     }
+}
+
+/// The quick actions' menu: what can be done, the row it's on.
+pub(crate) struct QuickMenu {
+    pub(crate) fixes: Vec<crate::sql::quick::Fix>,
+    sel: usize,
+    /// The text they're for.
+    of: u64,
+    /// Where it opens: by the caret as it was (bytes).
+    at: usize,
+}
+
+fn open_quick(st: &mut EditorState, text: &str, a: usize, b: usize, cx: &Ctx) {
+    let fixes = crate::sql::quick::fixes(text, a..b, cx.dialect, cx.rels, cx.lent, cx.db.keys, cx.settings.blank_line_splits);
+    st.popup = None;
+    st.sig = None;
+    st.quick = Some(QuickMenu { fixes, sel: 0, of: text_hash(text), at: b });
+}
+
+/// A quick action done, undone in one step.
+fn do_fix(ctx: &egui::Context, id: egui::Id, text: &mut String, fix: &crate::sql::quick::Fix) {
+    undo_point(ctx, id, text, None);
+    let (new, at) = fix.apply(text);
+    *text = new;
+    set_cursor(ctx, id, text, at.end, at.start);
+    undo_point(ctx, id, text, Some((at.start, at.end)));
 }
 
 fn start_rename(st: &mut EditorState, text: &str, at: usize, cx: &Ctx) -> bool {
@@ -941,6 +972,100 @@ fn paint_ran(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &
     }
 }
 
+/// The lamp by the caret's line when something offers itself, and the
+/// quick actions' menu (the lamp's click, Ctrl+.).
+#[allow(clippy::too_many_arguments)]
+fn quick_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &mut String, st: &mut EditorState, output: &egui::text_edit::TextEditOutput, gutter: f32, row_h: f32, cx: &Ctx, out: &mut Out) {
+    let tr = crate::i18n::t;
+    let gp = output.galley_pos.to_vec2();
+    let hash = text_hash(text);
+    let sel = output.cursor_range.map(|r| (byte_of(text, r.primary.index.0), byte_of(text, r.secondary.index.0)));
+    let place = |b: usize| output.galley.pos_from_cursor(CCursor::new(char_of(text, b))).translate(gp);
+    let mut open: Option<(usize, usize)> = None;
+    if let Some((p, s)) = sel.filter(|_| cx.settings.quick_lamp && !cx.read_only && output.response.has_focus()) {
+        let key = (hash, p, s);
+        if st.lamp.as_ref().is_none_or(|l| l.0 != key) {
+            st.lamp = Some((key, std::time::Instant::now(), None));
+        }
+        let l = st.lamp.as_mut().unwrap();
+        let wait = std::time::Duration::from_millis(400);
+        if l.2.is_none() {
+            if l.1.elapsed() >= wait {
+                l.2 = Some(crate::sql::quick::fixes(text, p.min(s)..p.max(s), cx.dialect, cx.rels, cx.lent, cx.db.keys, cx.settings.blank_line_splits).iter().any(|f| f.lit));
+            } else {
+                ctx.request_repaint_after(wait - l.1.elapsed());
+            }
+        }
+        if l.2 == Some(true) {
+            let y = place(p).center().y;
+            let c = egui::pos2(output.galley_pos.x - gutter + 8.0, y);
+            let hit = egui::Rect::from_center_size(c, egui::vec2(14.0, row_h));
+            let r = ui.interact(hit, id.with("lamp"), egui::Sense::click()).on_hover_text(format!("{} ({})", tr("Быстрые действия", "Quick actions"), crate::keys::label(&cx.settings.keys, crate::keys::Cmd::Quick)));
+            let yellow = if cx.dark { Color32::from_rgb(250, 205, 80) } else { Color32::from_rgb(215, 150, 0) };
+            let yellow = if r.hovered() { yellow } else { yellow.gamma_multiply(0.85) };
+            let (painter, k) = (ui.painter(), (cx.settings.font_size * 0.3).clamp(3.0, 6.0));
+            // (Over an error's dot.)
+            painter.circle_filled(c, k + 2.0, ui.visuals().extreme_bg_color);
+            painter.circle_filled(c - egui::vec2(0.0, k * 0.3), k, yellow);
+            for d in [0.95, 1.4] {
+                painter.hline(c.x - k * 0.45..=c.x + k * 0.45, c.y + k * d, Stroke::new(1.2, yellow));
+            }
+            if r.clicked() {
+                open = Some((p.min(s), p.max(s)));
+            }
+        }
+    }
+    if let Some((a, b)) = open {
+        open_quick(st, text, a, b, cx);
+        ctx.memory_mut(|m| m.request_focus(id));
+        return;
+    }
+    if st.quick.as_ref().is_some_and(|m| m.of != hash) {
+        st.quick = None;
+    }
+    let Some(m) = st.quick.as_mut() else { return };
+    let mut done: Option<usize> = None;
+    let area = egui::Area::new(id.with("quick")).order(egui::Order::Foreground).constrain(true).fixed_pos(place(m.at.min(text.len())).left_bottom() + egui::vec2(0.0, 2.0)).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_min_width(300.0);
+            ui.set_max_width(560.0);
+            if m.fixes.is_empty() {
+                ui.label(egui::RichText::new(tr("Здесь предложить нечего", "Nothing to offer here")).weak());
+                return;
+            }
+            let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+            for (k, f) in m.fixes.iter().enumerate() {
+                let sel = k == m.sel;
+                let r = ui.add(egui::Button::selectable(sel, &f.title).frame_when_inactive(sel));
+                if r.hovered() && moved {
+                    m.sel = k;
+                }
+                if r.clicked() {
+                    done = Some(k);
+                }
+            }
+            // What it puts in.
+            if let Some(f) = m.fixes.get(m.sel) {
+                ui.add_space(4.0);
+                let longest = f.edits.iter().map(|e| e.1.trim_matches('\n')).max_by_key(|s| s.len()).unwrap_or("");
+                let mut lines: Vec<String> = longest.lines().take(8).map(|l| if l.chars().count() > 70 { l.chars().take(69).chain(['…']).collect() } else { l.to_string() }).collect();
+                if longest.lines().count() > 8 {
+                    lines.push("…".into());
+                }
+                ui.label(egui::RichText::new(lines.join("\n")).monospace().weak());
+            }
+            ui.label(egui::RichText::new(tr("↑↓ выбор · Enter применить · Esc закрыть", "↑↓ choose · Enter do it · Esc close")).weak().small());
+        });
+    });
+    if let Some(f) = done.and_then(|k| st.quick.take().and_then(|m| m.fixes.into_iter().nth(k))) {
+        do_fix(ctx, id, text, &f);
+        out.changed = true;
+        ctx.memory_mut(|m| m.request_focus(id));
+    } else if ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() {
+        st.quick = None;
+    }
+}
+
 /// The card about the table or column the pointer rests on.
 fn hover_card(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: &mut EditorState, output: &egui::text_edit::TextEditOutput, cx: &Ctx, not_now: bool) {
     if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { pressed: true, .. }))) {
@@ -949,7 +1074,7 @@ fn hover_card(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: 
     if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
         st.hover.moved();
     }
-    let busy = not_now || !cx.settings.hover_cards || st.popup.is_some() || st.rename.is_some() || ctx.input(|i| i.pointer.any_down() || i.modifiers.command);
+    let busy = not_now || !cx.settings.hover_cards || st.popup.is_some() || st.quick.is_some() || st.rename.is_some() || ctx.input(|i| i.pointer.any_down() || i.modifiers.command);
     let Some(pos) = output.response.hover_pos().filter(|_| !busy) else {
         st.hover.clear();
         return;
@@ -1647,6 +1772,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     let kept = cx.read_only.then(|| text.clone());
     let mut out = Out { changed: false, actions: Vec::new() };
     let ctx = ui.ctx().clone();
+    // (Esc takes the focus off before this: it's only to close the menu.)
+    if st.quick.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        st.quick = None;
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
     let focused = ctx.memory(|m| m.has_focus(id));
     // Pasted (or a bracket typed, maybe round a selection): laid out after,
     // when that's on (the text as it was, to see what changed).
@@ -1786,6 +1916,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let (a, b) = (p.min(s), p.max(s));
         let mut new_sel: Option<(usize, usize)> = None;
         let mut to_ai: Option<String> = None;
+        let mut fix: Option<crate::sql::quick::Fix> = None;
         ui.input_mut(|i| {
             out.actions = shortcuts(i, &cx.settings.keys);
             if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Compare) {
@@ -1797,6 +1928,24 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                 let a = floor(text, a.min(text.len()));
                 let b = floor(text, b.min(text.len()));
                 to_ai = Some(if a < b { text[a..b].to_string() } else { String::new() });
+            }
+            if let Some(m) = st.quick.as_mut() {
+                let n = m.fixes.len().max(1);
+                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    m.sel = (m.sel + 1) % n;
+                }
+                if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    m.sel = (m.sel + n - 1) % n;
+                }
+                if i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                    fix = st.quick.take().filter(|m| m.of == text_hash(text)).and_then(|m| m.fixes.into_iter().nth(m.sel));
+                } else if i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { pressed: true, .. })) {
+                    // (Any other key goes on with the text.)
+                    st.quick = None;
+                }
+            }
+            if !cx.read_only && crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Quick) {
+                open_quick(st, text, floor(text, a.min(text.len())), floor(text, b.min(text.len())), cx);
             }
             if let Some(pop) = st.popup.as_mut() {
                 let n = pop.rows();
@@ -1977,6 +2126,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         });
         if let Some((x, y)) = new_sel {
             set_cursor(&ctx, id, text, x, y);
+        }
+        if let Some(f) = fix {
+            do_fix(&ctx, id, text, &f);
+            out.changed = true;
         }
         // To the AI's chat: the pick (none: the panel opened, or closed).
         match to_ai {
@@ -2792,6 +2945,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         if item(ui, &format!("✏  {}", tr("Переименовать…", "Rename…")), &rn, !cx.read_only && (!has_sel || b - a <= 128)) {
             start_rename(st, text, a, cx);
         }
+        let qk = crate::keys::label(&cx.settings.keys, crate::keys::Cmd::Quick);
+        if item(ui, &format!("💡  {}", tr("Быстрые действия…", "Quick actions…")), &qk, !cx.read_only) {
+            open_quick(st, text, a, b, cx);
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
         if item(ui, tr("Дублировать строку", "Duplicate line"), "Ctrl+D", true) {
             let (s, e) = lines_of(text, a, b);
             let block = text[s..e].to_string();
@@ -3047,6 +3205,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             None => {}
         }
     }
+    quick_ui(ui, &ctx, id, text, st, &output, gutter, row_h, cx, &mut out);
     let mut picked: Option<usize> = None;
     if let (Some(pop), Some(cr)) = (st.popup.as_ref(), output.cursor_range) {
         let at = output.galley.pos_from_cursor(cr.primary).translate(output.galley_pos.to_vec2());

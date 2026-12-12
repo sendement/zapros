@@ -155,7 +155,7 @@ impl StarWin {
     /// The columns picked as written: `t.name` when they need their table's.
     pub fn names(&self) -> Vec<String> {
         // (The columns come as they're written; the tables' names quoted here.)
-        let q = |s: &str| crate::sql::complete::quote(s, self.d);
+        let q = |s: &str| crate::sql::complete::alias_text(s, self.d);
         self.cols.iter().zip(&self.on).filter(|(_, on)| **on).map(|((c, _, t), _)| if self.qualify { format!("{}.{c}", q(t)) } else { c.clone() }).collect()
     }
 }
@@ -1559,6 +1559,7 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                 ui.checkbox(&mut s.inlay_params, t("Имена параметров перед аргументами вызова — блёкло: f(p_id => 42)", "Parameter names before a call's arguments, dimmed: f(p_id => 42)"));
                 ui.checkbox(&mut s.hover_cards, t("Карточка таблицы или колонки под указателем: тип, ключи, комментарий, размер", "A card about the table or column under the pointer: type, keys, comment, size"));
                 ui.checkbox(&mut s.run_marks, t("Итог последнего выполнения после каждого запроса: строки, время, ошибка", "Each statement's last run after its end: rows, time, the error"));
+                ui.checkbox(&mut s.quick_lamp, t("Лампочка у строки, где есть быстрое действие: раскрыть *, дописать GROUP BY, условие JOIN… (Ctrl+. — всегда)", "A lamp by the line where a quick action fits: expand *, complete GROUP BY, a JOIN's condition… (Ctrl+. always)"));
                 ui.add_enabled(s.hints, egui::Checkbox::new(&mut s.hint_quote_schemas, t("Схемы в кавычках (\"sales\".orders; в ClickHouse — `sales`.orders)", "Schemas in quotes (\"sales\".orders; in ClickHouse `sales`.orders)")));
             }
             3 => {

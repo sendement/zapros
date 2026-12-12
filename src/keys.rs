@@ -51,10 +51,11 @@ pub enum Cmd {
     Compare,
     Ai,
     Rename,
+    Quick,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 40] = [
+    pub const ALL: [Cmd; 41] = [
         Cmd::RunStatement,
         Cmd::RunScript,
         Cmd::Explain,
@@ -70,6 +71,7 @@ impl Cmd {
         Cmd::MoveUp,
         Cmd::MoveDown,
         Cmd::Rename,
+        Cmd::Quick,
         Cmd::Find,
         Cmd::Outline,
         Cmd::SidePanel,
@@ -113,6 +115,7 @@ impl Cmd {
             Cmd::Duplicate => t("Повторить строку", "Duplicate the line"),
             Cmd::MoveUp => t("Переместить строки вверх", "Move the lines up"),
             Cmd::MoveDown => t("Переместить строки вниз", "Move the lines down"),
+            Cmd::Quick => t("Быстрые действия с запросом", "Quick actions on the query"),
             Cmd::Rename => t("Переименовать имя под курсором", "Rename the name at the caret"),
             Cmd::Find => t("Поиск", "Find"),
             Cmd::Outline => t("Структура скрипта", "Script outline"),
@@ -146,7 +149,7 @@ impl Cmd {
     pub fn group(self) -> &'static str {
         match self {
             Cmd::RunStatement | Cmd::RunScript | Cmd::Explain | Cmd::Cancel | Cmd::Commit | Cmd::Rollback => t("Выполнение", "Running"),
-            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
+            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
             Cmd::NextCell | Cmd::PrevCell | Cmd::NewCell => t("Блокнот", "Notebook"),
             Cmd::Commands | Cmd::NextArea | Cmd::PrevArea | Cmd::FocusTree | Cmd::FocusResults | Cmd::Menu => t("Навигация", "Navigation"),
             _ => t("Окно и вкладки", "Window and tabs"),
@@ -200,6 +203,7 @@ impl Cmd {
             Cmd::Menu => vec![Chord::new(Modifiers::SHIFT, Key::F10)],
             Cmd::Ai => vec![cs(Key::I)],
             Cmd::Rename => vec![n(Key::F2)],
+            Cmd::Quick => vec![c(Key::Period)],
         }
     }
 }

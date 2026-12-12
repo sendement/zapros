@@ -466,7 +466,7 @@ pub fn col_label(c: &str) -> String {
 }
 
 /// The bracket closing the one at `open`.
-fn close_of(toks: &[Tok], open: usize) -> Option<usize> {
+pub(super) fn close_of(toks: &[Tok], open: usize) -> Option<usize> {
     let mut depth = 0;
     for (k, t) in toks.iter().enumerate().skip(open) {
         match t.kind {
@@ -1306,7 +1306,7 @@ pub fn bare_names(src: &str, d: Dialect) -> String {
 
 /// An alias as the query has it (a plain one as written: Oracle's own
 /// case rules don't apply to what's typed right there).
-fn alias_text(a: &str, d: Dialect) -> String {
+pub fn alias_text(a: &str, d: Dialect) -> String {
     if !a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') && !a.starts_with(|c: char| c.is_ascii_digit()) && !super::is_keyword(a, d) { a.to_string() } else { quote(a, d) }
 }
 

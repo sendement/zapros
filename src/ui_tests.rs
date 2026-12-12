@@ -6658,3 +6658,47 @@ fn hover_card_and_run_marks() {
     assert_eq!(left.len(), 2);
     assert_eq!(left[1], "select 1");
 }
+
+/// Ctrl+. — the quick actions: the menu by keys, undone in one step; the
+/// lamp by itself where one fits.
+#[test]
+fn quick_actions_menu() {
+    let src = "select c.name, sum(o.total)\n  from customers c\n  join orders o on o.customer_id = c.id\n order by 2;\n";
+    let (mut h, _g) = harness("quick", src, false);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, src.find("sum").unwrap() + 1);
+    std::thread::sleep(Duration::from_millis(450));
+    for _ in 0..3 {
+        h.step();
+    }
+    shot(&mut h, "quick-lamp");
+    key(&mut h, egui::Key::Period, egui::Modifiers::COMMAND);
+    h.step();
+    let titles: Vec<String> = h.state().rt[&id].ed.quick.as_ref().expect("menu").fixes.iter().map(|f| f.title.clone()).collect();
+    assert!(titles[0].contains("GROUP BY") && titles.len() >= 3, "{titles:?}");
+    shot(&mut h, "quick-menu");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.step();
+    assert_eq!(h.state().tab().text, src.replace("\n order by", "\n group by c.name\n order by"));
+    assert!(h.state().rt[&id].ed.quick.is_none());
+    key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+    h.step();
+    assert_eq!(h.state().tab().text, src);
+    // Esc closes; a letter goes on typing.
+    key(&mut h, egui::Key::Period, egui::Modifiers::COMMAND);
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.state().rt[&id].ed.quick.is_none() && h.state().tab().text == src);
+    // A name given is picked, to be typed over.
+    focus_editor(&mut h, src.find("sum").unwrap() + 1);
+    key(&mut h, egui::Key::Period, egui::Modifiers::COMMAND);
+    let n = h.state().rt[&id].ed.quick.as_ref().unwrap().fixes.iter().position(|f| f.pick.is_some()).unwrap();
+    for _ in 0..n {
+        key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    }
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    type_text(&mut h, "spent");
+    assert!(h.state().tab().text.starts_with("select c.name, sum(o.total) as spent\n"), "{}", h.state().tab().text);
+}
