@@ -3325,7 +3325,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                 }
                 let x1 = view.right() - 1.0;
                 let x0 = x1 - 5.0;
-                let p = ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Foreground, id.with("ruler"))).with_clip_rect(view);
+                // (Over the scroll bar, which comes after; under the windows.)
+                let over = egui::LayerId::new(ui.layer_id().order, id.with("ruler"));
+                ctx.set_sublayer(ui.layer_id(), over);
+                let p = ui.painter().clone().with_layer_id(over).with_clip_rect(view);
                 let mut last: Option<(i32, Color32)> = None;
                 for (m, c) in marks.iter().zip(chars) {
                     let y = output.galley.pos_from_cursor(CCursor::new(c)).center().y + output.galley_pos.y;

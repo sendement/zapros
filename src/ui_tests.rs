@@ -226,8 +226,15 @@ fn hints_while_typing() {
     h.state_mut().disconnect("lite");
     settle(&mut h);
     assert!(!h.state().live.contains_key("lite"));
-    h.state_mut().hint_cache.clear();
-    h.state_mut().load_hints();
+    // (Written off the UI's thread: maybe not there yet.)
+    for _ in 0..400 {
+        h.state_mut().hint_cache.clear();
+        h.state_mut().load_hints();
+        if h.state().hint_cache.get("lite").is_some_and(|c| !c.rels.is_empty()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     h.state_mut().tab_mut().text = text.into();
     h.step();
     focus_editor(&mut h, 9);
@@ -262,6 +269,27 @@ fn settings_and_workspace_windows() {
     h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-page"), 3usize));
     settle(&mut h);
     shot(&mut h, "settings-formatter");
+    h.state_mut().settings.format.square_in = true;
+    h.state_mut().settings.format.pad_open = true;
+    h.state_mut().settings.format.pad_close = true;
+    settle(&mut h);
+    shot(&mut h, "settings-formatter-square");
+    let at = h.get_by_label("Ключевые слова").rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.step();
+    for _ in 0..4 {
+        h.input_mut().events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -120.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move });
+        h.step();
+    }
+    settle(&mut h);
+    shot(&mut h, "settings-formatter-more");
+    // A narrow window: the sample under the settings.
+    h.set_size(egui::vec2(800.0, 640.0));
+    settle(&mut h);
+    shot(&mut h, "settings-formatter-narrow");
+    h.set_size(egui::vec2(1280.0, 800.0));
+    settle(&mut h);
+    h.state_mut().settings.format = Default::default();
     h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-page"), 2usize));
     settle(&mut h);
     shot(&mut h, "settings-hints");
@@ -3204,15 +3232,21 @@ fn code_styles_picked_and_saved() {
     h.run();
     h.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("code-style-name", true)), "Мой".to_string()));
     h.run();
+    h.get_by_label("Сохранить как свой стиль").scroll_to_me();
+    h.run();
     h.get_by_label("Сохранить как свой стиль").click();
     h.run();
     let own = h.state().settings.code_styles.clone();
     assert_eq!(own.len(), 1);
     assert!(own[0].dark && own[0].name == "Мой" && own[0].palette.keyword == [1, 2, 3]);
     // Another style, then one's own back.
+    h.get_by_label("Kanagawa").scroll_to_me();
+    h.run();
     h.get_by_label("Kanagawa").click();
     h.run();
     assert_ne!(h.state().settings.dark.keyword, [1, 2, 3]);
+    h.get_by_label("Мой").scroll_to_me();
+    h.run();
     h.get_by_label("Мой").click();
     h.run();
     shot(&mut h, "code-styles");
@@ -3744,7 +3778,8 @@ fn shortcuts_changed_in_the_settings() {
     shot(&mut h, "settings");
     // The window is in the middle.
     let r = h.get_all_by_label("Общие").map(|n| n.rect()).min_by(|a, b| a.min.x.total_cmp(&b.min.x)).unwrap();
-    assert!(r.min.x > 150.0, "{r:?}");
+    let w = h.ctx.memory(|m| m.area_rect(egui::Id::new("settings-window"))).unwrap();
+    assert!((w.center() - h.ctx.content_rect().center()).length() < 2.0 && w.contains_rect(r), "{w:?} {r:?}");
     h.get_all_by_label("Горячие клавиши").min_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x)).unwrap().click();
     h.step();
     h.step();

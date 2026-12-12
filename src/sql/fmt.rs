@@ -36,10 +36,17 @@ struct Style {
     break_hint: bool,
     /// SELECT DISTINCT ends its line.
     break_distinct: bool,
+    /// In brackets: a space before / after a comma, after ( and before ).
+    comma_before: bool,
+    comma_after: bool,
+    pad_open: bool,
+    pad_close: bool,
+    /// A long IN (…) as a block of rows and columns (else a value a line).
+    square_in: bool,
 }
 
 thread_local! {
-    static STYLE: std::cell::Cell<Style> = const { std::cell::Cell::new(Style { river: true, leading_commas: true, indent: 2, wrap: 0, one_line: 0, split: 0, break_hint: false, break_distinct: false }) };
+    static STYLE: std::cell::Cell<Style> = const { std::cell::Cell::new(Style { river: true, leading_commas: true, indent: 2, wrap: 0, one_line: 0, split: 0, break_hint: false, break_distinct: false, comma_before: false, comma_after: true, pad_open: false, pad_close: false, square_in: false }) };
 }
 
 fn style() -> Style {
@@ -197,8 +204,29 @@ fn is_subquery(g: &[Node]) -> bool {
     is_kw(first, "SELECT") || is_kw(first, "WITH") || matches!(first, Some(Node::Group(inner)) if is_subquery(inner))
 }
 
-/// A group written on one line: (a, b), f(x), IN (1, 2).
+/// A group on one line, in its brackets: (a, b), the spaces as the style
+/// has them (a query's own commas stay usual).
+fn bracket(g: &[Node]) -> String {
+    let st = style();
+    let body = inline_with(g, !is_subquery(g));
+    if body.is_empty() {
+        return "()".into();
+    }
+    format!("({}{body}{})", if st.pad_open { " " } else { "" }, if st.pad_close { " " } else { "" })
+}
+
+fn bracket_len(g: &[Node]) -> usize {
+    bracket(g).chars().count()
+}
+
+/// Nodes written on one line.
 fn inline(nodes: &[Node]) -> String {
+    inline_with(nodes, false)
+}
+
+/// `args`: they're in brackets, their commas spaced as the style has it.
+fn inline_with(nodes: &[Node], args: bool) -> String {
+    let st = style();
     let mut s = String::new();
     let mut prev: Option<&Node> = None;
     for n in nodes {
@@ -206,10 +234,11 @@ fn inline(nodes: &[Node]) -> String {
             // On one line a -- comment would hide what follows it.
             Node::T(t) if t.k == K::LineComment => format!("/* {} */", t.s.trim_start_matches('-').trim()),
             Node::T(t) => t.s.clone(),
-            Node::Group(g) => format!("({})", inline(g)),
+            Node::Group(g) => bracket(g),
         };
         if let Some(p) = prev {
-            if space_between(p, n) {
+            let comma = |n: &Node| args && matches!(n, Node::T(t) if t.k == K::Comma);
+            if if comma(n) { st.comma_before } else if comma(p) { st.comma_after } else { space_between(p, n) } {
                 s.push(' ');
             }
         }
@@ -435,11 +464,43 @@ fn argument(a: &[Node], col: usize, out: &mut Out) {
         }
         let piece = match &a[i] {
             Node::T(t) => t.s.clone(),
-            Node::Group(g) => format!("({})", inline(g)),
+            Node::Group(g) => bracket(g),
         };
         out.word(&piece, space);
         i += 1;
     }
+}
+
+/// A list's values in rows and columns, about as many of each (fewer
+/// columns where the line hasn't the room), the columns even; numbers to
+/// the right of theirs.
+fn square(args: &[Vec<Node>], col: usize, comma: &str) -> Vec<String> {
+    let items: Vec<String> = args.iter().map(|a| inline(a)).collect();
+    let len = |s: &str| s.chars().count();
+    let numbers = items.iter().all(|s| s.trim_start_matches(['-', '+']).starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)));
+    let gap = if style().comma_after { " " } else { "" };
+    let sep = comma.len() + gap.len();
+    let wrap = style().wrap;
+    let widths = |n: usize| -> Vec<usize> { (0..n).map(|c| items.iter().skip(c).step_by(n).map(|s| len(s)).max().unwrap_or(0)).collect() };
+    let mut n = (1..).find(|n| n * n >= items.len()).unwrap_or(1);
+    // (The last one's comma is in the line too.)
+    while n > 1 && wrap > 0 && col + widths(n).iter().sum::<usize>() + sep * (n - 1) + comma.len() > wrap {
+        n -= 1;
+    }
+    let w = widths(n);
+    let mut out = Vec::new();
+    for (r, row) in items.chunks(n).enumerate() {
+        let mut line = String::new();
+        for (c, s) in row.iter().enumerate() {
+            let fill = " ".repeat(w[c] - len(s));
+            let last = r * n + c + 1 == items.len();
+            let mark = if last { "" } else { comma };
+            let cell = if numbers { format!("{fill}{s}{mark}{gap}") } else { format!("{s}{mark}{gap}{fill}") };
+            line += &cell;
+        }
+        out.push(line.trim_end().to_string());
+    }
+    out
 }
 
 fn has_subquery(g: &[Node]) -> bool {
@@ -510,7 +571,7 @@ fn statement(nodes: &[Node], base: usize, anchor: usize, out: &mut Out) {
                     // DISTINCT ON (a, b)
                     if let (true, Some(Node::Group(g))) = (is_kw(nodes.get(i), "ON"), nodes.get(i + 1)) {
                         out.word("ON", true);
-                        out.word(&format!("({})", inline(g)), true);
+                        out.word(&bracket(g), true);
                         i += 2;
                     }
                     if style().break_distinct {
@@ -635,7 +696,7 @@ fn statement(nodes: &[Node], base: usize, anchor: usize, out: &mut Out) {
                 fresh = false;
                 continue;
             }
-            Node::Group(g) if is_subquery(g) && (has_subquery(g) || has_line_comment(g) || inline(g).chars().count() + 2 > INLINE_MAX || ((clause == "WITH" || (clause.is_empty() && is_kw(nodes.first(), "CREATE"))) && i > 0 && is_kw(Some(&nodes[i - 1]), "AS"))) => {
+            Node::Group(g) if is_subquery(g) && (has_subquery(g) || has_line_comment(g) || bracket_len(g) > INLINE_MAX || ((clause == "WITH" || (clause.is_empty() && is_kw(nodes.first(), "CREATE"))) && i > 0 && is_kw(Some(&nodes[i - 1]), "AS"))) => {
                 let prev = if i > 0 { Some(&nodes[i - 1]) } else { None };
                 // CREATE … AS (query): two in from CREATE.
                 let create_as = clause.is_empty() && is_kw(nodes.first(), "CREATE") && is_kw(prev, "AS");
@@ -672,7 +733,7 @@ fn statement(nodes: &[Node], base: usize, anchor: usize, out: &mut Out) {
             //   ORDER BY …
             //   ROWS …
             // ) — each part a line, a level in.
-            Node::Group(g) if i > 0 && is_kw(Some(&nodes[i - 1]), "OVER") && too_long(out.col(), inline(g).chars().count() + 2) && g.iter().any(|x| is_kw(Some(x), "PARTITION") || is_kw(Some(x), "ORDER")) => {
+            Node::Group(g) if i > 0 && is_kw(Some(&nodes[i - 1]), "OVER") && too_long(out.col(), bracket_len(g)) && g.iter().any(|x| is_kw(Some(x), "PARTITION") || is_kw(Some(x), "ORDER")) => {
                 let lead = out.cur.len() - out.cur.trim_start().len();
                 let back = if is_list(&clause) { item } else { lead };
                 let col = back + ind();
@@ -696,11 +757,13 @@ fn statement(nodes: &[Node], base: usize, anchor: usize, out: &mut Out) {
             }
             // A call too long: its arguments one to a line, a level in; its
             // ")" back under the line's start.
-            Node::Group(g) if too_long(out.col(), inline(g).chars().count() + 2) && g.iter().any(|x| matches!(x, Node::T(t) if t.k == K::Comma) || is_kw(Some(x), "CASE")) => {
+            Node::Group(g) if too_long(out.col(), bracket_len(g)) && g.iter().any(|x| matches!(x, Node::T(t) if t.k == K::Comma) || is_kw(Some(x), "CASE")) => {
                 let lead = out.cur.len() - out.cur.trim_start().len();
                 let back = if is_list(&clause) { item } else { lead };
                 let col = back + ind();
-                out.cur.push('(');
+                let in_list = i > 0 && is_kw(Some(&nodes[i - 1]), "IN");
+                // (IN (…, as on one line.)
+                out.word("(", i > 0 && space_between(&nodes[i - 1], n));
                 let mut part: Vec<Node> = Vec::new();
                 let args: Vec<Vec<Node>> = {
                     let mut v = Vec::new();
@@ -715,11 +778,19 @@ fn statement(nodes: &[Node], base: usize, anchor: usize, out: &mut Out) {
                     v
                 };
                 let n_args = args.len();
-                for (k, a) in args.iter().enumerate() {
-                    out.start(col);
-                    argument(a, col, out);
-                    if k + 1 < n_args {
-                        out.cur.push(',');
+                let comma = if style().comma_before { " ," } else { "," };
+                if in_list && style().square_in && n_args > 1 {
+                    for row in square(&args, col, comma) {
+                        out.start(col);
+                        out.cur += &row;
+                    }
+                } else {
+                    for (k, a) in args.iter().enumerate() {
+                        out.start(col);
+                        argument(a, col, out);
+                        if k + 1 < n_args {
+                            out.cur += comma;
+                        }
                     }
                 }
                 out.start(back);
@@ -736,7 +807,7 @@ fn statement(nodes: &[Node], base: usize, anchor: usize, out: &mut Out) {
                     && i + 1 < nodes.len()
                     && out.col() + t.s.len() + 2 + match &nodes[i + 1] {
                         Node::T(x) => x.s.chars().count(),
-                        Node::Group(x) => inline(x).chars().count() + 2,
+                        Node::Group(x) => bracket_len(x),
                     } > style().wrap
                     && !out.cur.trim().is_empty() =>
             {
@@ -749,7 +820,7 @@ fn statement(nodes: &[Node], base: usize, anchor: usize, out: &mut Out) {
             _ => {
                 let piece = match n {
                     Node::T(t) => t.s.clone(),
-                    Node::Group(g) => format!("({})", inline(g)),
+                    Node::Group(g) => bracket(g),
                 };
                 // INSERT INTO t (a, b): the column list apart from the table.
                 let cols = clause == "INSERT INTO" && matches!(n, Node::Group(_));
@@ -851,6 +922,14 @@ pub struct Options {
     pub break_hint: bool,
     /// SELECT DISTINCT and the list from the next line.
     pub break_distinct: bool,
+    /// On one line in brackets (a call's arguments, a list): a space before
+    /// and after a comma, after the opening and before the closing bracket.
+    pub comma_before: bool,
+    pub comma_after: bool,
+    pub pad_open: bool,
+    pub pad_close: bool,
+    /// A long IN (…): its values in rows and columns, not one a line.
+    pub square_in: bool,
     /// Names' cases (`AsIs`: as written). ClickHouse's are case-sensitive:
     /// see names::recased.
     pub schemas: Case,
@@ -874,6 +953,11 @@ impl Default for Options {
             hints: Case::AsIs,
             break_hint: false,
             break_distinct: false,
+            comma_before: false,
+            comma_after: true,
+            pad_open: false,
+            pad_close: false,
+            square_in: false,
             schemas: Case::AsIs,
             tables: Case::AsIs,
             columns: Case::AsIs,
@@ -974,7 +1058,7 @@ fn format_plain(src: &str, d: Dialect, o: Options, scripted: bool) -> String {
     } else {
         src
     };
-    STYLE.with(|s| s.set(Style { river: o.river, leading_commas: o.leading_commas, indent: (o.indent as usize).clamp(1, 8), wrap: o.wrap as usize, one_line: o.one_line as usize, split: o.split as usize, break_hint: o.break_hint, break_distinct: o.break_distinct }));
+    STYLE.with(|s| s.set(Style { river: o.river, leading_commas: o.leading_commas, indent: (o.indent as usize).clamp(1, 8), wrap: o.wrap as usize, one_line: o.one_line as usize, split: o.split as usize, break_hint: o.break_hint, break_distinct: o.break_distinct, comma_before: o.comma_before, comma_after: o.comma_after, pad_open: o.pad_open, pad_close: o.pad_close, square_in: o.square_in }));
     let ranges = super::split(src, d, false);
     let mut s = String::new();
     let mut prev = 0;
@@ -1754,5 +1838,61 @@ mod mysql_tests {
         assert_eq!(u.lines().count(), 3, "{u}");
         let p = "create procedure p(in n int) begin declare i int default 0; if n > 0 then set i = n; end if; select i; end";
         assert_eq!(f(p), p);
+    }
+}
+
+#[cfg(test)]
+mod bracket_tests {
+    use super::*;
+
+    fn f(q: &str, o: Options) -> String {
+        let a = format(q, Dialect::Postgres, o);
+        assert_eq!(format(&a, Dialect::Postgres, o), a, "laid out again it stays");
+        a
+    }
+
+    #[test]
+    fn spaces_in_brackets() {
+        let q = "select coalesce(a,b, f()) , count(*), x::numeric(10,2) from t where id in (1,2) and y = (select max(z), 1 from u)";
+        let d = Options::default();
+        assert!(f(q, d).contains("COALESCE(a, b, f())"));
+        let g = f(q, Options { comma_before: true, comma_after: false, ..d });
+        assert!(g.contains("COALESCE(a ,b ,f())") && g.contains("IN (1 ,2)") && g.contains("(SELECT MAX(z), 1 FROM u)"), "{g}");
+        let g = f(q, Options { pad_open: true, pad_close: true, ..d });
+        assert!(g.contains("COALESCE( a, b, f() )") && g.contains("COUNT( * )") && g.contains("IN ( 1, 2 )"), "{g}");
+        let g = f(q, Options { pad_open: true, ..d });
+        assert!(g.contains("COALESCE( a, b, f())"), "{g}");
+        let g = f(q, Options { comma_after: false, ..d });
+        assert!(g.contains("numeric(10,2)"), "{g}");
+        // A call split over lines: its commas too.
+        let g = f("select coalesce(customer_first_name_of_the_account, customer_last_name_of_the_account) from t", Options { comma_before: true, ..d });
+        assert!(g.contains("of_the_account ,\n"), "{g}");
+    }
+
+    #[test]
+    fn a_long_in_as_a_square() {
+        let list = |n: usize| (0..n).map(|i| (i * 37 % 1000).to_string()).collect::<Vec<_>>().join(",");
+        let d = Options::default();
+        let q = format!("select * from t where id in ({}) and x = 1", list(25));
+        // One a line, as before.
+        let g = f(&q, d);
+        assert!(g.contains("id IN (\n") && g.lines().count() > 25, "{g}");
+        let sq = Options { square_in: true, ..d };
+        let g = f(&q, sq);
+        assert!(g.contains(" WHERE id IN (\n     0,  37,  74, 111, 148,\n   185, 222,"), "{g}");
+        assert!(g.contains("\n )\n   AND x = 1"), "{g}");
+        assert_eq!(g.lines().count(), 2 + 1 + 5 + 1 + 1, "{g}");
+        // No wider than the line; strings to the left of their columns.
+        let g = f(&format!("select * from t where id not in ({})", (0..300).map(|i| format!("'code-{}'", i * i)).collect::<Vec<_>>().join(",")), sq);
+        assert!(g.lines().all(|l| l.chars().count() <= 80), "{g}");
+        assert!(g.contains("NOT IN (\n   'code-0', "), "{g}");
+        // Short: on its line. Other calls: an argument a line.
+        assert!(f("select * from t where id in (1, 2, 3)", sq).contains("IN (1, 2, 3)"));
+        let g = f("select coalesce(customer_first_name_of_the_account, customer_last_name_of_the_account, 'x') from t", sq);
+        assert!(g.lines().any(|l| l.trim() == "'x'"), "{g}");
+        // Rows of values, a subquery: as they are.
+        let g = f(&format!("select * from t where (a, b) in ({})", (0..20).map(|i| format!("({i},'v{i}')")).collect::<Vec<_>>().join(",")), sq);
+        assert!(g.contains("(0, 'v0'),"), "{g}");
+        assert!(f("select a from t where id in (select id from top)", sq).contains("IN (SELECT id FROM top)"));
     }
 }

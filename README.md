@@ -265,7 +265,12 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   plain (clause words at the left, lists indented), commas leading or
   trailing, the indent per level; a line width past which a long item is
   split (a call's arguments one to a line, a || + − chain before its
-  operators, indents kept); short statements on one line up to a length.
+  operators, indents kept); short statements on one line up to a length;
+  in brackets, a space or none after `(`, before `)`, before and after a
+  comma (`f( a ,b )`, `numeric(10,2)`); a long `IN (…)` a value per line or
+  as a square, its values in even columns no wider than the line. The
+  sample, coloured, stays beside the settings and follows each of them (the
+  Colours page has it too).
 - **Title bar** (Settings → Look): the desktop's, or the window's own —
   the tabs' row drags the window (double click: maximize), the edges
   resize it, the window's buttons in a style (as the desktop's, Breeze,

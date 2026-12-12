@@ -761,7 +761,27 @@ fn quit_ask(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-const SAMPLE: &str = "-- orders by customer\nselect /*+ index(o orders_created_idx) */ c.name, count(o.id) as orders, sum(o.total) total,\n  case when sum(o.total) > 1000 then 'vip' else 'regular' end kind\nfrom customers c left join orders o on o.customer_id = c.id\nwhere o.created_at >= date '2026-01-01' and c.active = true and o.note <> 'x' group by c.name having count(o.id) > :min order by total desc limit 10;\n\nselect distinct s.code, s.city as town from shop.stores s;";
+const SAMPLE: &str = "-- orders by customer\nselect /*+ index(o orders_created_idx) */ c.name, count(o.id) as orders, sum(o.total) total,\n  case when sum(o.total) > 1000 then 'vip' else 'regular' end kind\nfrom customers c left join orders o on o.customer_id = c.id\nwhere o.created_at >= date '2026-01-01' and c.active = true and o.note <> 'x' group by c.name having count(o.id) > :min order by total desc limit 10;\n\nselect distinct s.code, coalesce(s.city, s.region, 'n/a') as town from shop.stores s\nwhere s.id in (1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181) and s.kind in ('a', 'b');";
+
+/// The sample as the settings lay it out and colour it; `all`: with the
+/// rest there are colours for (a block, directives, an error).
+fn code_sample(ui: &mut egui::Ui, s: &crate::config::Settings, all: bool) {
+    ui.label(RichText::new(t("Пример", "Preview")).strong());
+    let dark = ui.visuals().dark_mode;
+    let mut sample = crate::sql::fmt::format(SAMPLE, Dialect::Postgres, s.format);
+    if all {
+        sample += "\n\ndo $$ begin\n  execute 'delete from ' || quote_ident(t) || ' where note = ''x''';\nend $$;\n\n-- @set shards = 1..3\n-- @for i in shards -- each shard\n    -- @if i > 1\n        insert into events_&i select * from events_0 where day = :day;\n    -- @end if\n-- @end for\nselect (1 + 2";
+    }
+    let issues = if all { crate::sql::check::check(&sample, Dialect::Postgres, None) } else { Vec::new() };
+    let cx = crate::editor::Ctx { dialect: Dialect::Postgres, settings: s, dark, issues: &issues, server_err: None, rels: &[], lent: &[], routines: &[], db: crate::sql::complete::NO_DB, rows: 30, read_only: false, outer_wheel: false, under: None };
+    let mono_bold = ui.ctx().fonts(|f| f.families().iter().any(|fam| *fam == egui::FontFamily::Name("mono-bold".into())));
+    let job = crate::editor::layout(&sample, &cx, None, s.font_size, mono_bold);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("settings-sample").auto_shrink([false, false]).show(ui, |ui| {
+            ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
+        });
+    });
+}
 
 fn case_pick(ui: &mut egui::Ui, v: &mut Case, id: &str) -> bool {
     let mut changed = false;
@@ -1433,7 +1453,7 @@ fn settings(app: &mut App, ctx: &egui::Context) {
     }
     let spot_scroll = app.spot.as_ref().filter(|s| s.settings_page.is_some()).and_then(|s| s.scroll_to);
     // One size whatever the page (a page's content scrolls inside it).
-    let size = egui::vec2(900.0, 600.0).min(ctx.content_rect().size() - egui::vec2(40.0, 60.0));
+    let size = egui::vec2(1180.0, 680.0).min(ctx.content_rect().size() - egui::vec2(40.0, 60.0));
     let pages = [
         t("Общие", "General"),
         t("Редактор", "Editor"),
@@ -1476,6 +1496,18 @@ fn settings(app: &mut App, ctx: &egui::Context) {
         ui.add_space(2.0);
         ui.separator();
         let s = &mut app.settings;
+        // Code style and Colours: their sample beside the settings (under
+        // them in a narrow window), always in sight.
+        let room = ui.available_size();
+        let beside = room.x >= 720.0;
+        let part = match page {
+            3 | 4 if beside => egui::vec2(room.x * 0.5, room.y),
+            3 | 4 => egui::vec2(room.x, room.y * 0.55),
+            _ => room,
+        };
+        let dir = if beside { egui::Layout::left_to_right(egui::Align::Min) } else { egui::Layout::top_down(egui::Align::Min) };
+        ui.with_layout(dir, |ui| {
+        ui.allocate_ui_with_layout(part, egui::Layout::top_down(egui::Align::Min), |ui| {
         egui::ScrollArea::both().id_salt(("settings-page", page)).auto_shrink([false, false]).show(ui, |ui| {
             if let Some(r) = spot_scroll {
                 ui.scroll_to_rect(r, Some(egui::Align::Center));
@@ -1598,7 +1630,7 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                 ui.separator();
                 ui.label(RichText::new(t("Раскладка (форматирование, Ctrl+Shift+F)", "Layout (formatting, Ctrl+Shift+F)")).strong());
                 ui.checkbox(&mut s.format.on_paste, t("Сразу форматировать вставленный код и выделение, взятое в скобки", "Format pasted code and a selection put in brackets at once"));
-                ui.horizontal(|ui| {
+                ui.vertical(|ui| {
                     ui.radio_value(&mut s.format.river, true, t("«река»: слова выровнены по SELECT", "\"river\": clause words end where SELECT does"));
                     ui.radio_value(&mut s.format.river, false, t("обычная: слова слева, списки с отступом", "plain: clause words at the left, lists indented"));
                 });
@@ -1609,6 +1641,17 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                     ui.radio_value(&mut s.format.leading_commas, true, t("в начале строки", "at the line's start"));
                     ui.radio_value(&mut s.format.leading_commas, false, t("в конце строки", "at the line's end"));
                 });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("В скобках: пробел", "In brackets: a space"));
+                    ui.checkbox(&mut s.format.pad_open, t("после «(»", "after \"(\""));
+                    ui.checkbox(&mut s.format.pad_close, t("перед «)»", "before \")\""));
+                    ui.checkbox(&mut s.format.comma_before, t("перед запятой", "before a comma"));
+                    ui.checkbox(&mut s.format.comma_after, t("после запятой", "after a comma"));
+                })
+                .response
+                .on_hover_text(t("Аргументы функций, списки IN и VALUES, типы вроде numeric(10, 2) — всё, что в скобках на одной строке", "Functions' arguments, IN and VALUES lists, types as numeric(10, 2): all that's in brackets on one line"));
+                ui.checkbox(&mut s.format.square_in, t("Длинный список IN (…) — квадратом: по нескольку значений в строке, ровными столбцами", "A long IN (…) list as a square: several values a line, in even columns"))
+                    .on_hover_text(t("Выключено: по значению на строку. Столбцов примерно столько же, сколько строк, но не шире ширины строки", "Off: a value per line. About as many columns as rows, no wider than the line width"));
                 ui.horizontal(|ui| {
                     ui.label(t("Отступ уровня", "Indent per level"));
                     ui.add(egui::Slider::new(&mut s.format.indent, 1..=8).suffix(t(" пр.", " sp.")));
@@ -1638,10 +1681,6 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                         .on_hover_text(t("Выключено: строка остаётся как была, меняется только регистр ключевых слов в ней", "Off: the string stays as it was, only its keywords' case changes"));
                 });
                 ui.label(RichText::new(t("Сами PL/SQL-блоки и тела в $$ не перекладываются, но запросы в строках внутри них (EXECUTE IMMEDIATE, EXECUTE, format()) раскладываются: склейка через || — по куску на строку, кусок запроса — только регистр.", "PL/SQL blocks and $$ bodies keep their layout, but statements in strings inside them (EXECUTE IMMEDIATE, EXECUTE, format()) are laid out: a || chain gets a piece per line, a piece of a statement only its case.")).weak().small());
-                ui.separator();
-                ui.label(RichText::new(t("Пример", "Preview")).strong());
-                let f = crate::sql::fmt::format(SAMPLE, Dialect::Postgres, s.format);
-                ui.add(egui::Label::new(RichText::new(f).monospace()).wrap_mode(egui::TextWrapMode::Extend));
             }
             _ => {
                 let dark = ui.visuals().dark_mode;
@@ -1656,18 +1695,14 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                 if ui.button(t("Вернуть по умолчанию", "Reset to defaults")).clicked() {
                     *p = if dark { Palette::dark() } else { Palette::light() };
                 }
-                ui.separator();
-                let sample = crate::sql::fmt::format(SAMPLE, Dialect::Postgres, s.format) + "\n\ndo $$ begin\n  execute 'delete from ' || quote_ident(t) || ' where note = ''x''';\nend $$;\n\n-- @set shards = 1..3\n-- @for i in shards -- each shard\n    -- @if i > 1\n        insert into events_&i select * from events_0 where day = :day;\n    -- @end if\n-- @end for\nselect (1 + 2";
-                let issues = crate::sql::check::check(&sample, Dialect::Postgres, None);
-                let snapshot = s.clone();
-                let cx = crate::editor::Ctx { dialect: Dialect::Postgres, settings: &snapshot, dark, issues: &issues, server_err: None, rels: &[], lent: &[], routines: &[], db: crate::sql::complete::NO_DB, rows: 30, read_only: false, outer_wheel: false, under: None };
-                let mono_bold = ui.ctx().fonts(|f| f.families().iter().any(|fam| *fam == egui::FontFamily::Name("mono-bold".into())));
-                let job = crate::editor::layout(&sample, &cx, None, snapshot.font_size, mono_bold);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
-                });
             }
         }});
+        });
+        if matches!(page, 3 | 4) {
+            ui.separator();
+            ui.vertical(|ui| code_sample(ui, s, page == 4));
+        }
+        });
         });
     });
         });
