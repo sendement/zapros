@@ -695,6 +695,8 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 | Ctrl+/ · Ctrl+D | comment lines · duplicate line |
 | Alt+Shift+A · Ctrl+Shift+/ | block comment `/* */` round the pick (or the line); the `/* */` inside escaped (`/\*`, `*\/`, one more `\` each time), so they don't end it; inside a block comment: taken off, the inner ones as they were. A stray `*/` an inner comment left is marked |
 | Alt+Shift+↑ · Alt+Shift+↓ | move lines up · down |
+| Alt+Shift+→ · Alt+Shift+← | grow the pick by meaning (word, name, call, list item, condition, clause, query, statement) · back by the same steps |
+| Ctrl+. | quick actions on the query: `*` into columns, GROUP BY completed, a JOIN's condition, names for expressions, a subquery or the query into a CTE |
 | Ctrl+B | side panel |
 | Ctrl+T · Ctrl+W · Ctrl+Tab | new · close · next tab |
 | Ctrl+S | save to file |
