@@ -717,6 +717,62 @@ impl Session for My {
         Ok(super::About { view, cols, comment: if view { String::new() } else { r[3].clone() }, rows: r[1].parse().ok(), exact: false, bytes: r[2].parse().ok(), parts: r[4].parse().unwrap_or(0), when: String::new() })
     }
 
+    fn edit_target(&mut self, schema: Option<&str>, table: &str) -> Res<crate::edit::Target> {
+        use crate::i18n::t;
+        let db = match schema {
+            Some(s) => s.to_string(),
+            None => self.one("SELECT DATABASE()", &[])?,
+        };
+        let Some(r) = self.rows("SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema = ? AND table_name = ? ORDER BY BINARY table_name = ? DESC LIMIT 1", &[&db, table, table])?.into_iter().next() else {
+            return Err(Failure::new(format!("{}: {table}", t("Таблица не найдена (временные здесь не меняются)", "The table isn't found (temporary ones aren't changed here)"))));
+        };
+        if !r[2].contains("BASE TABLE") && !r[2].contains("SYSTEM VERSIONED") {
+            return Err(Failure::new(format!("{table} — {}", t("не таблица (представление), её строки здесь не меняются", "isn't a table (a view): its rows aren't changed here"))));
+        }
+        // (A session told to only read, or a replica.)
+        let ro = self.one("SELECT @@SESSION.transaction_read_only", &[]).or_else(|_| self.one("SELECT @@SESSION.tx_read_only", &[])).unwrap_or_default();
+        if ro == "1" || self.one("SELECT @@GLOBAL.read_only", &[]).is_ok_and(|v| !matches!(v.as_str(), "0" | "OFF" | "")) {
+            return Err(Failure::new(t("Сервер или сессия только для чтения — изменений не примет", "The server or the session is read-only: it takes no changes")));
+        }
+        let (db, name) = (r[0].clone(), r[1].clone());
+        let cols = self
+            .rows("SELECT column_name, column_type, is_nullable, column_default IS NOT NULL, extra, privileges FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position", &[&db, &name])?
+            .into_iter()
+            .map(|c| {
+                let extra = c[4].to_lowercase();
+                let free = !(extra.contains("virtual") || extra.contains("stored") || extra.contains("persistent") || extra.contains("generated always"));
+                let auto = extra.contains("auto_increment");
+                let may = |p: &str| c[5].split(',').any(|x| x.trim().eq_ignore_ascii_case(p));
+                crate::edit::TCol { name: c[0].clone(), ty: c[1].clone(), nullable: c[2] == "YES", default: c[3] == "1" || extra.contains("default_generated") || !free, auto, ins: free && may("insert"), upd: free && may("update") }
+            })
+            .collect::<Vec<_>>();
+        let mut keys: Vec<(String, Vec<String>, bool)> = Vec::new();
+        for k in self.rows("SELECT index_name, coalesce(column_name, ''), nullable, coalesce(sub_part, '') FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? AND non_unique = 0 ORDER BY index_name <> 'PRIMARY', index_name, seq_in_index", &[&db, &name])? {
+            if keys.last().is_none_or(|x| x.0 != k[0]) {
+                keys.push((k[0].clone(), Vec::new(), true));
+            }
+            let x = keys.last_mut().unwrap();
+            x.2 &= !k[1].is_empty() && k[2] != "YES" && k[3].is_empty();
+            x.1.push(k[1].clone());
+        }
+        let key = keys.into_iter().find(|k| k.2).map(|k| k.1).unwrap_or_default();
+        // DELETE: for the user over everything, the database or the table
+        // (with a role on it may come from there: the server tells).
+        let who = "CONCAT('''', REPLACE(CURRENT_USER(), '@', '''@'''), '''')";
+        let delete = self
+            .one(
+                &format!(
+                    "SELECT (SELECT count(*) FROM information_schema.user_privileges WHERE grantee = {who} AND privilege_type = 'DELETE')
+                          + (SELECT count(*) FROM information_schema.schema_privileges WHERE grantee = {who} AND privilege_type = 'DELETE' AND ? LIKE table_schema)
+                          + (SELECT count(*) FROM information_schema.table_privileges WHERE grantee = {who} AND privilege_type = 'DELETE' AND table_schema = ? AND table_name = ?)"
+                ),
+                &[&db, &db, &name],
+            )
+            .map_or(true, |n| n != "0")
+            || self.one("SELECT CURRENT_ROLE()", &[]).is_ok_and(|r| !r.is_empty() && r != "NONE");
+        Ok(crate::edit::Target { schema: db, table: name, key, insert: cols.iter().any(|c| c.ins), update: cols.iter().any(|c| c.upd), delete, cols })
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         let rows = self.rows(
             &format!(

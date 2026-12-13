@@ -1298,6 +1298,8 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 Some(s) => (s.auto, s.pending),
                 None => (app.spec(c).is_none_or(|s| s.auto_commit), false),
             };
+            // (A table's changes waiting are for the commit too.)
+            let pending = pending || app.drafts_of(&crate::nav::results_key(app)) > 0;
             // (A cell in a session of its own: the buttons say whose.)
             let whose = if sid == app.tab_seat(&tab, c) { String::new() } else { format!("\n{}: {}", t("Сессия блока", "The cell's session"), app.seat_name(&sid)) };
             let idle = app.live.contains_key(c) && !app.seat_busy(c, &sid);
@@ -1419,7 +1421,9 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().copy_text(s);
             app.toast(t("Скопировано", "Copied"));
         }
-        if let Some((c, sid, commit)) = do_finish {
+        if let Some((c, sid, commit)) = do_finish
+            && !app.finish_drafts(commit)
+        {
             app.finish_seat(&c, &sid, commit);
         }
         if do_notebook {
@@ -1471,7 +1475,7 @@ pub fn status(app: &mut App, ui: &mut egui::Ui) {
             let keys: Option<&str> = match app.area {
                 crate::nav::Area::Editor => None,
                 crate::nav::Area::Tree => Some(t("⌨ дерево: ↑ ↓ ← → · Enter — открыть · Ctrl+Enter — рядом · Shift+F10 — меню · буквы — поиск · Esc — к коду", "⌨ tree: ↑ ↓ ← → · Enter: open · Ctrl+Enter: beside · Shift+F10: menu · letters: search · Esc: to the code")),
-                crate::nav::Area::Results => Some(t("⌨ результаты: стрелки, Home/End, PgUp/PgDn · Alt+← → — наборы · Ctrl+C · Shift+F10 — меню · Esc — к коду", "⌨ results: arrows, Home/End, PgUp/PgDn · Alt+← →: sets · Ctrl+C · Shift+F10: menu · Esc: to the code")),
+                crate::nav::Area::Results => Some(t("⌨ результаты: стрелки (Shift — выделять), F2 — править · Alt+← → — наборы · Ctrl+C · Shift+F10 — меню · Esc — к коду", "⌨ results: arrows (Shift: pick), F2: edit · Alt+← →: sets · Ctrl+C · Shift+F10: menu · Esc: to the code")),
                 crate::nav::Area::Outline => Some(t("⌨ структура: ↑ ↓ · Enter — перейти · Esc — к коду", "⌨ structure: ↑ ↓ · Enter: go · Esc: to the code")),
             };
             if let Some(k) = keys {
@@ -1653,7 +1657,9 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             w.active.fg_stroke = Stroke::NONE;
         }
         let inner = own.clone();
-        let r = egui::Panel::bottom("results").frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 4, bottom: 0 })).show_separator_line(false).resizable(!app.results_max).default_size(h).size_range(60.0_f32.min(most)..=if app.results_max { (full - 60.0).max(61.0) } else { most }).show(ui, |ui| {
+        // (At full height it's a panel of its own: the usual one keeps the
+        // height it had.)
+        let r = egui::Panel::bottom(if app.results_max { "results-max" } else { "results" }).frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 4, bottom: 0 })).show_separator_line(false).resizable(!app.results_max).default_size(h).size_range(if app.results_max { (full - 60.0).max(61.0) } else { 60.0_f32.min(most) }..=if app.results_max { (full - 60.0).max(61.0) } else { most }).show(ui, |ui| {
             ui.set_style(inner);
             crate::results::panel(app, ui)
         });

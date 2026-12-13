@@ -12,6 +12,8 @@ use crate::app::{App, ConnState, Node};
 use crate::config::{self, Connections, Session, Tab, Workspace};
 use crate::db::{Kind, Spec, Tls};
 
+use crate::edit_ui::Act;
+
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("zapros-ui-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -95,7 +97,7 @@ fn settle(h: &mut Harness<'static, App>) {
     for _ in 0..1500 {
         h.step();
         let st = h.state();
-        let busy = st.rt.values().any(|r| r.run.is_some() || r.check_due.is_some()) || st.live.values().any(|l| l.state == ConnState::Connecting || l.rels_loading) || st.tree.values().any(|n| matches!(n, Node::Loading)) || !st.tree_refreshing.is_empty();
+        let busy = st.rt.values().any(|r| r.run.is_some() || r.check_due.is_some()) || st.live.values().any(|l| l.state == ConnState::Connecting || l.rels_loading) || st.rt.values().any(|r| r.results.iter().any(|v| v.edit.as_ref().is_some_and(|e| e.fit.is_none() || e.sent.is_some()))) || st.tree.values().any(|n| matches!(n, Node::Loading)) || !st.tree_refreshing.is_empty();
         quiet = if busy { 0 } else { quiet + 1 };
         if quiet >= 10 {
             return;
@@ -7210,4 +7212,267 @@ fn lines_stay_under_cell_header() {
     // Past the cell: gone.
     wheel(&mut h, -600.0);
     assert!(on(&h).is_empty());
+}
+
+/// A cell's middle (the line above the table may show its value too: the
+/// cell comes after).
+fn cell_at(h: &Harness<'static, App>, value: &str) -> egui::Pos2 {
+    h.get_all_by_label(value).last().unwrap_or_else(|| panic!("no «{value}»")).rect().center()
+}
+
+fn click_with(h: &mut Harness<'static, App>, p: egui::Pos2, modifiers: egui::Modifiers) {
+    h.input_mut().events.push(egui::Event::ModifiersChanged(modifiers));
+    h.input_mut().events.push(egui::Event::PointerMoved(p));
+    h.step();
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers });
+        h.step();
+    }
+    h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    // (Two clicks in a row aren't a double one.)
+    std::thread::sleep(Duration::from_millis(1));
+    for _ in 0..30 {
+        h.step();
+    }
+}
+
+fn paste_text(h: &mut Harness<'static, App>, s: &str) {
+    h.input_mut().events.push(egui::Event::Paste(s.into()));
+    h.step();
+    h.step();
+}
+
+/// What the last frames put on the clipboard.
+fn copied(h: &mut Harness<'static, App>) -> String {
+    h.input_mut().events.push(egui::Event::Copy);
+    h.step();
+    h.output().platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(s) = c { Some(s.clone()) } else { None }).expect("copied")
+}
+
+#[test]
+fn result_rows_changed() {
+    for (round, scale) in [1.0f32, 1.25].into_iter().enumerate() {
+        let script = "select * from customers where id < 12 order by id;\n\nselect name, count(*) n from customers group by name;\n";
+        let (mut h, _g) = harness_at("edit-rows", script, false, scale);
+        let id = h.state().tab().id.clone();
+        focus_editor(&mut h, 3);
+        key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+        settle(&mut h);
+        let v = |h: &Harness<'static, App>| -> *const crate::app::ResultView { &h.state().rt[&id].results[0] };
+        macro_rules! v {
+            () => {
+                unsafe { &*v(&h) }
+            };
+        }
+        macro_rules! e {
+            () => {
+                v!().edit.as_ref().expect("its lock's off")
+            };
+        }
+        h.state_mut().results_max = true;
+        for _ in 0..5 {
+            h.step();
+        }
+        // Several cells: Ctrl adds, Shift takes all between.
+        let (a, b) = (cell_at(&h, "Customer 2"), cell_at(&h, "c5@example.com"));
+        click_with(&mut h, a, egui::Modifiers::NONE);
+        click_with(&mut h, b, egui::Modifiers::COMMAND);
+        assert_eq!(v!().cells.iter().copied().collect::<Vec<_>>(), vec![(1, 1), (4, 2)]);
+        assert_eq!(copied(&mut h), "Customer 2\t\n\tc5@example.com");
+        click_with(&mut h, a, egui::Modifiers::NONE);
+        click_with(&mut h, b, egui::Modifiers::SHIFT);
+        assert_eq!(v!().cells.len(), 8);
+        shot(&mut h, &format!("edit-cells-{round}"));
+        assert_eq!(copied(&mut h).lines().next(), Some("Customer 2\tc2@example.com"));
+        h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        key(&mut h, egui::Key::ArrowDown, egui::Modifiers::SHIFT);
+        h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.step();
+        assert_eq!(v!().cells.len(), 10, "Shift and an arrow go on with the run");
+        click_with(&mut h, a, egui::Modifiers::NONE);
+        assert!(v!().cells.is_empty() && v!().sel == Some((1, 1)));
+        // Locked: typing changes nothing; nothing to undo either.
+        type_text(&mut h, "x");
+        assert!(v!().edit.is_none());
+        h.state_mut().edit_act(&id, 0, Act::Lock);
+        settle(&mut h);
+        assert!(e!().open(), "{:?}", h.state().toast);
+        // Typed over a cell, Enter: taken, one down.
+        click_with(&mut h, a, egui::Modifiers::NONE);
+        type_text(&mut h, "Новое имя");
+        key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(e!().drafts.cells.get(&(1, 1)), Some(&Some("Новое имя".into())));
+        assert_eq!(v!().sel, Some((2, 1)));
+        // Escape drops what's typed (and leaves the table the keys).
+        type_text(&mut h, "no");
+        key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(e!().drafts.cells.len(), 1);
+        assert!(h.state().area == crate::nav::Area::Results && e!().typing.is_none());
+        // Delete: NULL where the column takes it; undone.
+        let mail = cell_at(&h, "c3@example.com");
+        click_with(&mut h, mail, egui::Modifiers::NONE);
+        key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(e!().drafts.cells.get(&(2, 2)), Some(&None));
+        key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(e!().drafts.cells.len(), 1);
+        key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+        // A row's end, by the button.
+        let gone = cell_at(&h, "Customer 7");
+        click_with(&mut h, gone, egui::Modifiers::NONE);
+        h.state_mut().edit_act(&id, 0, Act::Delete);
+        h.step();
+        assert!(e!().drafts.gone.contains(&6));
+        // A whole row copied, pasted into a new one: its id makes itself.
+        {
+            let v = &mut h.state_mut().rt.get_mut(&id).unwrap().results[0];
+            v.rows_picked = [3].into();
+        }
+        let row = copied(&mut h);
+        assert_eq!(row, "4\tCustomer 4\tc4@example.com\t1");
+        key(&mut h, egui::Key::Insert, egui::Modifiers::NONE);
+        h.step();
+        assert_eq!(e!().at_new, Some((0, 1)));
+        paste_text(&mut h, &row);
+        use crate::edit::New;
+        assert_eq!(e!().drafts.new[0], vec![New::Unset, New::Text("Customer 4".into()), New::Text("c4@example.com".into()), New::Text("1".into())]);
+        // A second one typed by hand, cell after cell.
+        key(&mut h, egui::Key::Insert, egui::Modifiers::NONE);
+        h.step();
+        type_text(&mut h, "Вторая");
+        key(&mut h, egui::Key::Tab, egui::Modifiers::NONE);
+        type_text(&mut h, "b@x");
+        key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(e!().drafts.new[1][1..3], [New::Text("Вторая".into()), New::Text("b@x".into())]);
+        // Totals: a row of the table's own.
+        crate::results::set_total(&mut h.state_mut().rt.get_mut(&id).unwrap().results[0], 0, crate::results::Agg::Sum);
+        for _ in 0..3 {
+            h.step();
+        }
+        shot(&mut h, &format!("edit-rows-{round}"));
+        // Nothing's written yet.
+        let path = h.state().live["lite"].spec.database.clone();
+        let one = |q: &str| -> i64 { rusqlite::Connection::open(&path).unwrap().query_row(q, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("select count(*) from customers where name like 'Customer%'"), 300);
+        rusqlite::Connection::open(&path).unwrap().execute("delete from orders where customer_id = 7", []).unwrap();
+        // Running again would lose them: asked.
+        let ctx = h.ctx.clone();
+        h.state_mut().run(&ctx, false, false);
+        h.step();
+        h.step();
+        assert_eq!(h.state().edit_ask.len(), 1);
+        shot(&mut h, &format!("edit-ask-{round}"));
+        key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(h.state().edit_ask.is_empty() && e!().drafts.count() == 5, "{:?}", e!().drafts);
+        // The window's own Commit writes them, all together.
+        h.state_mut().commit_current(true);
+        settle(&mut h);
+        assert!(e!().error.is_none(), "{:?}", e!().error);
+        assert_eq!(e!().drafts.count(), 0);
+        assert_eq!(one("select count(*) from customers"), 301);
+        assert_eq!(one("select count(*) from customers where name = 'Новое имя' and id = 2"), 1);
+        assert_eq!(one("select count(*) from customers where email is null and id = 3"), 1);
+        assert_eq!(one("select count(*) from customers where id = 7"), 0);
+        // Shown as they're in the database now (the new ids too).
+        assert_eq!(v!().table.rows.len(), 12);
+        assert_eq!(v!().table.rows[10][0].as_deref(), Some("301"));
+        assert_eq!(v!().table.rows[11], vec![Some("302".into()), Some("Вторая".into()), Some("b@x".into()), Some("1".into())], "the default's shown");
+        shot(&mut h, &format!("edit-done-{round}"));
+        // What the database won't take: none of it stays, the changes do.
+        let name = cell_at(&h, "Customer 5");
+        click_with(&mut h, name, egui::Modifiers::NONE);
+        type_text(&mut h, "пять");
+        key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        let eid = h.get_all_by_label("Customer 6").last().unwrap().rect().left_center() - egui::vec2(20.0, 0.0);
+        click_with(&mut h, eid, egui::Modifiers::NONE);
+        assert_eq!(v!().sel.map(|s| s.1), Some(0));
+        type_text(&mut h, "1");
+        key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        h.state_mut().edit_act(&id, 0, Act::Commit);
+        settle(&mut h);
+        assert!(e!().error.is_some() && e!().drafts.cells.len() == 2);
+        assert_eq!(one("select count(*) from customers where name = 'пять'"), 0);
+        shot(&mut h, &format!("edit-failed-{round}"));
+        // The lock put back asks; then it's shut.
+        h.state_mut().edit_act(&id, 0, Act::Lock);
+        assert_eq!(h.state().edit_ask.len(), 1);
+        h.state_mut().edit_ask.clear();
+        h.state_mut().edit_act(&id, 0, Act::Discard);
+        h.state_mut().edit_act(&id, 0, Act::Lock);
+        assert!(v!().edit.is_none());
+        // Gathered rows can't be changed: told at once.
+        h.state_mut().results_max = false;
+        h.step();
+        focus_editor(&mut h, script.find("count").unwrap());
+        key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+        settle(&mut h);
+        h.state_mut().edit_act(&id, 0, Act::Lock);
+        assert!(v!().edit.is_none());
+        assert!(h.state().toast.as_ref().unwrap().0.contains("GROUP BY"));
+    }
+}
+
+#[test]
+fn notebook_rows_changed() {
+    let (mut h, _g) = harness_at("edit-notebook", "", false, 1.25);
+    h.state_mut().settings.theme = crate::config::ThemePref::Light;
+    h.state_mut().toggle_notebook();
+    let tab = h.state().tab().id.clone();
+    let cell = {
+        let nb = h.state_mut().tab_mut().notebook.as_mut().unwrap();
+        // (Wider than the room: the new rows scroll along.)
+        nb.cells[0].text = "select id, customer_id, total, note, total * 2 as twice, note || ' and a longer text made of it' as long_one, customer_id as again, note as note2, total as total2, id as id2, 'x' as one, 'y' as two, 'z' as three from orders where id <= 40".into();
+        nb.cells[0].id.clone()
+    };
+    let ctx = h.ctx.clone();
+    h.state_mut().run_cells(&ctx, Some(cell.clone()));
+    settle(&mut h);
+    let key_ = App::cell_key(&tab, &cell);
+    h.state_mut().edit_act(&key_, 0, Act::Lock);
+    settle(&mut h);
+    {
+        let v = &mut h.state_mut().rt.get_mut(&key_).unwrap().results[0];
+        let e = v.edit.as_ref().expect("its lock's off");
+        assert!(e.can(2, false) && !e.can(4, false) && !e.can(5, false), "expressions aren't changed");
+        crate::results::set_total(v, 2, crate::results::Agg::Avg);
+        crate::results::set_total(v, 0, crate::results::Agg::Count);
+    }
+    // Its focus goes to the cell whose table's worked in.
+    h.state_mut().rt.get_mut(&tab).unwrap().cell_focus = None;
+    let p = cell_at(&h, "gift");
+    click_at(&mut h, p, egui::PointerButton::Primary);
+    h.step();
+    assert_eq!(h.state().rt[&tab].cell_focus.as_deref(), Some(cell.as_str()));
+    for k in 0..7 {
+        key(&mut h, egui::Key::Insert, egui::Modifiers::NONE);
+        h.step();
+        type_text(&mut h, &format!("{}", k + 1));
+        key(&mut h, egui::Key::Tab, egui::Modifiers::NONE);
+        type_text(&mut h, if k == 6 { "oops" } else { "10,5" });
+        key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    }
+    for _ in 0..5 {
+        h.step();
+    }
+    shot(&mut h, "edit-notebook");
+    let e = |h: &Harness<'static, App>| h.state().rt[&key_].results[0].edit.as_ref().unwrap().drafts.clone();
+    assert_eq!(e(&h).new.len(), 7);
+    // The tab can't be shut over them unasked.
+    h.state_mut().ask_close_tabs(0, vec![tab.clone()]);
+    assert_eq!(h.state().edit_ask.len(), 1);
+    h.state_mut().edit_ask.clear();
+    // Past the right edge with Tab: the column comes into sight.
+    for _ in 0..12 {
+        key(&mut h, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    }
+    for _ in 0..40 {
+        h.step();
+    }
+    shot(&mut h, "edit-notebook-right");
+    h.state_mut().commit_current(true);
+    settle(&mut h);
+    assert_eq!(e(&h).count(), 0, "{:?}", h.state().toast);
+    let path = h.state().live["lite"].spec.database.clone();
+    let n: i64 = rusqlite::Connection::open(&path).unwrap().query_row("select count(*) from orders where id > 3000 and total = 10.5", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 6);
+    assert_eq!(h.state().rt[&key_].results[0].table.rows.len(), 47);
 }

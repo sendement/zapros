@@ -184,7 +184,7 @@ impl App {
     }
 
     /// A result there holds a cursor open (more rows to come).
-    fn seat_cursor(&self, conn: &str, sid: &str) -> bool {
+    pub fn seat_cursor(&self, conn: &str, sid: &str) -> bool {
         self.rt.values().flat_map(|r| r.results.iter()).any(|v| v.cursor.as_ref().is_some_and(|(run, c)| c == conn && self.run_seats.get(run).map(String::as_str) == Some(sid)))
     }
 

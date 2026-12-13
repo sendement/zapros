@@ -642,6 +642,63 @@ impl Session for Pg {
         Ok(super::About { view, cols, comment: r[4].clone(), rows: r[1].parse().ok().filter(|_| !view), exact: false, bytes: r[2].parse().ok(), parts: if r[0] == "p" { r[3].parse().unwrap_or(0) } else { 0 }, when: r[5].clone() })
     }
 
+    fn edit_target(&mut self, schema: Option<&str>, table: &str) -> Res<crate::edit::Target> {
+        use crate::i18n::t;
+        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let rel = schema.map_or_else(|| q(table), |s| format!("{}.{}", q(s), q(table)));
+        let Some(r) = self
+            .rows(
+                "select c.oid::text, n.nspname::text, c.relname::text, c.relkind::text, has_table_privilege(c.oid, 'DELETE')::text, current_setting('transaction_read_only')::text
+                   from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid = to_regclass($1::text)::oid",
+                &[&rel],
+            )?
+            .into_iter()
+            .next()
+        else {
+            return Err(Failure::new(format!("{}: {table}", t("Таблица не найдена", "The table isn't found"))));
+        };
+        if r[5] == "on" {
+            return Err(Failure::new(t("Сессия только для чтения — сервер не примет изменений", "The session is read-only: the server takes no changes")));
+        }
+        if !matches!(r[3].as_str(), "r" | "p" | "f") {
+            return Err(Failure::new(format!("{table} — {}", t("не таблица (представление), её строки здесь не меняются", "isn't a table (a view): its rows aren't changed here"))));
+        }
+        let system = r[1] == "pg_catalog" || r[1] == "information_schema";
+        let cols = self
+            .rows(
+                "select a.attname::text, format_type(a.atttypid, a.atttypmod), (not a.attnotnull)::text, (d.oid is not null)::text,
+                        (a.attidentity <> '' or coalesce(pg_get_expr(d.adbin, d.adrelid), '') like 'nextval(%')::text,
+                        (a.attgenerated = '' and a.attidentity <> 'a')::text,
+                        has_column_privilege(a.attrelid, a.attnum, 'INSERT')::text, has_column_privilege(a.attrelid, a.attnum, 'UPDATE')::text
+                   from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+                  where a.attrelid = $1::text::oid and a.attnum > 0 and not a.attisdropped order by a.attnum",
+                &[&r[0]],
+            )?
+            .into_iter()
+            .map(|c| {
+                let on = |k: usize| c[k] == "true";
+                crate::edit::TCol { name: c[0].clone(), ty: c[1].clone(), nullable: on(2), default: on(3) || !on(5), auto: on(4) || !on(5), ins: on(5) && on(6) && !system, upd: on(5) && on(7) && !system }
+            })
+            .collect::<Vec<_>>();
+        // The primary key, else a unique index over columns never NULL.
+        let key = self
+            .rows(
+                "select a.attname::text from pg_index i cross join lateral unnest(i.indkey::int2[]) with ordinality k(n, ord)
+                   join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.n
+                  where k.ord <= i.indnkeyatts and i.indexrelid = (
+                        select x.indexrelid from pg_index x
+                         where x.indrelid = $1::text::oid and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null
+                           and not exists (select 1 from unnest(x.indkey::int2[]) u(n) join pg_attribute b on b.attrelid = x.indrelid and b.attnum = u.n where not b.attnotnull)
+                         order by x.indisprimary desc, x.indnatts limit 1)
+                  order by k.ord",
+                &[&r[0]],
+            )?
+            .into_iter()
+            .map(|k| k[0].clone())
+            .collect();
+        Ok(crate::edit::Target { schema: r[1].clone(), table: r[2].clone(), key, insert: cols.iter().any(|c| c.ins), update: cols.iter().any(|c| c.upd), delete: r[4] == "true" && !system, cols })
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         let rows = self.rows(
             "select case c.contype when 'p' then 'p' else 'f' end, n.nspname::text, t.relname::text, c.conname::text, a.attname::text,

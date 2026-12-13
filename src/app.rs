@@ -133,6 +133,17 @@ pub struct ResultView {
     /// Rows changed since the totals were worked out.
     pub totals_stale: bool,
     pub sel: Option<(usize, usize)>,
+    /// Several cells picked (Ctrl, Shift, a drag), the focused one among
+    /// them; one alone: empty.
+    pub cells: std::collections::BTreeSet<(usize, usize)>,
+    /// Where a Shift's run of cells starts.
+    pub anchor: Option<(usize, usize)>,
+    /// The focused cell to be scrolled to.
+    pub reveal: bool,
+    /// The connection and session it came from (a saved output: none).
+    pub from: Option<(String, String)>,
+    /// Its lock's off (or being taken off): the changes made so far.
+    pub edit: Option<Box<crate::edit::Edit>>,
     pub filter: String,
     /// Its cursor's still open on the server: (run, connection).
     pub cursor: Option<(u64, String)>,
@@ -362,6 +373,9 @@ pub struct App {
     pub confirm: Option<Confirm>,
     /// Uncommitted changes on these connections: commit or roll back, then…
     pub tx_ask: Option<(Vec<(String, String)>, TxThen)>,
+    /// A table's changes about to be lost: what's asked, the last first.
+    pub edit_ask: Vec<crate::edit_ui::Then>,
+    pub next_edit: u64,
     /// Closing once the commits asked for are done (since when).
     pub quitting: Option<Instant>,
     /// Closing asked for with queries running.
@@ -526,6 +540,8 @@ impl App {
             ask: None,
             confirm: None,
             tx_ask: None,
+            edit_ask: Vec::new(),
+            next_edit: 0,
             quitting: None,
             quit_ask: None,
             outline_filter: String::new(),
@@ -745,6 +761,10 @@ impl App {
     /// Commit / Roll back for the current tab's (cell's) session (by hand
     /// only).
     pub fn commit_current(&mut self, commit: bool) {
+        // (A table's changes waiting: the commit writes them too.)
+        if self.finish_drafts(commit) {
+            return;
+        }
         let Some((c, sid)) = self.current_seat() else { return };
         let Some(l) = self.live.get(&c) else { return };
         match l.seats.get(&sid) {
@@ -1100,6 +1120,10 @@ impl App {
     /// Tabs closed by the user: asked first when a dashboard takes its
     /// query from one of them.
     pub fn ask_close_tabs(&mut self, wi: usize, ids: Vec<String>) {
+        if ids.iter().any(|id| self.drafts_in_tab(id) > 0) {
+            self.edit_ask.push(crate::edit_ui::Then::Close { wi, ids });
+            return;
+        }
         if ids.iter().any(|id| self.dashes.uses.contains_key(id)) {
             self.close_ask = Some(crate::dash_ui::CloseAsk::Tabs { wi, ids });
         } else {
@@ -1611,6 +1635,10 @@ impl App {
     }
 
     pub fn dispatch_script_now(&mut self, ctx: &egui::Context, key: String, prog: crate::script::Program, scope: Option<String>, conn: &str) {
+        if self.drafts_of(&key) > 0 {
+            self.edit_ask.push(crate::edit_ui::Then::Script { key, prog: Box::new(prog), scope, conn: conn.to_string() });
+            return;
+        }
         if !self.ensure_live(ctx, conn, None) {
             return;
         }
@@ -1646,6 +1674,10 @@ impl App {
     }
 
     pub fn dispatch_now(&mut self, ctx: &egui::Context, tab_id: String, stmts: Vec<Stmt>, conn: &str) {
+        if self.drafts_of(&tab_id) > 0 {
+            self.edit_ask.push(crate::edit_ui::Then::Run { tab: tab_id, stmts, conn: conn.to_string() });
+            return;
+        }
         if !self.ensure_live(ctx, conn, Some((tab_id.clone(), stmts.clone()))) {
             return;
         }
@@ -1961,6 +1993,8 @@ impl App {
                         s.pending = pending;
                     }
                 }
+                What::EditTarget { id, target } => self.took_target(id, target),
+                What::Edited { id, result } => self.edited(id, result),
                 What::TxDone { op, result } => {
                     let mut name = l.spec.title();
                     if named {
@@ -2015,7 +2049,9 @@ impl App {
                         let rt = self.rt.entry(tab.clone()).or_default();
                         rt.log.push(LogLine { err: None, when: now(), kind: LogKind::Ok, text: format!("{} {} ({}) · {}", table.rows.len(), t("строк", "rows"), t("есть ещё — догружаются по запросу", "more to load on demand"), fmt_took(took)), at: Some(at) });
                         rt.ed.ran.ended(run, How::Rows(table.rows.len(), true), took, now());
-                        let mut v = ResultView::new(sql, table, took, Some((run, conn)));
+                        let seat = self.run_seats.get(&run).cloned().unwrap_or_default();
+                        let mut v = ResultView::new(sql, table, took, Some((run, conn.clone())));
+                        v.from = Some((conn, seat));
                         v.arrange(&rt.col_orders);
                         rt.results.push(v);
                         if rt.shown == Pane::Messages {
@@ -2084,6 +2120,7 @@ impl App {
                                 let more = if table.more { format!(" ({})", t("есть ещё", "more exist")) } else { String::new() };
                                 rt.log.push(LogLine { err: None, when: now(), kind: LogKind::Ok, text: format!("{} {}{more} · {ms}", table.rows.len(), t("строк", "rows")), at: Some(at) });
                                 let mut v = ResultView::new(sql, table, took, None);
+                                v.from = Some((ev.conn.clone(), self.run_seats.get(&run).cloned().unwrap_or_default()));
                                 v.arrange(&rt.col_orders);
                                 v.at = Some(at);
                                 // A loop's next pass: in place of the last one's.
@@ -2454,6 +2491,11 @@ impl App {
                 self.quit_ask = Some(QuitAsk::Ask);
                 return;
             }
+            if self.drafts_all() > 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.edit_ask.push(crate::edit_ui::Then::Quit);
+                return;
+            }
             let pending = self.all_pending();
             if !pending.is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2499,8 +2541,12 @@ impl App {
 
     /// The runs are over (or stopped): uncommitted changes asked about,
     /// else closed.
-    fn quit_after_runs(&mut self, ctx: &egui::Context) {
+    pub fn quit_after_runs(&mut self, ctx: &egui::Context) {
         self.quit_ask = None;
+        if self.drafts_all() > 0 {
+            self.edit_ask.push(crate::edit_ui::Then::Quit);
+            return;
+        }
         let pending = self.all_pending();
         if pending.is_empty() {
             self.close_now(ctx);

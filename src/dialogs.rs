@@ -38,6 +38,7 @@ pub fn all(app: &mut App, ctx: &egui::Context) {
     password(app, ctx);
     confirm(app, ctx);
     tx_ask(app, ctx);
+    crate::edit_ui::ask(app, ctx);
     quit_ask(app, ctx);
     settings(app, ctx);
     workspace(app, ctx);

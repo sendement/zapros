@@ -138,7 +138,7 @@ pub fn menu(r: &egui::Response, now: bool, add: impl FnOnce(&mut egui::Ui)) {
 
 /// A window or a question open over the rest.
 pub fn window_open(app: &App) -> bool {
-    app.settings_open || app.conn_edit.is_some() || app.export.is_some() || app.star.is_some() || app.ws_edit.is_some() || app.about || app.import.is_some() || app.find.open || app.ask.is_some() || app.confirm.is_some() || app.tab_rename.is_some() || app.save_as.is_some() || app.project_input.is_some() || app.tx_ask.is_some()
+    app.settings_open || app.conn_edit.is_some() || app.export.is_some() || app.star.is_some() || app.ws_edit.is_some() || app.about || app.import.is_some() || app.find.open || app.ask.is_some() || app.confirm.is_some() || app.tab_rename.is_some() || app.save_as.is_some() || app.project_input.is_some() || app.tx_ask.is_some() || !app.edit_ask.is_empty()
 }
 
 /// Esc for a window: pressed, with no menu open over it (that goes first).
@@ -309,7 +309,16 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
             if menu {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("results-menu"), true));
             }
-            if !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            // (Tab goes over the cells: egui would give the keys to the
+            // window's first button.)
+            ctx.memory_mut(|m| {
+                if m.focused().is_none() {
+                    m.move_focus(egui::FocusDirection::None);
+                }
+            });
+            // (A cell being typed in: Esc drops what's typed.)
+            let typing = app.rt.get(&results_key(app)).is_some_and(|r| r.results.iter().any(|v| v.edit.as_ref().is_some_and(|e| e.typing.is_some())));
+            if !typing && !egui::Popup::is_any_open(ctx) && ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 focus_editor(app);
             }
         }

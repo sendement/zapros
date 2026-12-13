@@ -11,6 +11,8 @@ use super::*;
 pub struct Ora {
     conn: Arc<Connection>,
     meta_ready: bool,
+    /// The row the last INSERT made.
+    rowid: Option<String>,
     /// Commit after each statement (ODPI's own autocommit stays off: the
     /// connection is shared with the canceller and can't be changed).
     auto: bool,
@@ -183,7 +185,7 @@ impl Ora {
         if spec.read_only {
             conn.execute("SET TRANSACTION READ ONLY", &[]).ok();
         }
-        Ok(Self { conn: Arc::new(conn), meta_ready: false, auto: true })
+        Ok(Self { conn: Arc::new(conn), meta_ready: false, rowid: None, auto: true })
     }
 
     fn rows(&self, sql: &str, params: &[&dyn oracle::sql_type::ToSql]) -> Res<Vec<Vec<String>>> {
@@ -231,6 +233,7 @@ impl Ora {
                 StatementType::Insert | StatementType::Update | StatementType::Delete | StatementType::Merge => st.row_count().ok(),
                 _ => None,
             };
+            self.rowid = if st.statement_type() == StatementType::Insert { st.last_row_id().ok().flatten() } else { None };
             Ok(Outcome::Done(n))
         };
         self.output(notes);
@@ -683,6 +686,84 @@ impl Session for Ora {
             }
         }
         Ok(a)
+    }
+
+    fn last_rowid(&mut self) -> Option<String> {
+        self.rowid.clone()
+    }
+
+    fn edit_target(&mut self, schema: Option<&str>, table: &str) -> Res<crate::edit::Target> {
+        use crate::i18n::t;
+        let role = self.rows("SELECT SYS_CONTEXT('USERENV', 'DATABASE_ROLE') FROM dual", &[]).ok().and_then(|r| r.into_iter().next()).map(|r| r[0].clone()).unwrap_or_default();
+        if role.contains("STANDBY") {
+            return Err(Failure::new(t("База только для чтения (резервная)", "The database is read-only (a standby)")));
+        }
+        let me = self.rows("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER FROM dual", &[])?.into_iter().next().unwrap_or_else(|| vec![String::new(); 2]);
+        let mut at = (schema.map_or(me[0].clone(), str::to_string), table.to_string());
+        let mut public = schema.is_none();
+        let mut kind = String::new();
+        // (A synonym may lead to another.)
+        for _ in 0..5 {
+            let kinds = self.rows("SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2 AND object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'SYNONYM') ORDER BY DECODE(object_type, 'MATERIALIZED VIEW', 0, 1)", &[&at.0, &at.1])?;
+            kind = kinds.first().map(|r| r[0].clone()).unwrap_or_default();
+            let owner = match kind.as_str() {
+                "SYNONYM" => at.0.clone(),
+                "" if public => "PUBLIC".to_string(),
+                _ => break,
+            };
+            public = false;
+            let Some(s) = self.rows("SELECT table_owner, table_name, db_link FROM all_synonyms WHERE owner = :1 AND synonym_name = :2", &[&owner, &at.1])?.into_iter().next() else { break };
+            if !s[2].is_empty() {
+                return Err(Failure::new(t("Таблица на другом сервере (DB link) — здесь её строки не меняются", "The table's on another server (a DB link): its rows aren't changed here")));
+            }
+            at = (s[0].clone(), s[1].clone());
+        }
+        match kind.as_str() {
+            "TABLE" => {}
+            "" | "SYNONYM" => return Err(Failure::new(format!("{}: {table}", t("Таблица не найдена", "The table isn't found")))),
+            _ => return Err(Failure::new(format!("{table} — {}", t("не таблица (представление), её строки здесь не меняются", "isn't a table (a view): its rows aren't changed here")))),
+        }
+        let (owner, name) = at;
+        // Rights: its owner's, ANY, granted to the user, a role or all.
+        let mine = owner == me[1];
+        let mut rights: Vec<String> = Vec::new();
+        let mut by_col: Vec<Vec<String>> = Vec::new();
+        if !mine {
+            let who = "(grantee IN (USER, 'PUBLIC') OR grantee IN (SELECT role FROM session_roles))";
+            rights.extend(self.rows(&format!("SELECT DISTINCT privilege FROM all_tab_privs WHERE table_schema = :1 AND table_name = :2 AND {who}"), &[&owner, &name])?.into_iter().map(|r| r[0].clone()));
+            rights.extend(self.rows("SELECT REPLACE(privilege, ' ANY TABLE') FROM session_privs WHERE privilege IN ('INSERT ANY TABLE', 'UPDATE ANY TABLE', 'DELETE ANY TABLE')", &[])?.into_iter().filter(|_| owner != "SYS").map(|r| r[0].clone()));
+            // (From 23 on: over a whole schema.)
+            rights.extend(self.rows("SELECT REPLACE(privilege, ' ANY TABLE') FROM session_schema_privs WHERE schema = :1 AND privilege IN ('INSERT ANY TABLE', 'UPDATE ANY TABLE', 'DELETE ANY TABLE')", &[&owner]).unwrap_or_default().into_iter().map(|r| r[0].clone()));
+            by_col = self.rows(&format!("SELECT column_name, privilege FROM all_col_privs WHERE table_schema = :1 AND table_name = :2 AND {who}"), &[&owner, &name]).unwrap_or_default();
+        }
+        let may = |p: &str| mine || rights.iter().any(|r| r == p);
+        let cols = self
+            .rows(
+                "SELECT c.column_name, c.data_type || CASE WHEN c.data_type IN ('VARCHAR2', 'CHAR', 'NVARCHAR2', 'NCHAR') THEN '(' || c.char_length || ')' WHEN c.data_type = 'RAW' THEN '(' || c.data_length || ')'
+                             WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL THEN '(' || c.data_precision || ',' || c.data_scale || ')' END,
+                        c.nullable, CASE WHEN c.data_default IS NOT NULL THEN 1 ELSE 0 END, c.virtual_column, NVL(i.generation_type, ' ')
+                   FROM (SELECT owner, table_name, column_name, data_type, char_length, data_length, data_precision, data_scale, nullable, default_length AS data_default, virtual_column, column_id FROM all_tab_cols WHERE hidden_column = 'NO') c
+                   LEFT JOIN all_tab_identity_cols i ON i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name
+                  WHERE c.owner = :1 AND c.table_name = :2 ORDER BY c.column_id",
+                &[&owner, &name],
+            )?
+            .into_iter()
+            .map(|c| {
+                let free = c[4] != "YES" && c[5] != "ALWAYS";
+                let one = |p: &str| may(p) || by_col.iter().any(|r| r[0] == c[0] && r[1] == p);
+                let auto = !c[5].trim().is_empty();
+                crate::edit::TCol { name: c[0].clone(), ty: c[1].clone(), nullable: c[2] == "Y", default: c[3] == "1" || !free, auto, ins: free && one("INSERT"), upd: free && one("UPDATE") }
+            })
+            .collect::<Vec<_>>();
+        let mut keys: Vec<(String, Vec<String>)> = Vec::new();
+        for k in self.rows("SELECT c.constraint_name, cc.column_name FROM all_constraints c JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name AND cc.table_name = c.table_name WHERE c.owner = :1 AND c.table_name = :2 AND c.constraint_type IN ('P', 'U') AND c.status = 'ENABLED' ORDER BY DECODE(c.constraint_type, 'P', 0, 1), c.constraint_name, cc.position", &[&owner, &name])? {
+            match keys.last_mut() {
+                Some(x) if x.0 == k[0] => x.1.push(k[1].clone()),
+                _ => keys.push((k[0].clone(), vec![k[1].clone()])),
+            }
+        }
+        let key = keys.into_iter().map(|k| k.1).find(|k| k.iter().all(|n| cols.iter().any(|c| c.name == *n && !c.nullable))).unwrap_or_default();
+        Ok(crate::edit::Target { schema: owner, table: name, key, insert: cols.iter().any(|c| c.ins), update: cols.iter().any(|c| c.upd), delete: may("DELETE"), cols })
     }
 
     fn keys(&mut self) -> Res<Vec<Constraint>> {

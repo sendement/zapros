@@ -221,6 +221,49 @@ impl Session for Lite {
         Ok(super::About { view, cols, rows, exact: true, ..Default::default() })
     }
 
+    fn edit_target(&mut self, schema: Option<&str>, table: &str) -> Res<crate::edit::Target> {
+        use crate::i18n::t;
+        let dbs: Vec<String> = match schema {
+            Some(s) => vec![s.to_string()],
+            // (As a bare name's looked for: the temporary ones first.)
+            None => {
+                let mut v: Vec<String> = self.rows("SELECT name FROM pragma_database_list ORDER BY seq", &[])?.into_iter().map(|r| r[0].clone()).filter(|n| n != "temp").collect();
+                v.insert(0, "temp".into());
+                v
+            }
+        };
+        let mut found = None;
+        for db in dbs {
+            let q = format!("SELECT type, name FROM {}.sqlite_master WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE", crate::edit::ident(Kind::Sqlite, &db));
+            if let Some(r) = self.rows(&q, &[table])?.into_iter().next() {
+                found = Some((db, r));
+                break;
+            }
+        }
+        let Some((db, r)) = found else {
+            return Err(Failure::new(format!("{}: {table}", t("Таблица не найдена", "The table isn't found"))));
+        };
+        if r[0] == "view" {
+            return Err(Failure::new(format!("{table} — {}", t("не таблица (представление), её строки здесь не меняются", "isn't a table (a view): its rows aren't changed here"))));
+        }
+        if self.conn.is_readonly(db.as_str()).unwrap_or(false) || self.rows("SELECT query_only FROM pragma_query_only", &[]).is_ok_and(|r| r.first().is_some_and(|r| r[0] == "1")) {
+            return Err(Failure::new(t("Файл базы открыт только для чтения", "The database file is open read-only")));
+        }
+        // (hidden: 2, 3 — generated, 1 — a virtual table's own.)
+        let rows = self.rows("SELECT name, type, \"notnull\", dflt_value IS NOT NULL, pk, hidden FROM pragma_table_xinfo(?1, ?2) WHERE hidden <> 1 ORDER BY cid", &[&r[1], &db])?;
+        let mut key: Vec<(usize, String)> = rows.iter().filter(|c| c[4] != "0").map(|c| (c[4].parse().unwrap_or(0), c[0].clone())).collect();
+        key.sort();
+        let cols = rows
+            .iter()
+            .map(|c| {
+                let auto = key.len() == 1 && c[4] != "0" && c[1].eq_ignore_ascii_case("integer");
+                let free = c[5] == "0";
+                crate::edit::TCol { name: c[0].clone(), ty: c[1].clone(), nullable: c[2] == "0" && c[4] == "0", default: c[3] == "1" || !free, auto, ins: free, upd: free }
+            })
+            .collect();
+        Ok(crate::edit::Target { schema: db, table: r[1].clone(), cols, key: key.into_iter().map(|k| k.1).collect(), insert: true, update: true, delete: true })
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         let mut rows = self.rows("SELECT 'p', 'main', m.name, 'primary key', p.name, '', '', '' FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND p.pk > 0 ORDER BY m.name, p.pk", &[])?;
         rows.extend(self.rows("SELECT 'f', 'main', m.name, 'fk' || f.id, f.\"from\", 'main', f.\"table\", coalesce(f.\"to\", '') FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, f.id, f.seq", &[])?);

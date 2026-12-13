@@ -25,6 +25,8 @@ mod import_ui;
 mod keys;
 mod drivers;
 mod sync;
+mod edit;
+mod edit_ui;
 mod editor;
 mod export;
 mod fonts;

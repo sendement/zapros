@@ -537,6 +537,38 @@ impl Session for Ch {
         Ok(super::About { view: r[0].ends_with("View"), cols, comment: r[3].clone(), rows: r[1].parse().ok(), exact: true, bytes: r[2].parse().ok(), parts: r[4].parse().unwrap_or(0), when: String::new() })
     }
 
+    fn edit_target(&mut self, schema: Option<&str>, table: &str) -> Res<crate::edit::Target> {
+        use crate::i18n::t;
+        let db = schema.map_or("currentDatabase()".to_string(), literal);
+        let Some(r) = self.rows(&format!("SELECT database, name, engine FROM system.tables WHERE database = {db} AND name = {}", literal(table)))?.into_iter().next() else {
+            return Err(Failure::new(format!("{}: {table}", t("Таблица не найдена", "The table isn't found"))));
+        };
+        if self.readonly || self.one("SELECT toString(getSetting('readonly'))").is_ok_and(|v| v != "0" && v != "2" || v == "2" && self.readonly) {
+            return Err(Failure::new(t("Сессия только для чтения — сервер не примет изменений", "The session is read-only: the server takes no changes")));
+        }
+        if r[2].ends_with("View") || r[2] == "Dictionary" {
+            return Err(Failure::new(format!("{table} — {} ({})", t("не таблица, её строки здесь не меняются", "isn't a table: its rows aren't changed here"), r[2])));
+        }
+        // (Mutations: the MergeTree family's only.)
+        let tree = r[2].contains("MergeTree");
+        let full = format!("{}.{}", crate::edit::ident(Kind::ClickHouse, &r[0]), crate::edit::ident(Kind::ClickHouse, &r[1]));
+        // (An old server can't be asked: its refusal tells then.)
+        // (It takes no FORMAT: the text as it comes, 1 or 0.)
+        let mut may = |p: &str| {
+            let r = self.post_retry(&format!("CHECK GRANT {p} ON {full}"), None, &mut |_| {});
+            r.ok().and_then(|mut r| r.body_mut().read_to_string().ok()).is_none_or(|v| v.trim() != "0")
+        };
+        let (insert, update, delete) = (may("INSERT"), tree && may("ALTER UPDATE"), tree && may("ALTER DELETE"));
+        // (The sorting and partition keys' columns can't be changed. No key
+        // here is unique: a row is told by all it has.)
+        let cols = self
+            .rows(&format!("SELECT name, type, default_kind, toUInt8(is_in_sorting_key OR is_in_partition_key OR is_in_primary_key OR is_in_sampling_key) FROM system.columns WHERE database = {} AND table = {} AND default_kind NOT IN ('ALIAS', 'MATERIALIZED', 'EPHEMERAL') ORDER BY position", literal(&r[0]), literal(&r[1])))?
+            .into_iter()
+            .map(|c| crate::edit::TCol { nullable: c[1].starts_with("Nullable(") || c[1].starts_with("LowCardinality(Nullable("), default: true, auto: false, ins: insert, upd: update && c[3] == "0", name: c[0].clone(), ty: c[1].clone() })
+            .collect();
+        Ok(crate::edit::Target { schema: r[0].clone(), table: r[1].clone(), cols, key: Vec::new(), insert, update, delete })
+    }
+
     fn keys(&mut self) -> Res<Vec<Constraint>> {
         // (No foreign keys here: the primary key only.)
         let rows = self.rows("SELECT 'p', database, table, 'primary key', name, '', '', '' FROM system.columns WHERE is_in_primary_key AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') ORDER BY database, table, position")?;

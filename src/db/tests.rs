@@ -1603,3 +1603,213 @@ fn about_from_real_servers() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Someone who may only read and add: told so when the lock's asked off.
+/// (`admin`: who can make that user; gone afterwards.)
+fn rights_told(admin: &Spec, pw: &str, make: &[&str], table: (&str, &str), undo: &[&str]) {
+    let Ok(mut a) = open(admin, pw) else { return };
+    for q in undo {
+        a.run_limit(q, 0, &mut |_| {}).ok();
+    }
+    for q in make {
+        a.run_limit(q, 0, &mut |_| {}).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    let t = open(&Spec { user: "zap_reader".into(), ..admin.clone() }, "zap_reader").unwrap().edit_target(Some(table.0), table.1);
+    for q in undo {
+        a.run_limit(q, 0, &mut |_| {}).unwrap();
+    }
+    let t = t.unwrap();
+    assert!(t.insert && !t.update && !t.delete, "{:?}: {t:?}", admin.kind);
+}
+
+/// A result's rows changed: the lock's question, the statements, the
+/// commit; nothing left of one that fails.
+#[allow(clippy::too_many_lines)]
+fn changes_rows(kind: Kind, sp: &Spec, pw: &str, make: &[&str], table: &str, values: [&str; 4]) {
+    use crate::edit::{self, New};
+    let quiet = |s: &mut dyn Session, q: &str| s.run_limit(q, 100, &mut |_| {}).unwrap_or_else(|e| panic!("{kind:?} {q}: {e:?}"));
+    let mut s = open(sp, pw).unwrap();
+    s.set_auto(true);
+    let drop = format!("drop table {table}");
+    s.run_limit(&drop, 0, &mut |_| {}).ok();
+    for q in make {
+        quiet(&mut *s, q);
+    }
+    let sql = format!("select * from {table} order by 1");
+    let d = kind.dialect();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let plain = edit::plain(&sql, d).unwrap();
+    let target = s.edit_target(plain.schema.as_deref(), &plain.table).unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+    let shown = rows(quiet(&mut *s, &sql));
+    let fit = edit::fit(kind, &plain, &shown.cols, target).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+    assert!(fit.insert && fit.update && fit.delete, "{kind:?}: {:?}", fit.notes);
+    let first = (plain.schema.clone(), plain.table.clone(), fit.target.schema.clone());
+    let mut e = edit::Edit::new(1, "c".into(), String::new());
+    e.fit = Some(fit);
+    // Row 1: every other column changed; row 2 deleted; one row added with
+    // all of them, one with what it must have.
+    for c in 1..5 {
+        e.set_old(0, c, &shown.rows[0][c], Some(values[c - 1].to_string()));
+    }
+    e.drafts.gone.insert(1);
+    let k = e.add_row(shown.cols.len());
+    e.put_new(k, 1, &[0, 1, 2, 3, 4], &[values.iter().map(|v| Some(v.to_string())).collect()], true);
+    let auto = e.col(0).unwrap().auto;
+    if !auto {
+        e.drafts.new[k][0] = New::Text("50".into());
+    }
+    let k = e.add_row(shown.cols.len());
+    e.drafts.new[k][1] = New::Text("only".into());
+    if !auto {
+        e.drafts.new[k][0] = New::Text("51".into());
+    }
+    assert!(e.check().is_none(), "{kind:?}: {:?}", e.check());
+    let ops = |e: &edit::Edit, shown: &Table| e.fit.as_ref().unwrap().ops(&shown.rows, &e.drafts).into_iter().map(|o| o.1).collect::<Vec<_>>();
+    let o = ops(&e, &shown);
+    let back = apply_edit(&mut *s, &o, &first, kind, true, &stop).unwrap_or_else(|(k, f)| panic!("{kind:?}: {} {:?}", f.message, k.map(|k| &o[k].sql)));
+    assert_eq!(back.len(), 4);
+    let now = rows(quiet(&mut *s, &sql));
+    assert_eq!(now.rows.len(), 4, "{kind:?}: {:?}", now.rows);
+    let same = |got: &Vec<Option<String>>| {
+        assert_eq!(got[1].as_deref(), Some(values[0]), "{kind:?}");
+        assert!(got[2].as_deref().unwrap().starts_with(values[1]), "{kind:?}: {got:?}");
+        assert!(got[3].as_deref().unwrap().starts_with(values[2]), "{kind:?}: {got:?}");
+        assert!(got[4].as_deref().unwrap().starts_with(&values[3][..19]), "{kind:?}: {got:?}");
+    };
+    same(&now.rows[0]);
+    let added = now.rows.iter().find(|r| r[0] != now.rows[0][0] && r[1].as_deref() == Some(values[0])).expect("added");
+    same(added);
+    if kind != Kind::ClickHouse {
+        // What's given back is what's there.
+        assert_eq!(back[1].as_ref(), Some(&now.rows[0]), "{kind:?}");
+        assert_eq!(back[2].as_ref(), Some(added), "{kind:?}");
+        assert!(now.rows.contains(back[3].as_ref().unwrap()), "{kind:?}");
+    }
+    // The old rows are gone from the table: nothing's written, the good
+    // change before it neither.
+    let mut e2 = edit::Edit::new(2, "c".into(), String::new());
+    e2.fit = e.fit.clone();
+    e2.set_old(1, 1, &shown.rows[1][1], Some("ghost".into()));
+    let mut o = vec![ops(&{
+        let mut x = edit::Edit::new(3, "c".into(), String::new());
+        x.fit = e.fit.clone();
+        x.set_old(0, 1, &now.rows[0][1], Some("half".into()));
+        x
+    }, &now).remove(0)];
+    o.extend(ops(&e2, &shown));
+    let (k, f) = apply_edit(&mut *s, &o, &first, kind, true, &stop).unwrap_err();
+    assert_eq!(k, Some(1), "{kind:?}: {}", f.message);
+    assert_eq!(rows(quiet(&mut *s, &sql)).rows, now.rows, "{kind:?}");
+    if kind.transactions() {
+        // By hand: a change of the user's own stays through a failure.
+        s.set_auto(false);
+        let own = format!("update {table} set {} = 'mine' where {} = {}", edit::ident(kind, &now.cols[1].name), edit::ident(kind, &now.cols[0].name), now.rows[3][0].as_deref().unwrap());
+        s.tx_before(&own).unwrap();
+        let r = s.run_limit(&own, 0, &mut |_| {});
+        s.tx_after(&own, r.is_ok());
+        r.unwrap();
+        assert!(s.pending());
+        apply_edit(&mut *s, &o, &first, kind, false, &stop).unwrap_err();
+        assert!(s.pending(), "{kind:?}");
+        let got = rows(quiet(&mut *s, &sql));
+        assert_eq!(got.rows[3][1].as_deref(), Some("mine"), "{kind:?}");
+        assert_eq!(got.rows[0], now.rows[0], "{kind:?}");
+        // The commit that goes through takes it along.
+        apply_edit(&mut *s, &o[..1], &first, kind, false, &stop).unwrap();
+        assert!(!s.pending(), "{kind:?}");
+        s.set_auto(true);
+        let got = rows(quiet(&mut *open(sp, pw).unwrap(), &sql));
+        assert_eq!((got.rows[3][1].as_deref(), got.rows[0][1].as_deref()), (Some("mine"), Some("half")), "{kind:?}");
+    }
+    quiet(&mut *s, &drop);
+}
+
+#[test]
+fn result_rows_changed_on_servers() {
+    let dir = std::env::temp_dir().join(format!("zapros-edit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lite = Spec { kind: Kind::Sqlite, database: dir.join("e.db").to_string_lossy().into_owned(), ..Default::default() };
+    let vals = ["it's \\ «ё»", "12.5", "2024-03-01", "2024-03-01 10:20:30"];
+    changes_rows(Kind::Sqlite, &lite, "", &["create table zap_edit (id integer primary key, name text not null, qty numeric, day date, at text default 'x')", "insert into zap_edit values (1, 'a', 1, '2020-01-01', null), (2, 'b', null, null, null), (3, 'c', 3.5, null, 'z')"], "zap_edit", vals);
+    let ro = open(&Spec { read_only: true, ..lite.clone() }, "").unwrap().run_limit("select 1", 1, &mut |_| {});
+    assert!(ro.is_ok());
+    std::fs::remove_dir_all(&dir).ok();
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_PG", Kind::Postgres) {
+        changes_rows(
+            Kind::Postgres,
+            &sp,
+            &pw,
+            &["create table \"Zap Edit\" (id int generated always as identity primary key, \"Order\" text not null, qty numeric(10,2), day date, at timestamptz default now(), twice numeric generated always as (qty * 2) stored, j json)", "insert into \"Zap Edit\" (\"Order\", qty, day) values ('a', 1, '2020-01-01'), ('b', null, null), ('c', 3.5, null)"],
+            "\"Zap Edit\"",
+            vals,
+        );
+        // No key: by every column, a row with a twin refused.
+        let mut s = open(&sp, &pw).unwrap();
+        s.run_limit("create table zap_twins (a int, b json)", 0, &mut |_| {}).unwrap();
+        s.run_limit("insert into zap_twins values (1, '{}'), (1, '{}'), (2, null)", 0, &mut |_| {}).unwrap();
+        let t = s.edit_target(None, "zap_twins").unwrap();
+        assert!(t.key.is_empty());
+        let shown = rows(s.run_limit("select * from zap_twins order by a", 10, &mut |_| {}).unwrap());
+        let f = crate::edit::fit(Kind::Postgres, &crate::edit::plain("select * from zap_twins", Kind::Postgres.dialect()).unwrap(), &shown.cols, t).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let first = (None, "zap_twins".to_string(), f.target.schema.clone());
+        let del = |r: usize| f.ops(&shown.rows, &crate::edit::Drafts { gone: [r].into(), ..Default::default() }).into_iter().map(|o| o.1).collect::<Vec<_>>();
+        let (_, m) = apply_edit(&mut *s, &del(0), &first, Kind::Postgres, true, &stop).unwrap_err();
+        assert!(m.message.contains("(2)"), "{m:?}");
+        apply_edit(&mut *s, &del(2), &first, Kind::Postgres, true, &stop).unwrap();
+        // The name leads elsewhere now: not written there.
+        let (_, m) = apply_edit(&mut *s, &del(0), &(None, "zap_twins".into(), "other".into()), Kind::Postgres, true, &stop).unwrap_err();
+        assert!(m.message.contains("other"));
+        let n = rows(s.run_limit("select count(*) from zap_twins", 1, &mut |_| {}).unwrap());
+        assert_eq!(n.rows[0][0].as_deref(), Some("2"));
+        // Rights: another role sees, changes one column, no more.
+        for q in ["drop role if exists zap_reader", "create role zap_reader", "grant select, update (a) on zap_twins to zap_reader", "set role zap_reader"] {
+            s.run_limit(q, 0, &mut |_| {}).unwrap();
+        }
+        let t = s.edit_target(None, "zap_twins").unwrap();
+        assert!(!t.insert && t.update && !t.delete && t.cols[0].upd && !t.cols[1].upd, "{t:?}");
+        for q in ["reset role", "drop owned by zap_reader", "drop role zap_reader", "drop table zap_twins", "set default_transaction_read_only = on"] {
+            s.run_limit(q, 0, &mut |_| {}).unwrap();
+        }
+        assert!(s.edit_target(None, "orders").is_err(), "a read-only session");
+        assert!(open(&sp, &pw).unwrap().edit_target(Some("pg_catalog"), "pg_class").is_ok_and(|t| !t.insert && !t.update && !t.delete));
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_MY", Kind::MySql) {
+        changes_rows(Kind::MySql, &sp, &pw, &["create table zap_edit (id int auto_increment primary key, name varchar(50) not null, qty decimal(10,2), day date, `at` datetime default current_timestamp, twice decimal(10,2) as (qty * 2))", "insert into zap_edit (name, qty, day) values ('a', 1, '2020-01-01'), ('b', null, null), ('c', 3.5, null)"], "zap_edit", vals);
+        let root = Spec { user: "root".into(), ..sp };
+        rights_told(&root, &pw, &["create table shop.zap_rights (id int primary key)", "create user zap_reader identified by 'zap_reader'", "grant select, insert on shop.zap_rights to zap_reader"], ("shop", "zap_rights"), &["drop user if exists zap_reader", "drop table if exists shop.zap_rights"]);
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_CH", Kind::ClickHouse) {
+        changes_rows(Kind::ClickHouse, &sp, &pw, &["create table zap_edit (id UInt32, name String, qty Nullable(Float32), day Nullable(Date), at DateTime('UTC') default now()) engine = MergeTree order by id", "insert into zap_edit (id, name, qty, day) values (1, 'a', 1.1, '2020-01-01'), (2, 'b', null, null), (3, 'c', 3.5, null)"], "zap_edit", vals);
+        rights_told(&sp, &pw, &["create table default.zap_rights (id Int32) engine = MergeTree order by id", "create user zap_reader identified by 'zap_reader'", "grant select, insert on default.zap_rights to zap_reader"], ("default", "zap_rights"), &["drop user if exists zap_reader", "drop table if exists default.zap_rights"]);
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_ORA", Kind::Oracle) {
+        changes_rows(Kind::Oracle, &sp, &pw, &["create table zap_edit (id number(9) generated always as identity primary key, name varchar2(50) not null, qty number(10,2), day date, at timestamp with time zone default systimestamp, txt clob)", "insert into zap_edit (name, qty, day) select column_value, 1, date '2020-01-01' from table(sys.odcivarchar2list('a', 'b', 'c'))"], "zap_edit", ["it's \\ «ё»", "12.5", "2024-03-01", "2024-03-01 10:20:30 +03:00"]);
+        // A long text (past what a literal holds); a table by its synonym.
+        let mut s = open(&sp, &pw).unwrap();
+        for q in ["create table zap_long (id number primary key, txt clob)", "insert into zap_long values (1, null)", "create synonym zap_syn for zap_long"] {
+            s.run_limit(q, 0, &mut |_| {}).unwrap();
+        }
+        let long = "ж'".repeat(6000);
+        let t = s.edit_target(None, "ZAP_SYN").unwrap();
+        assert_eq!((t.table.as_str(), t.key.clone()), ("ZAP_LONG", vec!["ID".to_string()]));
+        let shown = rows(s.run_limit("select * from zap_syn", 10, &mut |_| {}).unwrap());
+        let f = crate::edit::fit(Kind::Oracle, &crate::edit::plain("select * from zap_syn", Kind::Oracle.dialect()).unwrap(), &shown.cols, t).unwrap();
+        let o: Vec<_> = f.ops(&shown.rows, &crate::edit::Drafts { cells: [((0, 1), Some(long.clone()))].into(), ..Default::default() }).into_iter().map(|o| o.1).collect();
+        let back = apply_edit(&mut *s, &o, &(None, "ZAP_SYN".into(), f.target.schema.clone()), Kind::Oracle, true, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(back[0].as_ref().unwrap()[1].as_deref(), Some(long.as_str()));
+        for q in ["drop synonym zap_syn", "drop table zap_long purge"] {
+            s.run_limit(q, 0, &mut |_| {}).unwrap();
+        }
+        // Another's table: what's granted.
+        if std::env::var("ZAPROS_TEST_ORA_OTHER").is_ok() {
+            let r = s.run_limit("select owner, table_name from all_tables where owner = 'SHOP' and rownum = 1", 1, &mut |_| {}).map(rows).unwrap();
+            if let Some(r) = r.rows.first() {
+                let t = s.edit_target(r[0].as_deref(), r[1].as_deref().unwrap());
+                let has = rows(s.run_limit(&format!("select count(*) from all_tab_privs where table_schema = 'SHOP' and table_name = '{}' and privilege = 'DELETE'", r[1].as_deref().unwrap()), 1, &mut |_| {}).unwrap());
+                println!("{r:?}: {:?}, DELETE granted {:?}", t.as_ref().map(|t| (t.insert, t.update, t.delete)), has.rows[0][0]);
+                assert!(t.is_ok());
+            }
+        }
+    }
+}

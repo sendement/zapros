@@ -8,9 +8,10 @@ use egui::emath::GuiRounding as _;
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::{App, LogKind, Pane, ResultView};
+use crate::edit::{New, Place};
 use crate::i18n::t;
 
-fn tsv_cell(v: &Option<String>) -> String {
+pub fn tsv_cell(v: &Option<String>) -> String {
     v.as_deref().unwrap_or("").replace(['\t', '\n'], " ")
 }
 
@@ -114,6 +115,12 @@ pub fn total(v: &ResultView, c: usize, agg: Agg) -> String {
         Agg::Max => vals.iter().max().unwrap().to_string(),
         Agg::Sum | Agg::Avg => t("не числа", "not numbers").into(),
     }
+}
+
+/// A total asked for a column.
+pub fn set_total(v: &mut ResultView, c: usize, a: Agg) {
+    let val = total(v, c, a);
+    v.totals.insert(c, (a, val));
 }
 
 /// Where results are saved by default.
@@ -255,6 +262,8 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
     let mut more: Option<(usize, bool)> = None;
     let mut stop: Option<usize> = None;
     let mut export: Option<usize> = None;
+    let mut act: Option<(usize, crate::edit_ui::Act)> = None;
+    let mut say: Option<String> = None;
     ui.horizontal(|ui| {
         egui::ScrollArea::horizontal().id_salt("res-tabs").max_width((ui.available_width() - 120.0).max(80.0)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -374,6 +383,16 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
             if fr.changed() {
                 reorder(v);
             }
+            // The lock on the rows, with a new row and a row's end by it.
+            if plan.is_none() {
+                let conn = v.from.as_ref().map(|f| f.0.clone()).unwrap_or_default();
+                let in_tx = v.from.as_ref().and_then(|(c, s)| app.live.get(c)?.seats.get(s)).is_some_and(|s| !s.auto && s.pending);
+                ui.separator();
+                if let Some(a) = crate::edit_ui::bar(ui, v, app.has_tx(&conn), in_tx) {
+                    act = Some((i, a));
+                }
+                ui.separator();
+            }
             if let Some(n) = v.exporting {
                 ui.label(RichText::new(format!("💾 → {} {}", n, t("строк в файл", "rows to the file"))).small());
             }
@@ -411,8 +430,16 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
         }
         Pane::Result(i) => {
             let k = Keys { on: kbd, menu: menu_now, ..Default::default() };
-            let k = table(ui, &tab_id, i, &mut rt.results[i], k);
-            if k.clicked {
+            let mut k = table(ui, &tab_id, i, &mut rt.results[i], k);
+            say = k.say.take();
+            if k.add {
+                act = Some((i, crate::edit_ui::Act::Add));
+            }
+            if k.clicked || k.add {
+                // (A notebook: its cell's the one in focus, too.)
+                if let Some((tab, cell)) = tab_id.split_once('#') {
+                    app.rt.entry(tab.to_string()).or_default().cell_focus = Some(cell.to_string());
+                }
                 app.area = crate::nav::Area::Results;
             }
             if k.more && rt.results[i].cursor.is_some() && rt.results[i].loading.is_none() {
@@ -444,6 +471,16 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
         rt.ed.goto = Some(g);
     }
     app.rt.insert(tab_id.clone(), rt);
+    if let Some((i, a)) = act {
+        if let Some((tab, cell)) = tab_id.split_once('#') {
+            app.rt.entry(tab.to_string()).or_default().cell_focus = Some(cell.to_string());
+        }
+        app.area = crate::nav::Area::Results;
+        app.edit_act(&tab_id, i, a);
+    }
+    if let Some(m) = say {
+        app.toast(m);
+    }
     if let Some(i) = export {
         export_of(app, &tab_id, i);
     }
@@ -595,13 +632,109 @@ pub fn export_window(app: &mut App, ctx: &egui::Context) {
 /// The keys in a result's table: whether it has them (`on`), its cell's
 /// menu asked for; back: a cell clicked, more rows wanted (↓ past the
 /// last), its columns moved.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Keys {
     on: bool,
     menu: bool,
     clicked: bool,
     more: bool,
     moved: bool,
+    /// A new row asked for (Insert).
+    add: bool,
+    /// Something to tell (why a cell can't be changed).
+    say: Option<String>,
+}
+
+/// What a cell's menu (or a key) asks of the changes.
+enum Do {
+    Start(Place, Option<String>, bool),
+    Set(Place, Option<String>),
+    Unset(usize, usize),
+    Revert(usize, usize),
+    Gone,
+    Duplicate(Vec<usize>),
+    Paste(String),
+    AskPaste,
+    Undo,
+}
+
+/// A click on a cell: it alone; Ctrl adds / drops it; Shift takes every
+/// cell between the last one clicked and it.
+pub fn pick_cell(v: &mut ResultView, at: (usize, usize), m: egui::Modifiers) {
+    let ctrl = m.command || m.ctrl;
+    if m.shift && v.sel.is_some() {
+        pick_to(v, at, ctrl);
+    } else if ctrl {
+        if v.cells.is_empty() {
+            v.cells.extend(v.sel);
+        }
+        if v.cells.len() > 1 && v.cells.remove(&at) {
+            v.sel = v.cells.iter().next_back().copied();
+        } else {
+            v.cells.insert(at);
+            v.sel = Some(at);
+        }
+        v.anchor = Some(at);
+        if v.cells.len() < 2 {
+            v.cells.clear();
+        }
+    } else {
+        v.cells.clear();
+        v.sel = Some(at);
+        v.anchor = Some(at);
+    }
+    v.picked.clear();
+    v.rows_picked.clear();
+}
+
+/// Every cell between the run's start and `to`, as shown (`add`: those
+/// picked already stay).
+fn pick_to(v: &mut ResultView, to: (usize, usize), add: bool) {
+    let from = v.anchor.or(v.sel).unwrap_or(to);
+    let row = |r: usize| v.order.iter().position(|&x| x == r);
+    let col = |c: usize| v.cols.iter().position(|&x| x == c);
+    let (Some(r0), Some(r1), Some(c0), Some(c1)) = (row(from.0), row(to.0), col(from.1), col(to.1)) else {
+        v.anchor = Some(to);
+        v.sel = Some(to);
+        v.cells.clear();
+        return;
+    };
+    if !add {
+        v.cells.clear();
+    }
+    for &r in &v.order[r0.min(r1)..=r0.max(r1)] {
+        for &c in &v.cols[c0.min(c1)..=c0.max(c1)] {
+            v.cells.insert((r, c));
+        }
+    }
+    v.anchor = Some(from);
+    v.sel = Some(to);
+    if v.cells.len() < 2 {
+        v.cells.clear();
+    }
+}
+
+/// The picked cells as a grid: the rows and columns they're in, those
+/// between them that aren't picked empty.
+fn picked_grid(v: &ResultView) -> (Vec<usize>, Vec<Vec<Option<String>>>) {
+    let cols: Vec<usize> = v.cols.iter().copied().filter(|c| v.cells.iter().any(|x| x.1 == *c)).collect();
+    let in_rows: std::collections::BTreeSet<usize> = v.cells.iter().map(|x| x.0).collect();
+    let grid = v.order.iter().filter(|r| in_rows.contains(r)).map(|&r| cols.iter().map(|&c| if v.cells.contains(&(r, c)) { crate::edit_ui::shown(v, r, c) } else { Some(String::new()) }).collect()).collect();
+    (cols, grid)
+}
+
+/// The picked cells in a line: how many, and what their numbers make.
+fn picked_figures(v: &ResultView) -> String {
+    let mut s = format!("{}: {}", t("Выделено ячеек", "Cells picked"), v.cells.len());
+    if v.cells.len() <= 50_000 {
+        let nums: Vec<f64> = v.cells.iter().filter(|x| v.table.cols.get(x.1).is_some_and(|c| c.numeric)).filter_map(|&(r, c)| crate::edit_ui::shown(v, r, c)?.trim().parse().ok()).collect();
+        if nums.len() > 1 {
+            let f = |x: f64| crate::db::fmt_float((x * 1e9).round() / 1e9);
+            let sum: f64 = nums.iter().sum();
+            s += &format!(" · Σ {} · avg {} · min {} · max {}", f(sum), f(sum / nums.len() as f64), f(nums.iter().cloned().fold(f64::INFINITY, f64::min)), f(nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max)));
+        }
+    }
+    s
 }
 
 fn table(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, k: Keys) -> Keys {
@@ -638,12 +771,29 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     // The keys: ↑ ↓ ← → Home End (Ctrl: the table's ends), PgUp PgDn move
     // the chosen cell; ↓ past the last row asks for more.
     let mut kb_row: Option<usize> = None;
-    if keys.on && !v.order.is_empty() && !v.cols.is_empty() {
+    let mut todo: Vec<Do> = Vec::new();
+    let typing = v.edit.as_ref().is_some_and(|e| e.typing.is_some());
+    let open = v.edit.as_ref().is_some_and(|e| e.open());
+    let mut want_col: Option<usize> = None;
+    if std::mem::take(&mut v.reveal) {
+        match v.edit.as_ref().and_then(|e| e.at_new) {
+            Some((_, c)) => want_col = v.cols.get(c).copied(),
+            None => kb_row = v.sel.and_then(|s| v.order.iter().position(|r| *r == s.0)),
+        }
+    }
+    if keys.on && open && !typing {
+        edit_keys(&ctx, v, &mut keys, &mut todo);
+        new_row_keys(&ctx, v, &mut want_col);
+    }
+    let in_new = v.edit.as_ref().is_some_and(|e| e.at_new.is_some());
+    if keys.on && !typing && !in_new && !v.order.is_empty() && !v.cols.is_empty() {
         let (nr, nc) = (v.order.len(), v.cols.len());
         let at = v.sel.and_then(|(r, c)| Some((v.order.iter().position(|x| *x == r)?, v.cols.iter().position(|x| *x == c)?)));
         let (mut r, mut c) = at.unwrap_or((0, 0));
         let page = ((ui.available_height() / 22.0) as usize).saturating_sub(3).max(1);
         let mut moved = at.is_none() && v.sel.is_some();
+        let shift = ctx.input(|i| i.modifiers.shift && !i.key_pressed(egui::Key::Tab));
+        let mut below = false;
         ctx.input_mut(|i| {
             use egui::{Key, Modifiers as M};
             let mut k = |m: M, key: Key| {
@@ -656,6 +806,7 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                     r += 1;
                 } else {
                     keys.more = true;
+                    below = true;
                 }
             } else if k(M::NONE, Key::ArrowUp) {
                 r = r.saturating_sub(1);
@@ -677,26 +828,53 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                 r = r.saturating_sub(page);
             }
         });
-        if moved || v.sel.is_none() {
-            v.sel = Some((v.order[r], v.cols[c]));
-            v.rows_picked.clear();
-            v.picked.clear();
+        let new_rows = v.edit.as_ref().is_some_and(|e| !e.drafts.new.is_empty());
+        if below && new_rows && !shift {
+            // Past the last row: into the new ones.
+            if let Some(e) = v.edit.as_deref_mut() {
+                e.at_new = Some((0, c));
+            }
+        } else if moved || v.sel.is_none() {
+            let to = (v.order[r], v.cols[c]);
+            let m = if shift && v.sel.is_some() { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            pick_cell(v, to, m);
             kb_row = Some(r);
         }
     }
     // The chosen cell, whole.
-    if let Some((r, c)) = v.sel {
-        if let Some(val) = v.table.rows.get(r).and_then(|row| row.get(c)) {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{}:", v.table.cols[c].name)).small().strong());
-                let s = val.clone().unwrap_or_else(|| "NULL".into());
-                let one = crate::app::head(&s, 240);
-                ui.label(RichText::new(one).small().monospace());
-                if ui.button("🗐").on_hover_text(t("Копировать значение", "Copy value")).clicked() {
-                    ctx.copy_text(s);
-                }
-            });
+    // (The line's there with nothing chosen too: the table mustn't move
+    // under the mouse between a double click's two.)
+    ui.horizontal(|ui| {
+        ui.set_min_height(ui.spacing().interact_size.y);
+        let cell = v.sel.filter(|&(r, c)| v.table.rows.get(r).is_some_and(|row| c < row.len()));
+        if v.cells.len() > 1 {
+            ui.label(RichText::new(picked_figures(v)).small().strong());
+            if ui.button("🗐").on_hover_text(t("Копировать выделенное", "Copy what's picked")).clicked() {
+                crate::edit_ui::copy(&ctx, picked_grid(v).1);
+            }
+        } else if let Some((e, (k, c))) = v.edit.as_ref().and_then(|e| Some((e, e.at_new?))).filter(|(e, (k, c))| *k < e.drafts.new.len() && *c < v.cols.len()) {
+            let c = v.cols[c];
+            ui.label(RichText::new(format!("{} +{} · {}:", t("Новая строка", "New row"), k + 1, v.table.cols[c].name)).small().strong());
+            let s = match &e.drafts.new[k][c] {
+                New::Text(s) => crate::app::head(s, 240),
+                New::Null => "NULL".into(),
+                New::Unset => t("не задано", "not given").into(),
+            };
+            ui.label(RichText::new(s).small().monospace());
+        } else if let Some((r, c)) = cell {
+            ui.label(RichText::new(format!("{}:", v.table.cols[c].name)).small().strong());
+            let s = crate::edit_ui::shown(v, r, c).unwrap_or_else(|| "NULL".into());
+            let one = crate::app::head(&s, 240);
+            ui.label(RichText::new(one).small().monospace());
+            if ui.button("🗐").on_hover_text(t("Копировать значение", "Copy value")).clicked() {
+                ctx.copy_text(s);
+            }
+        } else {
+            ui.label(RichText::new(t("Щелчок — ячейка, Ctrl — ещё одна, Shift — все до неё", "Click: a cell, Ctrl: one more, Shift: all up to it")).small().weak());
         }
+    });
+    if let Some((_, m)) = v.edit.as_ref().and_then(|e| e.error.as_ref()) {
+        ui.add(egui::Label::new(RichText::new(format!("⛔ {m}")).color(Color32::from_rgb(230, 90, 90))).wrap());
     }
     let widths: Vec<f32> = v
         .cols
@@ -718,9 +896,15 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     let mut pick: Option<(usize, egui::Modifiers)> = None;
     let mut sort_set: Option<Vec<(usize, bool)>> = None;
     let mut agg_set: Option<(Vec<usize>, Agg)> = None;
-    let mut move_to: Option<(Vec<usize>, Place)> = None;
-    let mut sel = v.sel;
-    let mut clear_picks = false;
+    let mut move_to: Option<(Vec<usize>, Dest)> = None;
+    let sel = v.sel.filter(|_| !in_new);
+    let cells = v.cells.clone();
+    let mut click: Option<((usize, usize), egui::Modifiers)> = None;
+    // A drag over the cells: from which one, to which.
+    let drag_id = ui.id().with(("cell-drag", tab, i));
+    let drag_from = ctx.data(|d| d.get_temp::<(usize, usize)>(drag_id)).filter(|_| ctx.input(|i| i.pointer.primary_down() && !i.any_touches()));
+    let mut drag_to: Option<(usize, usize)> = None;
+    let mut edit = v.edit.take();
     let mut copy: Option<String> = None;
     let mut filter_to: Option<String> = None;
     // Grey picks: a picked column only shades what's under it (the stripes
@@ -728,6 +912,12 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     let dark = ui.visuals().dark_mode;
     let sel_fill = if dark { egui::Color32::from_rgb(84, 84, 92) } else { egui::Color32::from_rgb(192, 192, 200) };
     let sel_bg = if dark { egui::Color32::from_rgb(135, 135, 145) } else { egui::Color32::from_rgb(140, 140, 150) };
+    // Several cells picked: those besides the focused one.
+    let many_fill = if dark { egui::Color32::from_rgb(64, 72, 92) } else { egui::Color32::from_rgb(206, 216, 238) };
+    // The focused cell's frame: a soft one, a little clearer with the keys.
+    let (frame_on, frame_off) = if dark { (egui::Color32::from_rgb(140, 146, 164), egui::Color32::from_rgb(112, 112, 122)) } else { (egui::Color32::from_rgb(126, 134, 156), egui::Color32::from_rgb(158, 158, 168)) };
+    let mut copy_rows: Option<Vec<usize>> = None;
+    let mut copy_cells: Option<bool> = None;
     let row_fill = if dark { egui::Color32::from_rgb(58, 58, 64) } else { egui::Color32::from_rgb(214, 214, 220) };
     let null_bg = if dark { egui::Color32::from_rgba_unmultiplied(140, 120, 200, 20) } else { egui::Color32::from_rgba_unmultiplied(120, 100, 190, 20) };
     let picked_bg = if dark { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14) } else { egui::Color32::from_rgba_unmultiplied(0, 0, 0, 14) };
@@ -748,6 +938,19 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     let mut row_click: Option<(usize, egui::Modifiers)> = None;
     let null_color = ui.visuals().weak_text_color();
     let footer_h = if v.totals.is_empty() { 0.0 } else { 24.0 };
+    // The new rows' table, under this one.
+    let new_rows = edit.as_ref().map_or(0, |e| e.drafts.new.len());
+    let new_shown = new_rows.min((((ui.available_height() - footer_h) * 0.5 - 30.0) / 22.0).floor().max(1.0) as usize).min(6);
+    let new_h = if new_rows == 0 { 0.0 } else { 8.0 + 22.0 + new_shown as f32 * 22.0 };
+    let changed_bg = crate::edit_ui::changed_bg(dark);
+    let gone_bg = crate::edit_ui::gone_bg(dark);
+    let failed = edit.as_ref().and_then(|e| e.error.as_ref()).and_then(|x| x.0);
+    // Drawn over the cells once they're all there: a neighbour drawn later
+    // would cover it.
+    let mut frame: Option<(egui::Rect, egui::Rect)> = None;
+    let ppp = ctx.pixels_per_point();
+    let mut typed: Option<Option<crate::edit_ui::Go>> = None;
+    let mut type_seen = false;
     let mut heads: Vec<egui::Rect> = vec![egui::Rect::NOTHING; v.cols.len()];
     let mut dragging: Option<usize> = None;
     // A plain press's drag over the headers: where it started (and the keys).
@@ -761,7 +964,7 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     let sort = v.sort.clone();
     let picked = v.picked.clone();
     let rows = &v.table.rows;
-    let mut size = egui::vec2(ui.available_width(), (ui.available_height() - footer_h).max(40.0));
+    let mut size = egui::vec2(ui.available_width(), (ui.available_height() - footer_h - new_h).max(40.0));
     // The rows' scroll bar: the table's own one sits at its content's right
     // end (out of sight when it's wider than the room), so it's hidden and
     // one of ours goes at the right of the room, beside the table.
@@ -833,6 +1036,9 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                         // mouse into ▲ ▼ (✕ when sorted by it).
                         let full = ui.max_rect();
                         head_rect = full;
+                        if want_col == Some(c) {
+                            ui.scroll_to_rect(full, None);
+                        }
                         let level = sort.iter().position(|s| s.0 == c);
                         let open_id = ui.id().with(("sort-open", c));
                         let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
@@ -920,7 +1126,7 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                                 }
                                 if r.drag_stopped() && armed {
                                     if let Some(p) = ui.ctx().pointer_interact_pos() {
-                                        move_to = Some((vec![c], Place::Drop(p.x)));
+                                        move_to = Some((vec![c], Dest::Drop(p.x)));
                                     }
                                 }
                                 r.context_menu(|ui| {
@@ -978,19 +1184,19 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                                     let k0 = view.iter().position(|x| group.contains(x)).unwrap_or(0);
                                     let k1 = view.iter().rposition(|x| group.contains(x)).unwrap_or(0);
                                     if ui.add_enabled(k0 > 0, egui::Button::new(format!("⏴ {}", t("Переместить влево", "Move left")))).clicked() {
-                                        move_to = Some((group.clone(), Place::Left));
+                                        move_to = Some((group.clone(), Dest::Left));
                                         ui.close();
                                     }
                                     if ui.add_enabled(k1 + 1 < view.len(), egui::Button::new(format!("⏵ {}", t("Переместить вправо", "Move right")))).clicked() {
-                                        move_to = Some((group.clone(), Place::Right));
+                                        move_to = Some((group.clone(), Dest::Right));
                                         ui.close();
                                     }
                                     if ui.add_enabled(k0 > 0, egui::Button::new(format!("⏮ {}", t("В начало", "To the start")))).clicked() {
-                                        move_to = Some((group.clone(), Place::At(0)));
+                                        move_to = Some((group.clone(), Dest::At(0)));
                                         ui.close();
                                     }
                                     if ui.add_enabled(k1 + 1 < view.len(), egui::Button::new(format!("⏭ {}", t("В конец", "To the end")))).clicked() {
-                                        move_to = Some((group.clone(), Place::At(usize::MAX)));
+                                        move_to = Some((group.clone(), Dest::At(usize::MAX)));
                                         ui.close();
                                     }
                                 });
@@ -1016,14 +1222,18 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                         let mut hit = None;
                         row.col(|ui| {
                             // Gapless, like the stripes: halfway into the gaps.
-                            let cell = ui.max_rect().expand2(half).round_ui();
+                            // (On whole pixels: at a fractional scale the edges of
+                            // neighbours would fall beside one another.)
+                            let cell = ui.max_rect().expand2(half).round_to_pixels(ppp);
                             let mut p = ui.painter().clone();
                             let clip = cell.intersect(vp);
                             p.set_clip_rect(clip);
                             if !clip.is_positive() {
                                 p.set_opacity(0.0);
                             }
-                            let val = rows[ri].get(c).and_then(|x| x.as_ref());
+                            let draft = edit.as_ref().and_then(|e| e.drafts.cells.get(&(ri, c))).cloned();
+                            let gone = edit.as_ref().is_some_and(|e| e.drafts.gone.contains(&ri));
+                            let val = draft.as_ref().map_or_else(|| rows[ri].get(c).and_then(|x| x.as_ref()), |x| x.as_ref());
                             // NULL on a shade of its own; the chosen cell filled.
                             if val.is_none() {
                                 p.rect_filled(cell, 0.0, null_bg);
@@ -1034,12 +1244,28 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                             if sel_row == Some(ri) && !rows_picked.contains(&ri) {
                                 p.rect_filled(cell, 0.0, cross_bg);
                             }
-                            if sel == Some((ri, c)) {
-                                let edge = if keys.on { ui.visuals().selection.stroke.color } else { sel_bg };
-                                p.rect(cell, 0.0, sel_fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+                            let focus = sel == Some((ri, c));
+                            if focus || cells.contains(&(ri, c)) {
+                                p.rect_filled(cell, 0.0, if focus || cells.is_empty() { sel_fill } else { many_fill });
+                            }
+                            if focus {
+                                if clip.is_positive() {
+                                    frame = Some((cell, vp));
+                                }
                                 if kb_row.is_some() {
                                     ui.scroll_to_rect(cell, None);
                                 }
+                            }
+                            if gone || matches!(failed, Some(crate::edit::About::Changed(r) | crate::edit::About::Gone(r)) if r == ri) {
+                                p.rect_filled(cell, 0.0, gone_bg);
+                            }
+                            if draft.is_some() && !gone {
+                                p.rect_filled(cell, 0.0, changed_bg);
+                            }
+                            if let Some(ty) = edit.as_deref_mut().and_then(|e| e.typing.as_mut()).filter(|x| x.at == Place::Old(ri, c) && !x.window) {
+                                type_seen = true;
+                                typed = crate::edit_ui::type_box(ui, cell, vp, ty);
+                                return;
                             }
                             let layout = if col.numeric { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
                             ui.with_layout(layout, |ui| match val {
@@ -1048,7 +1274,11 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                                 }
                                 Some(s) => {
                                     let one = if s.contains('\n') { s.replace('\n', "⏎") } else { s.clone() };
-                                    ui.add(egui::Label::new(RichText::new(one).monospace()).truncate().selectable(false));
+                                    let mut text = RichText::new(one).monospace();
+                                    if gone {
+                                        text = text.strikethrough().color(null_color);
+                                    }
+                                    ui.add(egui::Label::new(text).truncate().selectable(false));
                                 }
                             });
                             // The whole cell clicks (over its label). (The cell's own
@@ -1063,17 +1293,40 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                             keys.clicked = true;
                         }
                         if resp.clicked() {
-                            sel = Some((ri, c));
-                            clear_picks = true;
+                            click = Some(((ri, c), resp.ctx.input(|i| i.modifiers)));
+                        }
+                        if resp.double_clicked() && !resp.ctx.input(|i| i.modifiers.any()) {
+                            todo.push(Do::Start(Place::Old(ri, c), None, false));
+                        }
+                        // A drag takes every cell from where it began.
+                        if resp.is_pointer_button_down_on() && resp.ctx.input(|i| i.pointer.primary_pressed()) {
+                            resp.ctx.data_mut(|d| d.insert_temp(drag_id, (ri, c)));
+                        }
+                        if drag_from.is_some_and(|f| f != (ri, c) || !cells.is_empty()) && resp.ctx.input(|i| i.pointer.is_decidedly_dragging()) && resp.ctx.pointer_interact_pos().is_some_and(|q| resp.rect.expand2(half).contains(q) && vp.contains(q)) {
+                            drag_to = Some((ri, c));
                         }
                         crate::nav::menu(&resp, keys.menu && sel == Some((ri, c)), |ui| {
-                            let val = rows[ri].get(c).cloned().flatten();
+                            let val = match edit.as_ref().and_then(|e| e.drafts.cells.get(&(ri, c))) {
+                                Some(x) => x.clone(),
+                                None => rows[ri].get(c).cloned().flatten(),
+                            };
+                            if cells.len() > 1 && cells.contains(&(ri, c)) {
+                                if ui.button(format!("{} ({})", t("Копировать выделенные ячейки", "Copy the picked cells"), cells.len())).clicked() {
+                                    copy_cells = Some(false);
+                                    ui.close();
+                                }
+                                if ui.button(t("Копировать выделенные с заголовками", "Copy the picked with headers")).clicked() {
+                                    copy_cells = Some(true);
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
                             if ui.button(t("Копировать значение", "Copy value")).clicked() {
                                 copy = Some(val.clone().unwrap_or_default());
                                 ui.close();
                             }
                             if ui.button(t("Копировать строку", "Copy row")).clicked() {
-                                copy = Some(view.iter().map(|&x| tsv_cell(&rows[ri][x])).collect::<Vec<_>>().join("\t"));
+                                copy_rows = Some(vec![ri]);
                                 ui.close();
                             }
                             if ui.button(t("Копировать строку как JSON", "Copy row as JSON")).clicked() {
@@ -1087,10 +1340,56 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                                     ui.close();
                                 }
                             }
+                            if let Some(e) = edit.as_ref().filter(|e| e.open()) {
+                                ui.separator();
+                                let can = e.can(c, false) && !e.drafts.gone.contains(&ri);
+                                let why = e.why_not(c, false);
+                                let at = Place::Old(ri, c);
+                                for (label, what) in [
+                                    (t("Изменить", "Edit"), Do::Start(at, None, false)),
+                                    (t("Изменить в окне…", "Edit in a window…"), Do::Start(at, None, true)),
+                                    (t("Сделать NULL", "Make it NULL"), Do::Set(at, None)),
+                                    (t("Сделать пустой строкой", "Make it an empty string"), Do::Set(at, Some(String::new()))),
+                                ] {
+                                    if ui.add_enabled(can, egui::Button::new(label)).on_disabled_hover_text(&why).clicked() {
+                                        todo.push(what);
+                                        ui.close();
+                                    }
+                                }
+                                if e.drafts.cells.contains_key(&(ri, c)) && ui.button(t("Вернуть как было", "Put back as it was")).clicked() {
+                                    todo.push(Do::Revert(ri, c));
+                                    ui.close();
+                                }
+                                if ui.button(t("Вставить сюда", "Paste here")).clicked() {
+                                    click = Some(((ri, c), egui::Modifiers::NONE));
+                                    todo.push(Do::AskPaste);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if e.fit.as_ref().is_some_and(|f| f.insert) && ui.button(format!("➕ {}", t("Новая строка из этой", "New row from this one"))).clicked() {
+                                    todo.push(Do::Duplicate(vec![ri]));
+                                    ui.close();
+                                }
+                                let gone = e.drafts.gone.contains(&ri);
+                                if e.fit.as_ref().is_some_and(|f| f.delete) && ui.button(format!("➖ {}", if gone { t("Не удалять строку", "Don't delete the row") } else { t("Удалить строку", "Delete the row") })).clicked() {
+                                    click = Some(((ri, c), egui::Modifiers::NONE));
+                                    todo.push(Do::Gone);
+                                    ui.close();
+                                }
+                            }
                         });
                     }
                 });
             });
+            // The focused cell's frame, whole, over its neighbours.
+            if let Some((cell, clip)) = frame {
+                let p = ui.painter().with_clip_rect(clip);
+                let w = (1.0 * ppp).round().max(1.0) / ppp;
+                let c = if keys.on { frame_on } else { frame_off };
+                for (a, b) in [(cell.min, egui::pos2(cell.right(), cell.top() + w)), (egui::pos2(cell.left(), cell.bottom() - w), cell.max), (cell.min, egui::pos2(cell.left() + w, cell.bottom())), (egui::pos2(cell.right() - w, cell.top()), cell.max)] {
+                    p.rect_filled(egui::Rect::from_min_max(a, b), 0.0, c);
+                }
+            }
             // The numbers, pinned at the left edge of what's in view.
             let shift = |r: egui::Rect| r.translate(egui::vec2((view_clip.left() - r.left()).max(0.0), 0.0));
             if hash_head.is_positive() {
@@ -1142,6 +1441,13 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                 let picked_row = rows_picked.contains(&ri);
                 let fill = if picked_row { sel_fill } else if sel_row == Some(ri) { head_sel } else { head_bg };
                 p.rect_filled(r, 0.0, fill);
+                if let Some(e) = &edit {
+                    if e.drafts.gone.contains(&ri) {
+                        p.rect_filled(r, 0.0, gone_bg);
+                    } else if e.drafts.cells.range((ri, 0)..(ri + 1, 0)).next().is_some() {
+                        p.rect_filled(r, 0.0, changed_bg);
+                    }
+                }
                 let color = if picked_row || sel_row == Some(ri) { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
                 p.text(egui::pos2(r.right() - 4.0, r.center().y), egui::Align2::RIGHT_CENTER, (ri + 1).to_string(), small.clone(), color);
                 p.vline(r.right() - 0.5, r.y_range(), egui::Stroke::new(1.0, edge));
@@ -1156,12 +1462,16 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                 num.context_menu(|ui| {
                     let these: Vec<usize> = if rows_picked.contains(&ri) { order.iter().copied().filter(|r| rows_picked.contains(r)).collect() } else { vec![ri] };
                     if ui.button(if these.len() > 1 { t("Копировать строки", "Copy rows") } else { t("Копировать строку", "Copy row") }).clicked() {
-                        copy = Some(these.iter().map(|&r| view.iter().map(|&x| tsv_cell(&rows[r][x])).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"));
+                        copy_rows = Some(these.clone());
                         ui.close();
                     }
                     if ui.button(t("Копировать как JSON", "Copy as JSON")).clicked() {
                         let arr: Vec<serde_json::Value> = these.iter().map(|&r| serde_json::Value::Object(view.iter().map(|&x| (cols[x].name.clone(), rows[r][x].clone().map_or(serde_json::Value::Null, serde_json::Value::String))).collect())).collect();
                         copy = Some(serde_json::to_string_pretty(&arr).unwrap_or_default());
+                        ui.close();
+                    }
+                    if edit.as_ref().is_some_and(|e| e.open() && e.fit.as_ref().is_some_and(|f| f.insert)) && ui.button(format!("➕ {}", if these.len() > 1 { t("Новые строки из этих", "New rows from these") } else { t("Новая строка из этой", "New row from this one") })).clicked() {
+                        todo.push(Do::Duplicate(these.clone()));
                         ui.close();
                     }
                 });
@@ -1171,6 +1481,89 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
         })
         .response
         .rect;
+    // Totals: a last row of the table's own, pinned at its bottom as the
+    // header is at its top.
+    let body_rect = table_rect;
+    let table_rect = if v.totals.is_empty() {
+        table_rect
+    } else {
+        let strip = egui::Rect::from_min_size(table_rect.left_bottom(), egui::vec2(table_rect.width(), footer_h));
+        ui.allocate_rect(strip, egui::Sense::hover());
+        table_rect.union(strip)
+    };
+    if !v.totals.is_empty() {
+        let strip = egui::Rect::from_min_max(body_rect.left_bottom(), table_rect.right_bottom());
+        let p = ui.painter_at(strip);
+        p.rect_filled(strip, 0.0, head_bg);
+        let mut drop: Option<Option<usize>> = None;
+        for (k, &c) in view.iter().enumerate() {
+            let head = heads[k];
+            if !head.is_positive() {
+                continue;
+            }
+            let cell = egui::Rect::from_min_max(egui::pos2(head.left() - half.x, strip.top()), egui::pos2(head.right() + half.x, strip.bottom())).round_to_pixels(ppp);
+            let room = cell.intersect(strip).with_min_x(cell.left().max(strip.left() + hash_head.width()));
+            if !room.is_positive() {
+                continue;
+            }
+            let p = p.with_clip_rect(room);
+            if sel_col == Some(c) {
+                p.rect_filled(cell, 0.0, head_sel);
+            }
+            let total = v.totals.get(&c).cloned();
+            let r = ui.interact(room, ui.id().with(("total", tab, i, c)), egui::Sense::click());
+            if r.hovered() && total.is_some() {
+                p.rect_filled(cell, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            }
+            let strong = ui.visuals().strong_text_color();
+            if let Some((a, val)) = &total {
+                // What it is, small; the value as the column's own.
+                let m = p.layout_no_wrap(a.mark().to_string(), small.clone(), ui.visuals().weak_text_color());
+                let g = p.layout_no_wrap(val.clone(), font.clone(), strong);
+                let w = m.size().x + 5.0 + g.size().x;
+                let x = if cols[c].numeric { (head.right() - w).max(head.left()) } else { head.left() };
+                let (mx, my, gy) = (m.size().x, cell.center().y - m.size().y / 2.0, cell.center().y - g.size().y / 2.0);
+                p.galley(egui::pos2(x, my), m, strong);
+                p.galley(egui::pos2(x + mx + 5.0, gy), g, strong);
+            }
+            let r = match &total {
+                Some((a, _)) => r.on_hover_text(format!("{} · {}\n{}", a.name(), cols[c].name, t("Щелчок — копировать, правый — другой итог или убрать", "Click: copy; right click: another total or remove"))),
+                None => r,
+            };
+            if let (true, Some((_, val))) = (r.clicked(), &total) {
+                copy = Some(val.clone());
+            }
+            r.context_menu(|ui| {
+                for b in Agg::ALL {
+                    if ui.button(b.name()).clicked() {
+                        agg_set = Some((vec![c], b));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if total.is_some() && ui.button(t("Убрать итог", "Remove the total")).clicked() {
+                    drop = Some(Some(c));
+                    ui.close();
+                }
+                if ui.button(t("Убрать все итоги", "Remove all totals")).clicked() {
+                    drop = Some(None);
+                    ui.close();
+                }
+            });
+        }
+        // Its sign, in the numbers' column.
+        let sign = egui::Rect::from_min_size(strip.min, egui::vec2(hash_head.width(), strip.height()));
+        p.rect_filled(sign, 0.0, head_bg);
+        p.text(sign.center(), egui::Align2::CENTER_CENTER, "Σ", small.clone(), ui.visuals().strong_text_color());
+        p.vline(sign.right() - 0.5, sign.y_range(), egui::Stroke::new(1.0, edge));
+        match drop {
+            Some(None) => v.totals.clear(),
+            Some(Some(c)) => {
+                v.totals.remove(&c);
+            }
+            None => {}
+        }
+    }
     // The header on a colour of its own; the table's corners rounded (the
     // rows' stripes cut by the panel's colour), a thin edge round it.
     {
@@ -1185,10 +1578,13 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
             p.rect_stroke(table_rect.shrink(0.5), r, egui::Stroke::new(1.0, edge), egui::StrokeKind::Middle);
         }
         p.hline(head.x_range().shrink(0.5), head.bottom(), egui::Stroke::new(1.0, edge));
+        if body_rect.bottom() < table_rect.bottom() {
+            p.hline(head.x_range().shrink(0.5), body_rect.bottom(), egui::Stroke::new(1.0, edge));
+        }
     }
     if need_bar && hash_head.is_positive() && body_clip.height() > 0.0 {
         let view_h = body_clip.height().max(1.0);
-        let track = egui::Rect::from_min_max(egui::pos2(table_rect.right() + 3.0, hash_head.bottom() + 2.0), egui::pos2(table_rect.right() + bar_room - 1.0, table_rect.bottom() - 2.0));
+        let track = egui::Rect::from_min_max(egui::pos2(table_rect.right() + 3.0, hash_head.bottom() + 2.0), egui::pos2(table_rect.right() + bar_room - 1.0, body_rect.bottom() - 2.0));
         if let Some(mut st) = egui::scroll_area::State::load(&ctx, body_scroll_id) {
             let max = (content_h - view_h).max(1.0);
             let handle_h = (track.height() * view_h / content_h).clamp(20.0_f32.min(track.height()), track.height());
@@ -1240,57 +1636,12 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
             ui.painter().line_segment([egui::pos2(x, table_rect.top()), egui::pos2(x, table_rect.bottom())], egui::Stroke::new(2.0, sel_bg));
         }
     }
-    // Totals: a row of their own under the table, under their columns.
-    if !v.totals.is_empty() {
-        let (strip, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), footer_h), egui::Sense::hover());
-        let p = ui.painter_at(strip);
-        p.rect_filled(strip, 4.0, ui.visuals().faint_bg_color);
-        p.line_segment([strip.left_top(), strip.right_top()], ui.visuals().widgets.noninteractive.bg_stroke);
-        let mut drop: Option<Option<usize>> = None;
-        for (k, &c) in view.iter().enumerate() {
-            let Some((a, val)) = v.totals.get(&c).cloned() else { continue };
-            let head = heads[k];
-            if !head.is_positive() {
-                continue;
-            }
-            let cell = egui::Rect::from_min_max(egui::pos2(head.left(), strip.top()), egui::pos2(head.right(), strip.bottom()));
-            let r = ui.interact(cell, ui.id().with(("total", tab, i, c)), egui::Sense::click());
-            if r.hovered() {
-                p.rect_filled(cell.shrink(1.0), 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
-            }
-            let strong = ui.visuals().strong_text_color();
-            let g = p.layout_no_wrap(format!("{} {val}", a.mark()), font.clone(), strong);
-            let x = if cols[c].numeric { cell.right() - 6.0 - g.size().x } else { cell.left() + 6.0 };
-            p.with_clip_rect(cell.intersect(strip)).galley(egui::pos2(x, cell.center().y - g.size().y / 2.0), g, strong);
-            let r = r.on_hover_text(format!("{} · {}\n{}", a.name(), cols[c].name, t("Щелчок — копировать, правый — другой итог или убрать", "Click: copy; right click: another total or remove")));
-            if r.clicked() {
-                copy = Some(val.clone());
-            }
-            r.context_menu(|ui| {
-                for b in Agg::ALL {
-                    if ui.button(b.name()).clicked() {
-                        agg_set = Some((vec![c], b));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                if ui.button(t("Убрать итог", "Remove the total")).clicked() {
-                    drop = Some(Some(c));
-                    ui.close();
-                }
-                if ui.button(t("Убрать все итоги", "Remove all totals")).clicked() {
-                    drop = Some(None);
-                    ui.close();
-                }
-            });
-        }
-        match drop {
-            Some(None) => v.totals.clear(),
-            Some(Some(c)) => {
-                v.totals.remove(&c);
-            }
-            None => {}
-        }
+    // The new rows, in a table like this one under it.
+    if let Some(e) = edit.as_deref_mut().filter(|e| !e.drafts.new.is_empty()) {
+        let look = NewLook { head_bg, sel_fill, edge, frame: if keys.on { frame_on } else { frame_off }, changed: crate::edit_ui::changed_bg(dark), bad: gone_bg, null_bg, small: small.clone(), num_w: hash_head.width(), heads: &heads, width: table_rect.width(), rows: new_shown, failed };
+        let (clicked, t2) = new_table(ui, (tab, i), e, &view, &cols, &look, &mut todo, &mut type_seen);
+        keys.clicked |= clicked;
+        typed = typed.or(t2);
     }
     if let Some((c, shift)) = sort_click {
         let at = v.sort.iter().position(|s| s.0 == c);
@@ -1362,9 +1713,27 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
             v.rows_picked = v.order.iter().copied().collect();
         }
     }
-    if clear_picks {
-        v.picked.clear();
-        v.rows_picked.clear();
+    if row_click.is_some() || pick.is_some() || click.is_some() {
+        if let Some(e) = edit.as_deref_mut() {
+            e.at_new = None;
+        }
+    }
+    if let Some((at, m)) = click {
+        pick_cell(v, at, m);
+    }
+    if let (Some(from), Some(to)) = (drag_from, drag_to) {
+        if from != to || !v.cells.is_empty() {
+            v.anchor = Some(from);
+            pick_to(v, to, false);
+            v.picked.clear();
+            v.rows_picked.clear();
+        }
+    }
+    if ctx.input(|i| !i.pointer.primary_down()) {
+        ctx.data_mut(|d| d.remove_temp::<(usize, usize)>(drag_id));
+    }
+    if row_click.is_some() {
+        v.cells.clear();
     }
     if let Some((r, m)) = row_click {
         if m.command || m.ctrl {
@@ -1384,23 +1753,22 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     }
     if let Some((group, a)) = agg_set {
         for c in group {
-            let val = total(v, c, a);
-            v.totals.insert(c, (a, val));
+            set_total(v, c, a);
         }
     }
     let mut moved = false;
     if let Some((mut group, place)) = move_to {
         let to = match place {
-            Place::Drop(x) => {
+            Dest::Drop(x) => {
                 // The picked ones go along when the dragged one's among them.
                 if v.picked.contains(&group[0]) {
                     group = v.cols.iter().copied().filter(|x| v.picked.contains(x)).collect();
                 }
                 slot(&heads, x)
             }
-            Place::Left => v.cols.iter().position(|x| group.contains(x)).unwrap_or(0).saturating_sub(1),
-            Place::Right => v.cols.iter().rposition(|x| group.contains(x)).map_or(0, |k| k + 2),
-            Place::At(k) => k,
+            Dest::Left => v.cols.iter().position(|x| group.contains(x)).unwrap_or(0).saturating_sub(1),
+            Dest::Right => v.cols.iter().rposition(|x| group.contains(x)).map_or(0, |k| k + 2),
+            Dest::At(k) => k,
         };
         moved = move_cols(&mut v.cols, &group, to);
     }
@@ -1408,26 +1776,409 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
         v.filter = f;
         reorder(v);
     }
-    v.sel = sel;
+    v.edit = edit;
+    // Typing's end: taken (or not), the focus moved on.
+    let name = v.edit.as_ref().and_then(|e| e.typing.as_ref()).filter(|x| x.window).map(|x| match x.at {
+        Place::Old(_, c) | Place::New(_, c) => cols[c].name.clone(),
+    });
+    if let Some(name) = name {
+        type_seen = true;
+        if let Some(ty) = v.edit.as_deref_mut().and_then(|e| e.typing.as_mut()) {
+            typed = crate::edit_ui::type_window(&ctx, &name, ty);
+        }
+    }
+    if v.edit.as_ref().is_some_and(|e| e.typing.is_some()) && !type_seen && typed.is_none() {
+        // (Scrolled out of sight.)
+        crate::edit_ui::take(v);
+    }
+    match typed {
+        Some(None) => {
+            if let Some(e) = v.edit.as_deref_mut() {
+                e.typing = None;
+            }
+        }
+        Some(Some(go)) => {
+            let at = v.edit.as_ref().and_then(|e| e.typing.as_ref()).map(|x| x.at);
+            crate::edit_ui::take(v);
+            move_on(v, at, go);
+        }
+        None => {}
+    }
+    for d in todo {
+        match d {
+            Do::Start(at, text, window) => {
+                crate::edit_ui::take(v);
+                if let Err(m) = crate::edit_ui::start(v, at, text, window) {
+                    keys.say = Some(m);
+                }
+                ctx.request_repaint();
+            }
+            Do::Set(at, val) => crate::edit_ui::set(v, at, val),
+            Do::Unset(k, c) => {
+                if let Some(e) = v.edit.as_deref_mut().filter(|e| e.open() && k < e.drafts.new.len()) {
+                    e.keep();
+                    e.drafts.new[k][c] = New::Unset;
+                }
+            }
+            Do::Revert(r, c) => {
+                if let Some(e) = v.edit.as_deref_mut().filter(|e| e.open()) {
+                    e.keep();
+                    e.drafts.cells.remove(&(r, c));
+                }
+            }
+            Do::Gone => crate::edit_ui::toggle_gone(v),
+            Do::Duplicate(rs) => crate::edit_ui::duplicate(v, &rs),
+            Do::Paste(text) => {
+                let clip = ctx.data(|d| d.get_temp::<std::sync::Arc<crate::edit_ui::Clip>>(crate::edit_ui::clip_id()));
+                crate::edit_ui::paste(v, &text, clip.as_deref());
+            }
+            Do::AskPaste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+            Do::Undo => {
+                if let Some(e) = v.edit.as_deref_mut().filter(|e| e.open()) {
+                    e.back();
+                }
+            }
+        }
+    }
     if let Some(s) = copy {
         ctx.copy_text(s);
     }
-    // Ctrl+C (when no text field has focus): the picked rows, else the
-    // chosen cell.
-    let typing = ctx.memory(|m| m.focused().is_some());
-    if !typing && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
-        if !v.rows_picked.is_empty() {
-            let text = v.order.iter().filter(|r| v.rows_picked.contains(r)).map(|&r| v.cols.iter().map(|&x| tsv_cell(&v.table.rows[r][x])).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n");
-            ctx.copy_text(text);
+    let whole = |v: &ResultView, rs: &[usize]| rs.iter().map(|&r| v.cols.iter().map(|&c| crate::edit_ui::shown(v, r, c)).collect()).collect::<Vec<Vec<_>>>();
+    if let Some(rs) = copy_rows {
+        crate::edit_ui::copy(&ctx, whole(v, &rs));
+    }
+    if let Some(heads) = copy_cells {
+        let (cs, grid) = picked_grid(v);
+        if heads {
+            let mut s = cs.iter().map(|&c| cols[c].name.clone()).collect::<Vec<_>>().join("\t");
+            for r in &grid {
+                s.push('\n');
+                s += &r.iter().map(tsv_cell).collect::<Vec<_>>().join("\t");
+            }
+            ctx.copy_text(s);
+        } else {
+            crate::edit_ui::copy(&ctx, grid);
+        }
+    }
+    // Ctrl+C (when no text field has focus): the picked rows, columns,
+    // cells, else the chosen cell.
+    let busy = ctx.memory(|m| m.focused().is_some());
+    if !busy && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+        let new = v.edit.as_ref().and_then(|e| Some((e, e.at_new?))).and_then(|(e, (k, c))| Some(match e.drafts.new.get(k)?.get(*v.cols.get(c)?)? {
+            New::Text(s) => Some(s.clone()),
+            _ => None,
+        }));
+        if let Some(x) = new {
+            crate::edit_ui::copy(&ctx, vec![vec![x]]);
+        } else if !v.rows_picked.is_empty() {
+            let rs: Vec<usize> = v.order.iter().copied().filter(|r| v.rows_picked.contains(r)).collect();
+            crate::edit_ui::copy(&ctx, whole(v, &rs));
         } else if !v.picked.is_empty() {
             let group: Vec<usize> = v.cols.iter().copied().filter(|x| v.picked.contains(x)).collect();
             ctx.copy_text(v.order.iter().map(|&r| group.iter().map(|&x| tsv_cell(&v.table.rows[r][x])).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"));
-        } else if let Some((r, c)) = v.sel {
-            ctx.copy_text(v.table.rows[r][c].clone().unwrap_or_default());
+        } else if v.cells.len() > 1 {
+            crate::edit_ui::copy(&ctx, picked_grid(v).1);
+        } else if let Some((r, c)) = v.sel.filter(|s| s.0 < v.table.rows.len()) {
+            crate::edit_ui::copy(&ctx, vec![vec![crate::edit_ui::shown(v, r, c)]]);
         }
     }
     keys.moved = moved;
     keys
+}
+
+/// The keys that change the rows: typing, F2, Enter begin a cell's edit,
+/// Delete makes it NULL, Insert adds a row, Ctrl+V pastes, Ctrl+Z undoes.
+fn edit_keys(ctx: &egui::Context, v: &ResultView, keys: &mut Keys, todo: &mut Vec<Do>) {
+    use egui::{Event, Key, Modifiers as M};
+    let Some(e) = v.edit.as_deref() else { return };
+    let at = match e.at_new {
+        Some((k, c)) => v.cols.get(c).map(|&c| Place::New(k, c)),
+        None => v.sel.map(|(r, c)| Place::Old(r, c)),
+    };
+    ctx.input_mut(|i| {
+        if i.consume_key(M::COMMAND, Key::Z) {
+            todo.push(Do::Undo);
+        }
+        if i.consume_key(M::NONE, Key::Insert) {
+            keys.add = true;
+        }
+        let Some(at) = at else { return };
+        if i.consume_key(M::NONE, Key::F2) || !i.modifiers.any() && i.consume_key(M::NONE, Key::Enter) {
+            todo.push(Do::Start(at, None, false));
+        }
+        if i.consume_key(M::NONE, Key::Delete) || i.consume_key(M::NONE, Key::Backspace) {
+            match at {
+                Place::New(k, c) => todo.push(Do::Unset(k, c)),
+                Place::Old(..) if v.cells.len() > 1 => todo.extend(v.cells.iter().map(|&(r, c)| Do::Set(Place::Old(r, c), None))),
+                _ => todo.push(Do::Set(at, None)),
+            }
+        }
+        i.events.retain(|ev| match ev {
+            Event::Paste(s) => {
+                todo.push(Do::Paste(s.clone()));
+                false
+            }
+            Event::Text(s) if !s.chars().all(char::is_control) => {
+                match todo.last_mut() {
+                    Some(Do::Start(_, Some(had), _)) => had.push_str(s),
+                    _ => todo.push(Do::Start(at, Some(s.clone()), false)),
+                }
+                false
+            }
+            _ => true,
+        });
+    });
+}
+
+/// The arrows in the new rows (↑ from the first: back to the table).
+fn new_row_keys(ctx: &egui::Context, v: &mut ResultView, want: &mut Option<usize>) {
+    use egui::{Key, Modifiers as M};
+    let cols = v.cols.len();
+    let Some(e) = v.edit.as_deref_mut() else { return };
+    let (Some((mut k, mut c)), n) = (e.at_new, e.drafts.new.len()) else { return };
+    if n == 0 {
+        e.at_new = None;
+        return;
+    }
+    let mut up = false;
+    ctx.input_mut(|i| {
+        if i.consume_key(M::NONE, Key::ArrowUp) {
+            up = k == 0;
+            k = k.saturating_sub(1);
+        } else if i.consume_key(M::NONE, Key::ArrowDown) {
+            k = (k + 1).min(n - 1);
+        } else if i.consume_key(M::SHIFT, Key::Tab) || i.consume_key(M::NONE, Key::ArrowLeft) {
+            c = c.saturating_sub(1);
+        } else if i.consume_key(M::NONE, Key::Tab) || i.consume_key(M::NONE, Key::ArrowRight) {
+            c = (c + 1).min(cols - 1);
+        } else if i.consume_key(M::NONE, Key::Home) {
+            c = 0;
+        } else if i.consume_key(M::NONE, Key::End) {
+            c = cols - 1;
+        }
+    });
+    if up && !v.order.is_empty() {
+        e.at_new = None;
+        let to = (v.order[v.order.len() - 1], v.cols[c]);
+        pick_cell(v, to, M::NONE);
+        v.reveal = true;
+    } else if e.at_new != Some((k, c)) {
+        e.at_new = Some((k, c));
+        *want = v.cols.get(c).copied();
+    }
+}
+
+/// The focus moves on from the cell typed in.
+fn move_on(v: &mut ResultView, at: Option<Place>, go: crate::edit_ui::Go) {
+    use crate::edit_ui::Go;
+    if go == Go::Stay {
+        return;
+    }
+    let side = |c: usize, n: usize| match go {
+        Go::Right => (c + 1).min(n - 1),
+        Go::Left => c.saturating_sub(1),
+        _ => c,
+    };
+    let (nr, nc) = (v.order.len(), v.cols.len());
+    match at {
+        Some(Place::Old(r, c)) => {
+            if let Some((r, c)) = v.order.iter().position(|x| *x == r).zip(v.cols.iter().position(|x| *x == c)) {
+                let r = if go == Go::Down { (r + 1).min(nr - 1) } else { r };
+                let to = (v.order[r], v.cols[side(c, nc)]);
+                pick_cell(v, to, egui::Modifiers::NONE);
+            }
+        }
+        Some(Place::New(k, c)) => {
+            if let (Some(c), Some(e)) = (v.cols.iter().position(|x| *x == c), v.edit.as_deref_mut()) {
+                let k = if go == Go::Down { (k + 1).min(e.drafts.new.len().saturating_sub(1)) } else { k };
+                e.at_new = Some((k, side(c, nc)));
+            }
+        }
+        None => {}
+    }
+    v.reveal = true;
+}
+
+/// How the new rows' table looks: after the one above it.
+struct NewLook<'a> {
+    head_bg: Color32,
+    sel_fill: Color32,
+    edge: Color32,
+    frame: Color32,
+    changed: Color32,
+    bad: Color32,
+    null_bg: Color32,
+    small: egui::FontId,
+    num_w: f32,
+    heads: &'a [egui::Rect],
+    width: f32,
+    rows: usize,
+    failed: Option<crate::edit::About>,
+}
+
+/// The new rows, each under the columns of the table above (they scroll
+/// sideways together). Back: clicked; typing's end.
+#[allow(clippy::too_many_arguments)]
+fn new_table(ui: &mut egui::Ui, id: (&str, usize), e: &mut crate::edit::Edit, view: &[usize], cols: &[crate::db::Col], look: &NewLook, todo: &mut Vec<Do>, type_seen: &mut bool) -> (bool, Option<Option<crate::edit_ui::Go>>) {
+    let ctx = ui.ctx().clone();
+    let ppp = ctx.pixels_per_point();
+    let (mut clicked, mut typed) = (false, None);
+    let at0 = ui.cursor().min + egui::vec2(0.0, 2.0);
+    let rect = egui::Rect::from_min_size(at0, egui::vec2(look.width, 22.0 * (look.rows as f32 + 1.0)));
+    ui.allocate_rect(rect, egui::Sense::hover());
+    let n = e.drafts.new.len();
+    let most = n.saturating_sub(look.rows);
+    if ui.rect_contains_pointer(rect) && most > 0 {
+        let dy = ctx.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+        let gather = ui.id().with(("new-rows-wheel", id));
+        let sum = ctx.data(|d| d.get_temp::<f32>(gather)).unwrap_or(0.0) - dy;
+        let step = (sum / 22.0).trunc();
+        ctx.data_mut(|d| d.insert_temp(gather, sum - step * 22.0));
+        e.new_from = (e.new_from as f32 + step).max(0.0) as usize;
+    }
+    // The focused row in sight, once it's another one.
+    let seen = ui.id().with(("new-rows-focus", id));
+    if let Some((k, _)) = e.at_new {
+        if ctx.data(|d| d.get_temp::<(usize, usize)>(seen)) != Some((k, n)) {
+            ctx.data_mut(|d| d.insert_temp(seen, (k, n)));
+            e.new_from = e.new_from.min(k).max((k + 1).saturating_sub(look.rows));
+        }
+    }
+    e.new_from = e.new_from.min(most);
+    let strong = ui.visuals().strong_text_color();
+    let weak = ui.visuals().weak_text_color();
+    let red = Color32::from_rgb(230, 90, 90);
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let half = ui.spacing().item_spacing.x * 0.5;
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 6.0, ui.visuals().faint_bg_color);
+    let line = |k: usize| egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 22.0 * k as f32), egui::vec2(rect.width(), 22.0));
+    let body = rect.with_min_x(rect.left() + look.num_w);
+    // Its header: the same columns, green by the plus.
+    p.rect_filled(line(0), egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, look.head_bg);
+    p.text(egui::pos2(rect.left() + look.num_w * 0.5, line(0).center().y), egui::Align2::CENTER_CENTER, "+", egui::TextStyle::Body.resolve(ui.style()), crate::ui::GREEN);
+    for (k, &c) in view.iter().enumerate() {
+        let h = look.heads[k];
+        if !h.is_positive() {
+            continue;
+        }
+        let x = egui::Rangef::new(h.left() - half, h.right() + half);
+        let column = egui::Rect::from_x_y_ranges(x, rect.y_range()).round_to_pixels(ppp);
+        let clip = column.intersect(body);
+        if !clip.is_positive() {
+            continue;
+        }
+        let pc = p.with_clip_rect(clip);
+        pc.text(egui::pos2(h.left(), line(0).center().y), egui::Align2::LEFT_CENTER, &cols[c].name, egui::TextStyle::Body.resolve(ui.style()), if e.can(c, true) { strong } else { weak });
+        for row in e.new_from..(e.new_from + look.rows).min(n) {
+            let cell = egui::Rect::from_x_y_ranges(column.x_range(), line(row - e.new_from + 1).y_range()).round_to_pixels(ppp);
+            let here = e.at_new == Some((row, k));
+            if let Some(ty) = e.typing.as_mut().filter(|x| x.at == Place::New(row, c) && !x.window) {
+                *type_seen = true;
+                typed = crate::edit_ui::type_box(ui, cell, body, ty);
+                continue;
+            }
+            let val = e.drafts.new[row][c].clone();
+            let can = e.can(c, true);
+            let fault = if can { e.new_fault(c, &val) } else { None };
+            let told = look.failed == Some(crate::edit::About::Added(row));
+            if let Some(bg) = match &val {
+                New::Text(_) => Some(look.changed),
+                New::Null => Some(look.null_bg),
+                New::Unset => None,
+            } {
+                pc.rect_filled(cell, 0.0, bg);
+            }
+            if told {
+                pc.rect_filled(cell, 0.0, look.bad);
+            }
+            if here {
+                pc.rect_filled(cell, 0.0, look.sel_fill);
+                pc.rect_stroke(cell, 0.0, egui::Stroke::new(1.0, look.frame), egui::StrokeKind::Inside);
+            }
+            let (text, f, color) = match &val {
+                New::Text(s) => (s.replace('\n', "⏎"), font.clone(), if fault.is_some() { red } else { ui.visuals().text_color() }),
+                New::Null => ("NULL".into(), look.small.clone(), if fault.is_some() { red } else { weak }),
+                New::Unset => {
+                    let x = e.col(c);
+                    let s = if !can {
+                        "—"
+                    } else if x.is_some_and(|x| x.auto) {
+                        t("авто", "auto")
+                    } else if x.is_some_and(|x| x.default) {
+                        t("по умолчанию", "default")
+                    } else if fault.is_some() {
+                        t("нужно", "needed")
+                    } else {
+                        "NULL"
+                    };
+                    (s.into(), look.small.clone(), if fault.is_some() { red } else { weak })
+                }
+            };
+            let g = pc.layout_no_wrap(crate::app::head(&text, 400), f, color);
+            let x = if cols[c].numeric && matches!(val, New::Text(_)) { (h.right() - g.size().x).max(h.left()) } else { h.left() };
+            pc.galley(egui::pos2(x, cell.center().y - g.size().y * 0.5), g, color);
+            let r = ui.interact(cell.intersect(clip), ui.id().with(("new-cell", id, row, c)), egui::Sense::click());
+            let r = match (&fault, can) {
+                (_, false) => r.on_hover_text(e.why_not(c, true)),
+                (Some(m), _) => r.on_hover_text(m),
+                _ => r,
+            };
+            if r.clicked() || r.secondary_clicked() {
+                clicked = true;
+                e.at_new = Some((row, k));
+            }
+            if r.double_clicked() {
+                todo.push(Do::Start(Place::New(row, c), None, false));
+            }
+            r.context_menu(|ui| {
+                let at = Place::New(row, c);
+                for (label, what) in [
+                    (t("Изменить", "Edit"), Do::Start(at, None, false)),
+                    (t("Изменить в окне…", "Edit in a window…"), Do::Start(at, None, true)),
+                    (t("Сделать NULL", "Make it NULL"), Do::Set(at, None)),
+                    (t("Сделать пустой строкой", "Make it an empty string"), Do::Set(at, Some(String::new()))),
+                    (t("Не задавать (по умолчанию)", "Leave it out (the default)"), Do::Unset(row, c)),
+                ] {
+                    if ui.add_enabled(can, egui::Button::new(label)).clicked() {
+                        todo.push(what);
+                        ui.close();
+                    }
+                }
+                if ui.button(t("Вставить сюда", "Paste here")).clicked() {
+                    todo.push(Do::AskPaste);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(format!("➖ {}", t("Убрать новую строку", "Remove the new row"))).clicked() {
+                    todo.push(Do::Gone);
+                    ui.close();
+                }
+            });
+        }
+    }
+    for row in e.new_from..(e.new_from + look.rows).min(n) {
+        let l = line(row - e.new_from + 1);
+        let num = l.with_max_x(l.left() + look.num_w);
+        p.rect_filled(num, 0.0, if e.at_new.is_some_and(|a| a.0 == row) { look.sel_fill } else { look.head_bg });
+        p.text(egui::pos2(num.right() - 4.0, num.center().y), egui::Align2::RIGHT_CENTER, format!("+{}", row + 1), look.small.clone(), weak);
+        let r = ui.interact(num, ui.id().with(("new-num", id, row)), egui::Sense::click()).on_hover_text(t("Новая строка: вставить скопированную — Ctrl+V", "A new row: paste a copied one with Ctrl+V"));
+        if r.clicked() {
+            clicked = true;
+            e.at_new = Some((row, 0));
+        }
+    }
+    p.vline(rect.left() + look.num_w - 0.5, rect.y_range(), egui::Stroke::new(1.0, look.edge));
+    p.hline(rect.x_range(), line(0).bottom(), egui::Stroke::new(1.0, look.edge));
+    if most > 0 {
+        // Which of them are in sight.
+        let h = rect.height() - 24.0;
+        let y = line(0).bottom() + 1.0 + h * e.new_from as f32 / n as f32;
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.right() - 5.0, y), egui::vec2(3.0, h * look.rows as f32 / n as f32)), 1.5, weak);
+    }
+    corners(&p, rect, 6.0, ui.visuals().panel_fill);
+    p.rect_stroke(rect.shrink(0.5), 6.0, egui::Stroke::new(1.0, crate::ui::GREEN.gamma_multiply(0.55)), egui::StrokeKind::Middle);
+    (clicked, typed)
 }
 
 /// A second press within this long of a click on the same header arms its move.
@@ -1440,7 +2191,7 @@ fn with_head(cols: &[crate::db::Col], group: &[usize], rows: &[Vec<Option<String
 }
 
 /// Where columns go.
-enum Place {
+enum Dest {
     /// Dropped at this x.
     Drop(f32),
     Left,

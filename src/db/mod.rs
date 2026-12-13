@@ -514,6 +514,16 @@ pub trait Session: Send {
     fn kill(&mut self, _id: &str) -> Res<()> {
         Err(Failure::new("not supported"))
     }
+    /// The table a result's rows come from, as their changes need it:
+    /// found as the session sees it, with the user's rights on it. Err: why
+    /// it can't be changed at all.
+    fn edit_target(&mut self, _schema: Option<&str>, _table: &str) -> Res<crate::edit::Target> {
+        Err(Failure::new("not supported"))
+    }
+    /// Oracle: the address of the row the last INSERT made.
+    fn last_rowid(&mut self) -> Option<String> {
+        None
+    }
     /// Commits (or rolls back) the open transaction.
     fn finish(&mut self, _commit: bool) -> Res<()> {
         Err(Failure::new("transactions aren't supported"))
@@ -676,6 +686,12 @@ pub enum Req {
     Values { schema: String, table: String, column: String, sql: String },
     /// What the server says of a table, for its card.
     About { schema: String, table: String },
+    /// What can be done with the rows of a result (`id`: whose lock asks).
+    EditTarget { id: u64, schema: Option<String>, table: String },
+    /// A result's changes: all of them and the commit, or none. `first`:
+    /// the table as it was named in the statement, and the schema it was
+    /// found in when the lock came off (it must still lead there).
+    Edit { id: u64, ops: Vec<crate::edit::Op>, first: (Option<String>, String, String) },
     Tx(TxOp),
     /// The server's session `id` ended (from the other session).
     Kill { id: String },
@@ -751,6 +767,10 @@ pub enum What {
     Values { schema: String, table: String, column: String, values: Vec<(String, u64)> },
     /// (Couldn't tell: empty.)
     About { schema: String, table: String, about: About },
+    EditTarget { id: u64, target: Result<crate::edit::Target, String> },
+    /// Each statement's row as it's now (None: not read again); or which
+    /// one failed (None: not one's fault) and why.
+    Edited { id: u64, result: Result<Vec<Option<Vec<Option<String>>>>, (Option<usize>, String)> },
     /// Where the transaction stands (after a run or a commit).
     Tx { auto: bool, pending: bool },
     TxDone { op: TxOp, result: Result<(), String> },
@@ -982,6 +1002,117 @@ struct Shared {
     current: Arc<Mutex<u64>>,
     dropped: Arc<Mutex<std::collections::HashSet<u64>>>,
     scopes: Scopes,
+}
+
+/// A result's changes written and committed, each checked to touch one
+/// row; on any failure nothing of them stays (with ClickHouse, which has
+/// no transactions, the rows are all looked up before the first is
+/// written). In a transaction that held changes already those stay, to be
+/// committed later or rolled back.
+#[allow(clippy::type_complexity)]
+fn apply_edit(s: &mut dyn Session, ops: &[crate::edit::Op], first: &(Option<String>, String, String), kind: Kind, auto: bool, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<Option<Vec<Option<String>>>>, (Option<usize>, Failure)> {
+    use crate::edit::Back;
+    use crate::i18n::t;
+    let found = s.edit_target(first.0.as_deref(), &first.1).map_err(|f| (None, f))?;
+    if found.schema != first.2 {
+        return Err((None, Failure::new(format!("{}: {} ≠ {}", t("В этой сессии имя таблицы ведёт в другую схему — ничего не записано", "In this session the table's name leads to another schema: nothing was written"), found.schema, first.2))));
+    }
+    let many = |n: u64| {
+        Failure::new(if n == 0 {
+            t("Такой строки в таблице больше нет: её изменили или удалили после загрузки. Ничего не записано — выполните запрос снова", "There's no such row in the table any more: it was changed or deleted since it was loaded. Nothing was written: run the statement again").to_string()
+        } else {
+            format!("{} ({n}). {}", t("Под строку подходят несколько одинаковых", "Several rows alike match the row"), t("Ничего не записано", "Nothing was written"))
+        })
+    };
+    let tx = kind.transactions();
+    let had = tx && !auto && s.pending();
+    fn count(s: &mut dyn Session, q: &str) -> Res<u64> {
+        match s.run_limit(q, 1, &mut |_| {})? {
+            Outcome::Rows(tb) => Ok(tb.rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref()).and_then(|v| v.parse().ok()).unwrap_or(0)),
+            Outcome::Done(_) => Ok(0),
+        }
+    }
+    if !tx {
+        for (k, op) in ops.iter().enumerate() {
+            if let Some(q) = &op.probe {
+                match count(s, q) {
+                    Ok(1) => {}
+                    Ok(n) => return Err((Some(k), many(n))),
+                    Err(f) => return Err((Some(k), f)),
+                }
+            }
+        }
+    }
+    let mut done = 0;
+    let mut body = |s: &mut dyn Session| -> Result<Vec<Option<Vec<Option<String>>>>, (Option<usize>, Failure)> {
+        if tx {
+            if had {
+                s.run_limit("SAVEPOINT zapros_edit", 0, &mut |_| {}).map_err(|f| (None, f))?;
+            } else {
+                s.set_auto(false);
+            }
+        }
+        let mut out = Vec::new();
+        for (k, op) in ops.iter().enumerate() {
+            let at = |f: Failure| (Some(k), f);
+            if stop.load(Ordering::Relaxed) {
+                return Err(at(Failure::new(t("Остановлено", "Stopped"))));
+            }
+            if tx && let Some(q) = &op.probe {
+                match count(s, q).map_err(at)? {
+                    1 => {}
+                    n => return Err(at(many(n))),
+                }
+            }
+            if tx {
+                s.tx_before(&op.sql).map_err(at)?;
+            }
+            let r = s.run_limit(&op.sql, 10, &mut |_| {});
+            if tx && !r.as_ref().is_err_and(|f| f.lost) {
+                s.tx_after(&op.sql, r.is_ok());
+            }
+            let r = r.map_err(at)?;
+            done = k + 1;
+            let first = |tb: Table| tb.rows.into_iter().next();
+            let n = match &r {
+                Outcome::Rows(tb) => tb.rows.len() as u64 + u64::from(tb.more),
+                Outcome::Done(n) => if op.probe.is_some() { 1 } else { n.unwrap_or(1) },
+            };
+            if n != 1 && (tx || !op.insert) {
+                return Err(at(if op.insert { Failure::new(t("Строка не добавилась (её не пустил триггер или правило)", "The row wasn't added (a trigger or a rule kept it out)")) } else { many(n) }));
+            }
+            // (Written already: not read again is no failure.)
+            let read = |s: &mut dyn Session, q: &str| match s.run_limit(q, 2, &mut |_| {}) {
+                Ok(Outcome::Rows(tb)) if tb.rows.len() == 1 => first(tb),
+                _ => None,
+            };
+            out.push(match (&op.back, r) {
+                (Back::Itself, Outcome::Rows(tb)) => first(tb),
+                (Back::Select(q), _) if k < 300 => read(s, q),
+                (Back::Rowid(q), _) if k < 300 => s.last_rowid().and_then(|id| read(s, &format!("{q}'{id}'"))),
+                _ => None,
+            });
+        }
+        if tx {
+            s.finish(true).map_err(|f| (None, f))?;
+        }
+        Ok(out)
+    };
+    let mut r = body(s);
+    if tx {
+        if let Err((_, f)) = &r && !f.lost {
+            let undone = if had { s.run_limit("ROLLBACK TO SAVEPOINT zapros_edit", 0, &mut |_| {}).map(|_| ()) } else { s.finish(false) };
+            if undone.is_err() {
+                s.finish(false).ok();
+            }
+        }
+        if auto && !r.as_ref().is_err_and(|(_, f)| f.lost) {
+            s.set_auto(true);
+        }
+    } else if let Err((_, f)) = &mut r && done > 0 {
+        f.message = format!("{}\n{}: {done} / {}", f.message, t("База без транзакций — записано до ошибки", "The database has no transactions: written before the error"), ops.len());
+    }
+    r
 }
 
 fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, ctx: egui::Context, generation: u64, sh: Shared) {
@@ -1309,6 +1440,30 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
                 // (Can't tell: none, not asked again soon.)
                 let parts = if ensure(&mut session) { session.as_mut().unwrap().partitions((!schema.is_empty()).then_some(schema.as_str()), &table).unwrap_or_default() } else { Vec::new() };
                 tell(What::Partitions { schema, table, parts });
+            }
+            Req::EditTarget { id, schema, table } => {
+                let target = if ensure(&mut session) { session.as_mut().unwrap().edit_target(schema.as_deref(), &table) } else { Err(Failure::new("no connection")) };
+                if target.as_ref().is_err_and(|f| f.lost) {
+                    session = None;
+                }
+                tell(What::EditTarget { id, target: target.map_err(|f| f.message) });
+            }
+            Req::Edit { id, ops, first } => {
+                stop.store(false, Ordering::Relaxed);
+                let result = if ensure(&mut session) {
+                    let s = session.as_mut().unwrap();
+                    let r = apply_edit(s.as_mut(), &ops, &first, spec.kind, auto.get(), &stop);
+                    if r.as_ref().is_err_and(|(_, f)| f.lost) {
+                        session = None;
+                    }
+                    r.map_err(|(k, f)| (k, f.message))
+                } else {
+                    Err((None, "no connection".to_string()))
+                };
+                tell(What::Edited { id, result });
+                if !auto.get() && let Some(s) = session.as_mut() {
+                    tell(What::Tx { auto: false, pending: s.pending() });
+                }
             }
             Req::About { schema, table } => {
                 let about = if ensure(&mut session) { session.as_mut().unwrap().about(&schema, &table).unwrap_or_default() } else { About::default() };

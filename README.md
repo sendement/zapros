@@ -385,6 +385,19 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   file) shows its specification and body as two sub-tabs (Alt+1 / Alt+2),
   each run (compiled) on its own and saved together; the script's "/"
   after each is left out on screen and put back when they're joined.
+- **Changing rows in the table** (a tab's or a notebook cell's): the lock
+  above the table, shut by default. Opening it asks the server whether the
+  table may be changed: a view, a joined or grouped query, a read-only
+  connection or no rights are told at once and the lock stays shut. Then
+  type over a cell (F2, Enter or a double click edit it, Delete makes it
+  NULL, Ctrl+Z takes back), `+` adds a row in a small table below, `−`
+  marks the row in focus for deletion; a copied row pastes into a new one,
+  without its self-made id. Nothing is sent before Commit: everything goes
+  in one transaction, each change must meet exactly one row, and a failure
+  writes nothing and shows the row at fault. Rows are found by the primary
+  or a unique key, ROWID / ctid, or by all their columns. ClickHouse has no
+  transactions: there it's Apply, asked about first. Running again, closing
+  or locking over changes not written asks too.
 - **No mouse needed**: F6 / Shift+F6 go round the editor, the object tree,
   the results and the structure panel (Ctrl+Shift+E — the tree,
   Ctrl+Shift+R — the results, Esc — back to the code). The tree: ↑ ↓ ← →,
@@ -683,8 +696,8 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   any size, in the memory of one batch; XLSX too, sheets past a million
   rows go on in the next file), its progress beside the table. Totals on demand: a column header's
   right-click menu has Σ Totals → sum / min / max / average / count, the
-  value shows in a row of its own under the table (right click there for
-  another or to remove it), worked out again only when the rows change.
+  value shows in the table's own last row, pinned at the bottom as the
+  header is at the top (right click there for another or to remove it), worked out again only when the rows change.
   Sorting by several columns (the header's little square opens under the
   mouse into ▲ ▼ ✕; Shift adds a level, the menu too). Columns are picked
   by a click anywhere on their header (Ctrl / Shift for several, or a
@@ -692,7 +705,9 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   or from the menu (which also copies them, with their names or without);
   the `#` corner picks the whole table (its menu copies it all); the order is kept for the next
   runs giving the same columns, and export follows it. A clicked cell
-  lights its row and its column's header, the cell itself deeper; rows are
+  lights its row and its column's header, the cell itself deeper; Ctrl+click
+  adds single cells, Shift+click (Shift+arrows, a drag) takes all between,
+  with their count, sum, average, min and max above the table; rows are
   picked by their number (Ctrl / Shift for several; Ctrl+C copies them, or
   the picked columns).
   The narrow number column stays pinned at the left when the table scrolls
