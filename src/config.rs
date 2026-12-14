@@ -418,6 +418,27 @@ pub struct Tab {
     /// An object's code from the database: locked against typing (true),
     /// or unlocked by hand. None: a script of one's own, no lock.
     pub lock: Option<bool>,
+    /// The object its code is of, and what the code was in the database
+    /// (see `crate::drift`).
+    pub origin: Option<Origin>,
+}
+
+/// Where a tab's code came from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    pub conn: String,
+    pub path: Vec<String>,
+    pub kind: crate::db::ObjKind,
+    /// Marks the database's text as last taken in, word for word.
+    #[serde(default)]
+    pub mark: u64,
+    /// That text as a tab shows it: the specification (or all there is),
+    /// the body.
+    #[serde(default)]
+    pub base: [String; 2],
+    /// Run from this tab since: the next change found there is its own.
+    #[serde(default)]
+    pub applied: [bool; 2],
 }
 
 /// Two queries compared: their texts, their plans, their results.
@@ -626,7 +647,7 @@ impl Notebook {
 
 impl Default for Tab {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None, compare: None, dash: None, lock: None }
+        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None, compare: None, dash: None, lock: None, origin: None }
     }
 }
 

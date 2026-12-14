@@ -82,10 +82,91 @@ fn align(n: usize, m: usize, common: &[(usize, usize)]) -> Vec<Line> {
     out
 }
 
+/// The lines in common. Long texts are cut at the lines each has once
+/// (the longest run of them in both), so the table stays small.
+fn common_lines(a: &[&str], b: &[&str], off: (usize, usize), out: &mut Vec<(usize, usize)>) {
+    let eq = |x: &&str, y: &&str| x.trim_end() == y.trim_end();
+    let pre = a.iter().zip(b).take_while(|(x, y)| eq(x, y)).count();
+    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| eq(x, y)).count();
+    let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    out.extend((0..pre).map(|i| (off.0 + i, off.1 + i)));
+    let mid = (off.0 + pre, off.1 + pre);
+    if am.len() * bm.len() <= 2_000_000 {
+        out.extend(lcs(am, bm, eq).into_iter().map(|(i, j)| (mid.0 + i, mid.1 + j)));
+    } else {
+        // Lines once here and once there, by their place here.
+        let mut seen: HashMap<&str, ([usize; 2], [usize; 2])> = HashMap::new();
+        for (k, side) in [am, bm].into_iter().enumerate() {
+            for (i, s) in side.iter().enumerate() {
+                let e = seen.entry(s.trim_end()).or_default();
+                e.0[k] += 1;
+                e.1[k] = i;
+            }
+        }
+        let mut once: Vec<(usize, usize)> = seen.into_values().filter(|e| e.0 == [1, 1]).map(|e| (e.1[0], e.1[1])).collect();
+        once.sort_unstable();
+        // The longest run going down on both sides.
+        let mut tails: Vec<usize> = Vec::new();
+        let mut back = vec![usize::MAX; once.len()];
+        for (k, p) in once.iter().enumerate() {
+            let at = tails.partition_point(|&t| once[t].1 < p.1);
+            if at > 0 {
+                back[k] = tails[at - 1];
+            }
+            if at == tails.len() { tails.push(k) } else { tails[at] = k }
+        }
+        let mut run = Vec::new();
+        let mut k = tails.last().copied().unwrap_or(usize::MAX);
+        while k != usize::MAX {
+            run.push(once[k]);
+            k = back[k];
+        }
+        run.reverse();
+        let (mut i, mut j) = (0, 0);
+        // (None: nothing in common in between.)
+        if !run.is_empty() {
+            for (x, y) in run {
+                common_lines(&am[i..x], &bm[j..y], (mid.0 + i, mid.1 + j), out);
+                out.push((mid.0 + x, mid.1 + y));
+                (i, j) = (x + 1, y + 1);
+            }
+            common_lines(&am[i..], &bm[j..], (mid.0 + i, mid.1 + j), out);
+        }
+    }
+    out.extend((0..suf).map(|k| (off.0 + a.len() - suf + k, off.1 + b.len() - suf + k)));
+}
+
+/// The lines to show of a comparison with long stretches alike left out:
+/// each line, or how many are skipped.
+pub fn folded(lines: &[Line], around: usize) -> Vec<Result<Line, usize>> {
+    let mut keep = vec![false; lines.len()];
+    for (i, l) in lines.iter().enumerate() {
+        if !matches!(l, Line::Same(..)) {
+            let to = (i + around + 1).min(lines.len());
+            keep[i.saturating_sub(around)..to].fill(true);
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let n = keep[i..].iter().take_while(|k| !**k).count();
+        // (One or two: shown, as long as the note about them.)
+        if n > 2 {
+            out.push(Err(n));
+            i += n;
+            continue;
+        }
+        out.push(Ok(lines[i].clone()));
+        i += 1;
+    }
+    out
+}
+
 /// Two texts line by line (trailing spaces aside).
 pub fn lines(a: &str, b: &str) -> Vec<Line> {
     let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
-    let common = lcs(&la, &lb, |x, y| x.trim_end() == y.trim_end());
+    let mut common = Vec::new();
+    common_lines(&la, &lb, (0, 0), &mut common);
     align(la.len(), lb.len(), &common)
 }
 
@@ -266,6 +347,22 @@ mod tests {
             rows: rows.iter().map(|r| r.iter().map(|v| if *v == "NULL" { None } else { Some(v.to_string()) }).collect()).collect(),
             more: false,
         }
+    }
+
+    #[test]
+    fn long_texts_changed_at_both_ends() {
+        let a: Vec<String> = (0..4000).map(|i| if i % 5 == 0 { "end;".into() } else { format!("  line {i};") }).collect();
+        let mut b = a.clone();
+        b[1] = "  line one;".into();
+        b.remove(2000);
+        b.insert(3000, "  added;".into());
+        b[3998] = "  last;".into();
+        let l = lines(&a.join("\n"), &b.join("\n"));
+        let n = l.iter().filter(|l| !matches!(l, Line::Same(..))).count();
+        assert_eq!(n, 4, "{:?}", l.iter().filter(|l| !matches!(l, Line::Same(..))).collect::<Vec<_>>());
+        let f = folded(&l, 3);
+        assert!(f.len() < 40 && f.iter().any(|r| matches!(r, Err(n) if *n > 900)), "{}", f.len());
+        assert_eq!(f.iter().map(|r| match r { Ok(_) => 1, Err(n) => *n }).sum::<usize>(), l.len());
     }
 
     #[test]

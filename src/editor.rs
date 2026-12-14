@@ -219,6 +219,11 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    /// The keys back to the code (a window over it closing took them).
+    pub fn refocus(&mut self) {
+        self.refocus = 2;
+    }
+
     /// The caret at `r`'s start, scrolled into sight, the place lit a
     /// moment (the caret there already or not).
     pub fn go_to(&mut self, r: Range<usize>) {
@@ -2080,6 +2085,16 @@ fn undo_point(ctx: &egui::Context, id: egui::Id, text: &str, sel: Option<(usize,
     u.add_undo(&(r, text.to_string()));
     s.set_undoer(u);
     s.store(ctx, id);
+}
+
+/// The id of a tab's editor (a package's parts: each its own undo).
+pub fn tab_editor(tab: &str, body: bool) -> egui::Id {
+    egui::Id::new(("editor", tab, body))
+}
+
+/// A tab's text about to be replaced from outside: `text` can be undone to.
+pub fn replacing(ctx: &egui::Context, tab: &str, body: bool, text: &str) {
+    undo_point(ctx, tab_editor(tab, body), text, None);
 }
 
 /// Where `new` differs from `old` (in `new`), on whole characters: the

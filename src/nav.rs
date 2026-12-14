@@ -588,7 +588,9 @@ fn items(app: &App) -> Vec<(String, String, Item)> {
     let mut v: Vec<(String, String, Item)> = Cmd::ALL.iter().filter(|c| !matches!(c, Cmd::Commands | Cmd::Menu)).map(|&c| (c.name().to_string(), crate::keys::label(&app.settings.keys, c), Item::Cmd(c))).collect();
     v.push((t("Новое подключение…", "New connection…").into(), String::new(), Item::NewConn));
     let nb = if app.tab().is_notebook() { t("Вкладка как обычный скрипт", "The tab as a plain script") } else { t("Вкладка как блокнот", "The tab as a notebook") };
-    v.push((nb.into(), String::new(), Item::Notebook));
+    if app.can_notebook() {
+        v.push((nb.into(), String::new(), Item::Notebook));
+    }
     for (i, (n, _)) in [(t("Боковая панель: базы данных", "Side panel: databases"), 0), (t("Боковая панель: файлы проекта", "Side panel: project files"), 1), (t("Боковая панель: доски", "Side panel: boards"), 2), (t("Боковая панель: сеансы", "Side panel: sessions"), 3)].into_iter().enumerate() {
         v.push((n.into(), String::new(), Item::Side(i as u8)));
     }

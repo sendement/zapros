@@ -90,8 +90,11 @@ fn lock(app: &mut App, ui: &mut egui::Ui) {
         let rt = app.rt.entry(id).or_default();
         rt.lock_nudge = None;
         rt.ed.focus = true;
+        // (About to be edited: is it still what the database has?)
+        rt.drift.due = true;
         app.touch();
     }
+    crate::drift::mark_button(app, ui);
 }
 
 /// Over an object's code: Specification | Body of a split package, and its

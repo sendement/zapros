@@ -7929,3 +7929,373 @@ fn export_name_dimmed_when_empty() {
     assert_eq!(path(&h), "orders.csv");
     assert!(!h.state().export.as_ref().unwrap().2.unnamed);
 }
+
+/// Frames till `ok` (a worker's answer on its way).
+fn until(h: &mut Harness<'static, App>, what: &str, ok: impl Fn(&App) -> bool) {
+    for _ in 0..1500 {
+        h.step();
+        if ok(h.state()) {
+            h.step();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let st = h.state();
+    panic!("never came: {what}; log {:?}", st.rt.get(&st.tab().id).map(|r| r.log.iter().map(|l| l.text.clone()).collect::<Vec<_>>()));
+}
+
+/// Looks at the shown tab's object now, and waits for what's said.
+fn look(h: &mut Harness<'static, App>) {
+    let id = h.state().tab().id.clone();
+    h.state_mut().rt.get_mut(&id).unwrap().drift.due = true;
+    until(h, "a look at the database", |a| a.rt[&id].drift.idle() && !a.rt[&id].drift.due);
+}
+
+fn drift_open(a: &App) -> bool {
+    a.rt[&a.tab().id].drift.open
+}
+
+fn press(h: &mut Harness<'static, App>, label: &str) {
+    let p = h.get_by_label(label).rect().center();
+    click_at(h, p, egui::PointerButton::Primary);
+    h.step();
+}
+
+/// big_orders opened from the file and unlocked, the caret in it.
+fn view_tab(h: &mut Harness<'static, App>) -> impl Fn(&str) -> rusqlite::Connection + use<> {
+    settle(h);
+    h.state_mut().request_children("lite", Vec::new());
+    settle(h);
+    h.state_mut().tx_seat("lite", "", crate::db::TxOp::Auto(true));
+    h.state_mut().open_source_next("lite", vec!["views".into(), "big_orders".into()], crate::db::ObjKind::View, "big_orders".into());
+    until(h, "the view's code", |a| a.tab().origin.is_some());
+    h.state_mut().tab_mut().lock = Some(false);
+    let path = h.state().spec("lite").unwrap().database.clone();
+    move |sql: &str| {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(sql).unwrap();
+        c
+    }
+}
+
+const OTHERS: &str = "drop view big_orders; create view big_orders as\nselect id, total\nfrom orders\nwhere total > 500;";
+
+#[test]
+fn objects_code_is_no_notebook() {
+    let (mut h, _g) = harness("no-notebook", "select 1;\n", false);
+    h.set_size(egui::vec2(1800.0, 800.0));
+    settle(&mut h);
+    assert!(h.query_by_label_contains("Блокнот").is_some());
+    let _db = view_tab(&mut h);
+    h.step();
+    assert!(h.query_by_label_contains("Блокнот").is_none(), "no switch over an object's code");
+    for lock in [Some(false), Some(true)] {
+        h.state_mut().tab_mut().lock = lock;
+        h.state_mut().toggle_notebook();
+        assert!(!h.state().tab().is_notebook());
+    }
+    // One made so by an older build goes back, locked or not.
+    h.state_mut().tab_mut().set_notebook(true, crate::sql::Dialect::Sqlite);
+    h.state_mut().toggle_notebook();
+    assert!(!h.state().tab().is_notebook());
+}
+
+#[test]
+fn changed_in_the_database_untouched_here() {
+    let (mut h, _g) = harness("drift-follow", "", false);
+    let db = view_tab(&mut h);
+    look(&mut h);
+    assert!(!drift_open(h.state()));
+    db(OTHERS);
+    look(&mut h);
+    // Not edited here: the code's simply the new one.
+    assert!(h.state().tab().text.contains("total > 500"), "{}", h.state().tab().text);
+    assert!(!drift_open(h.state()) && h.state().rt[&h.state().tab().id].drift.theirs.is_none());
+    assert!(h.state().toast.as_ref().is_some_and(|t| t.0.contains("код во вкладке обновлён")));
+    // Dropped there: the code stays.
+    db("drop view big_orders");
+    look(&mut h);
+    assert!(h.state().tab().text.contains("total > 500"));
+}
+
+#[test]
+fn changed_in_the_database_and_here() {
+    let (mut h, _g) = harness("drift-window", "", false);
+    let db = view_tab(&mut h);
+    let end = h.state().tab().text.find(';').unwrap();
+    focus_editor(&mut h, end);
+    type_text(&mut h, " and note = 'gift'");
+    let mine = h.state().tab().text.clone();
+    assert!(mine.contains("gift"));
+    db(OTHERS);
+    look(&mut h);
+    assert!(drift_open(h.state()), "the window's come by itself");
+    assert_eq!(h.state().tab().text, mine);
+    h.step();
+    shot(&mut h, "drift-window");
+    press(&mut h, "Что изменили в базе");
+    shot(&mut h, "drift-was");
+    // Put off: edited on, not asked again for the same change.
+    press(&mut h, "Отложить до записи");
+    assert!(!drift_open(h.state()));
+    look(&mut h);
+    assert!(!drift_open(h.state()), "once for a change");
+    shot(&mut h, "drift-later");
+    // Its mark brings the window back; another change there too.
+    press(&mut h, "⚠ Изменён в базе");
+    assert!(drift_open(h.state()));
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    h.step();
+    assert!(!drift_open(h.state()));
+    db("drop view big_orders; create view big_orders as select id from orders where total > 900;");
+    look(&mut h);
+    assert!(drift_open(h.state()), "a new change there asks anew");
+    // The database's taken; undo brings ours back.
+    press(&mut h, "⟲ Отменить мои правки");
+    assert!(h.state().tab().text.contains("total > 900"));
+    look(&mut h);
+    assert!(!drift_open(h.state()) && h.query_by_label("⚠ Изменён в базе").is_none());
+    for _ in 0..80 {
+        h.step();
+    }
+    key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+    h.step();
+    assert_eq!(h.state().tab().text, mine, "Ctrl+Z after taking the database's");
+}
+
+#[test]
+fn asked_again_before_its_written() {
+    let (mut h, _g) = harness("drift-write", "", false);
+    let db = view_tab(&mut h);
+    let id = h.state().tab().id.clone();
+    let mine = "DROP VIEW big_orders;\nCREATE VIEW big_orders AS select id, note from orders;\n";
+    h.state_mut().tab_mut().text = mine.into();
+    h.step();
+    db(OTHERS);
+    let there = |db: &dyn Fn(&str) -> rusqlite::Connection| db("select 1").query_row("select sql from sqlite_master where name = 'big_orders'", [], |r| r.get::<_, String>(0)).unwrap();
+    let ctx = h.ctx.clone();
+    // Nothing looked at it since: the run does, before anything's written.
+    h.state_mut().settings.check_names = false;
+    h.state_mut().run(&ctx, true, false);
+    until(&mut h, "the window", drift_open);
+    assert!(there(&db).contains("total > 500"), "not written yet");
+    assert!(h.query_by_label("Точно записать поверх?").is_some());
+    shot(&mut h, "drift-write");
+    press(&mut h, "Пока не записывать");
+    for _ in 0..40 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(there(&db).contains("total > 500") && h.state().rt[&id].run.is_none());
+    // Again, the same change there: asked again all the same.
+    h.state_mut().run(&ctx, true, false);
+    until(&mut h, "the window again", drift_open);
+    press(&mut h, "Записать моё поверх");
+    until(&mut h, "the run", |a| a.rt[&id].last_run.is_some() && a.rt[&id].run.is_none());
+    assert!(there(&db).contains("id, note"), "{}", there(&db));
+    // What it wrote is its own: no window, no mark, the text as typed.
+    look(&mut h);
+    assert!(!drift_open(h.state()) && h.state().rt[&id].drift.theirs.is_none());
+    assert_eq!(h.state().tab().text, mine);
+    // Other statements aren't held up.
+    h.state_mut().tab_mut().text = "select 1;\n".into();
+    db("drop view big_orders; create view big_orders as select 7 as seven;");
+    h.step();
+    h.state_mut().run(&ctx, true, false);
+    assert!(h.state().rt[&id].run.is_some());
+    settle(&mut h);
+}
+
+/// A run of untouched code that's old by now doesn't put the old one back.
+#[test]
+fn old_code_run_is_called_off() {
+    let (mut h, _g) = harness("drift-old", "", false);
+    let db = view_tab(&mut h);
+    let id = h.state().tab().id.clone();
+    db(OTHERS);
+    let ctx = h.ctx.clone();
+    h.state_mut().run(&ctx, true, false);
+    until(&mut h, "the new code", |a| a.tab().text.contains("total > 500"));
+    for _ in 0..40 {
+        h.step();
+    }
+    assert!(h.state().rt[&id].run.is_none() && h.state().rt[&id].last_run.is_none());
+    assert!(h.state().toast.as_ref().is_some_and(|t| t.0.contains("запуск отменён")));
+}
+
+/// What's typed in an object's code and not run is there after the window's
+/// closed and opened again (and what it was compared with).
+#[test]
+fn unwritten_edits_outlive_the_window() {
+    let (mut h, _g) = harness("drift-exit", "", false);
+    let db = view_tab(&mut h);
+    let end = h.state().tab().text.find(';').unwrap();
+    focus_editor(&mut h, end);
+    type_text(&mut h, " and note = 'gift'");
+    let mine = h.state().tab().text.clone();
+    let data = PathBuf::from(std::env::var("ZAPROS_DATA").unwrap());
+    // (Closed at once, before the autosave's turn.)
+    eframe::App::on_exit(h.state_mut(), None);
+    drop(h);
+    db(OTHERS);
+    let s: crate::config::Session = serde_json::from_slice(&std::fs::read(data.join("session.json")).unwrap()).unwrap();
+    let tab = s.workspaces.iter().flat_map(|w| &w.tabs).find(|t| t.title == "big_orders").expect("the tab");
+    assert_eq!((tab.text.as_str(), tab.lock), (mine.as_str(), Some(false)));
+    let mut h = Harness::builder().with_size([1280.0, 800.0]).with_step_dt(1.0 / 60.0).wgpu().build_eframe(|cc| App::new(cc));
+    h.state_mut().settings.russian = Some(true);
+    until(&mut h, "connected", |a| a.live.get("lite").is_some_and(|l| l.state == ConnState::Ready) || a.live.is_empty());
+    assert_eq!(h.state().tab().text, mine);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    // Changed there meanwhile: told of once connected.
+    until(&mut h, "the window after a restart", |a| a.rt.contains_key(&a.tab().id) && drift_open(a));
+}
+
+/// On the servers: their own text of what was run is taken as ours, others'
+/// changes are told of, a transaction rolled back leaves no trace.
+#[test]
+fn drift_on_the_servers() {
+    use crate::db::{ObjKind, TxOp};
+    let (mut h, _g) = harness("drift-live", "", true);
+    let other = |spec: &Spec, pw: &str, sql: &[&str]| {
+        let mut s = crate::db::open(spec, pw).unwrap();
+        for q in sql {
+            s.run_limit(q, 0, &mut |_| {}).unwrap_or_else(|e| panic!("{q}: {}", e.message));
+        }
+    };
+    let spec = |id: &str, kind: Kind, var: &str| {
+        let v = std::env::var(var).ok()?;
+        let p: Vec<String> = v.split(':').map(Into::into).collect();
+        Some((Spec { id: id.into(), name: id.into(), kind, host: p[0].clone(), port: p[1].parse().unwrap(), database: p[2].clone(), user: p[3].clone(), save_password: true, tls: Tls::Disable, ..Default::default() }, p[4].clone()))
+    };
+    let ctx = h.ctx.clone();
+    h.state_mut().settings.check_names = false;
+    let open = |h: &mut Harness<'static, App>, conn: &str, path: &[&str], kind: ObjKind| {
+        h.state_mut().open_source_next(conn, path.iter().map(|s| s.to_string()).collect(), kind, path.last().unwrap().to_string());
+        until(h, "the code", |a| a.tab().origin.is_some() && a.live[conn].state == ConnState::Ready);
+        h.state_mut().tab_mut().lock = Some(false);
+        settle(h);
+        h.state_mut().tx_seat(conn, "", TxOp::Auto(true));
+    };
+    let run = |h: &mut Harness<'static, App>| {
+        let id = h.state().tab().id.clone();
+        h.state_mut().rt.get_mut(&id).unwrap().last_run = None;
+        h.state_mut().run(&ctx, true, false);
+        assert!(h.state().confirm.is_none(), "{:?}", h.state().confirm.as_ref().map(|c| c.text.clone()));
+        until(h, "the run's end", |a| a.rt[&id].last_run.is_some() && a.rt[&id].run.is_none());
+        let errs: Vec<String> = h.state().rt[&id].log.iter().filter(|l| l.kind == crate::app::LogKind::Error).map(|l| l.text.clone()).collect();
+        assert!(errs.is_empty(), "{errs:?}");
+    };
+    let clean = |h: &Harness<'static, App>| !drift_open(h.state()) && h.state().rt[&h.state().tab().id].drift.theirs.is_none();
+
+    if let Some((sp, pw)) = spec("pg", Kind::Postgres, "ZAPROS_TEST_PG") {
+        let make = "create or replace function zz_drift(x int) returns int language sql as $$ select x + 1 $$";
+        other(&sp, &pw, &["drop view if exists zz_drift_v", "create view zz_drift_v as select 1 as a", make]);
+        open(&mut h, "pg", &["public", "functions", "zz_drift(x integer)"], ObjKind::Function);
+        // Ours, laid out by the server its own way: no window.
+        let t = h.state().tab().text.clone();
+        h.state_mut().tab_mut().text = "create or replace function public.zz_drift(x int) returns int language sql\nas $$ select x + 2 $$;\n".into();
+        run(&mut h);
+        look(&mut h);
+        assert!(clean(&h));
+        assert!(h.state().tab().origin.as_ref().unwrap().base[0].contains("x + 2"), "ours is what the next change is told from");
+        assert_ne!(h.state().tab().text, t);
+        // Someone's after that.
+        other(&sp, &pw, &[make]);
+        look(&mut h);
+        assert!(drift_open(h.state()));
+        press(&mut h, "⟲ Отменить мои правки");
+        assert!(h.state().tab().text.contains("x + 1"));
+        // A view replaced in an open transaction: the look doesn't hang on
+        // its lock; rolled back, then committed.
+        open(&mut h, "pg", &["public", "views", "zz_drift_v"], ObjKind::View);
+        h.state_mut().tx_seat("pg", "", TxOp::Auto(false));
+        let mine = "create or replace view public.zz_drift_v as select 1 as a, 2 as b;\n";
+        for commit in [false, true] {
+            h.state_mut().tab_mut().text = mine.into();
+            run(&mut h);
+            until(&mut h, "the open transaction", |a| a.live["pg"].seats[""].pending);
+            for _ in 0..30 {
+                h.step();
+            }
+            assert!(clean(&h));
+            h.state_mut().tx_seat("pg", "", if commit { TxOp::Commit } else { TxOp::Rollback });
+            until(&mut h, "its end", |a| !a.live["pg"].seats[""].pending);
+            look(&mut h);
+            assert!(clean(&h));
+            let o = h.state().tab().origin.clone().unwrap();
+            assert_eq!((o.base[0].contains("AS b"), o.applied), (commit, [false; 2]), "{}", o.base[0]);
+            assert_eq!(h.state().tab().text, mine);
+        }
+        h.state_mut().tx_seat("pg", "", TxOp::Auto(true));
+        other(&sp, &pw, &["drop view zz_drift_v", "drop function zz_drift(int)"]);
+        h.state_mut().disconnect("pg");
+    }
+    if let Some((sp, pw)) = spec("ora", Kind::Oracle, "ZAPROS_TEST_ORA") {
+        let head = "create or replace package zz_drift as\n  function f return number;\nend zz_drift;";
+        let body = |n: u32| format!("create or replace package body zz_drift as\n  function f return number is\n  begin\n    return {n};\n  end f;\nend zz_drift;");
+        other(&sp, &pw, &[head, &body(1)]);
+        crate::secrets::set("ora", &pw).unwrap();
+        h.state_mut().conns.list.push(sp.clone());
+        open(&mut h, "ora", &[&sp.user.to_uppercase(), "packages", "ZZ_DRIFT"], ObjKind::Package);
+        assert!(h.state().tab().other.is_some());
+        look(&mut h);
+        look(&mut h);
+        assert!(clean(&h));
+        // Ours in the specification, theirs in the body: no clash, the body
+        // followed.
+        let spec = h.state().tab().text.replace("function f return number;", "function f return number; -- ours");
+        assert!(spec.contains("ours"));
+        h.state_mut().tab_mut().text = spec.clone();
+        std::thread::sleep(Duration::from_millis(1100));
+        other(&sp, &pw, &[&body(2)]);
+        look(&mut h);
+        assert!(clean(&h));
+        assert_eq!(h.state().tab().text, spec);
+        assert!(h.state().tab().other.as_ref().unwrap().contains("return 2"));
+        // Both in the body.
+        h.state_mut().show_part(true);
+        let mine = h.state().tab().text.replace("return 2", "return 20");
+        h.state_mut().tab_mut().text = mine.clone();
+        std::thread::sleep(Duration::from_millis(1100));
+        other(&sp, &pw, &[&body(3)]);
+        let id = h.state().tab().id.clone();
+        h.state_mut().run(&ctx, true, false);
+        until(&mut h, "the window", drift_open);
+        assert_eq!(h.state().rt[&id].drift.theirs.as_ref().unwrap().parts, [false, true]);
+        press(&mut h, "Записать моё поверх");
+        until(&mut h, "the run", |a| a.rt[&id].last_run.is_some() && a.rt[&id].run.is_none());
+        look(&mut h);
+        assert!(clean(&h));
+        assert_eq!(h.state().tab().text, mine);
+        assert!(h.state().tab().origin.as_ref().unwrap().base[1].contains("return 20"));
+        // Compiled with errors: stored all the same, ours.
+        h.state_mut().tab_mut().text = mine.replace("return 20", "return nope");
+        h.state_mut().rt.get_mut(&id).unwrap().last_run = None;
+        h.state_mut().run(&ctx, true, false);
+        until(&mut h, "the failed run", |a| a.rt[&id].last_run.is_some() && a.rt[&id].run.is_none());
+        look(&mut h);
+        assert!(clean(&h));
+        assert!(h.state().tab().origin.as_ref().unwrap().base[1].contains("nope"));
+        other(&sp, &pw, &["drop package zz_drift"]);
+        h.state_mut().disconnect("ora");
+    }
+    if let Some((sp, pw)) = spec("my", Kind::MySql, "ZAPROS_TEST_MY") {
+        other(&sp, &pw, &["drop table if exists zz_drift", "create table zz_drift (id int auto_increment primary key, a int)"]);
+        crate::secrets::set("my", &pw).unwrap();
+        h.state_mut().conns.list.push(sp.clone());
+        open(&mut h, "my", &[&sp.database, "tables", "zz_drift"], ObjKind::Table);
+        let mine = h.state().tab().text.replace("a int", "a bigint").replace("`a` int", "`a` bigint");
+        assert!(mine.contains("bigint"), "{mine}");
+        h.state_mut().tab_mut().text = mine;
+        // Rows added: the counter's moved, the table's the same.
+        other(&sp, &pw, &["insert into zz_drift (a) values (1), (2)", "analyze table zz_drift"]);
+        look(&mut h);
+        assert!(clean(&h));
+        other(&sp, &pw, &["alter table zz_drift add b int"]);
+        look(&mut h);
+        assert!(drift_open(h.state()));
+        other(&sp, &pw, &["drop table zz_drift"]);
+        h.state_mut().disconnect("my");
+    }
+}

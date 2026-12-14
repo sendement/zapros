@@ -265,11 +265,15 @@ fn code_line(ui: &mut Ui, s: &str, changed: &[std::ops::Range<usize>], ground: C
         at = r.end;
     }
     job.append(&s[at.min(s.len())..], 0.0, fmt(Color32::TRANSPARENT));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ui.text_style_height(&egui::TextStyle::Monospace) + 2.0), egui::Sense::hover());
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(width, ui.text_style_height(&egui::TextStyle::Monospace) + 2.0), egui::Sense::hover());
     if ground != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, 2.0, ground);
     }
     let galley = ui.fonts_mut(|f| f.layout_job(job));
+    // (Cut at the side's edge: whole under the pointer.)
+    if galley.size().x + 4.0 > rect.width() {
+        r.on_hover_text(RichText::new(s.trim()).monospace());
+    }
     ui.painter().with_clip_rect(rect).galley(rect.min + egui::vec2(4.0, 1.0), galley, color);
 }
 
@@ -277,11 +281,15 @@ fn code_line(ui: &mut Ui, s: &str, changed: &[std::ops::Range<usize>], ground: C
 /// changed words lit), the rest as they are.
 fn text_diff(ui: &mut Ui, a: &str, b: &str, dark: bool) {
     let lines = diff::lines(a, b);
-    let (del, add, chg, word) = tints(dark);
-    let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
-    let n_chg = lines.iter().filter(|l| !matches!(l, Line::Same(..))).count();
+    counts(ui, &lines);
+    let rows: Vec<Result<Line, usize>> = lines.into_iter().map(Ok).collect();
+    side_by_side(ui, a, b, &rows, dark);
+}
+
+/// How many lines differ, and how.
+pub fn counts(ui: &mut Ui, lines: &[Line]) {
     ui.horizontal(|ui| {
-        if n_chg == 0 {
+        if lines.iter().all(|l| matches!(l, Line::Same(..))) {
             ui.label(RichText::new(format!("✔ {}", t("Тексты одинаковые", "The texts are the same"))).color(crate::ui::GREEN));
         } else {
             let (d, ad, c) = lines.iter().fold((0, 0, 0), |(d, a, c), l| match l {
@@ -295,12 +303,31 @@ fn text_diff(ui: &mut Ui, a: &str, b: &str, dark: bool) {
             ui.label(RichText::new(format!("{} {ad}", t("только справа:", "only right:"))).color(crate::ui::GREEN));
         }
     });
+}
+
+/// The two texts' lines beside each other (`rows`: which of them, or how
+/// many are left out there).
+pub fn side_by_side(ui: &mut Ui, a: &str, b: &str, rows: &[Result<Line, usize>], dark: bool) {
+    let (del, add, chg, word) = tints(dark);
+    let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
     let w = (ui.available_width() - 10.0) / 2.0;
     let num_w = 34.0;
     let weak = ui.visuals().weak_text_color();
-    egui::ScrollArea::vertical().id_salt("cmp-text").auto_shrink([false, false]).show(ui, |ui| {
-        for l in &lines {
-            ui.horizontal(|ui| {
+    let code_h = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
+    let row_h = code_h.max(ui.spacing().interact_size.y);
+    egui::ScrollArea::vertical().id_salt("cmp-text").auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, seen| {
+        for row in &rows[seen] {
+            let l = match row {
+                Ok(l) => l,
+                Err(n) => {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::hover());
+                    ui.painter().rect_filled(r.shrink2(egui::vec2(0.0, 2.0)), 3.0, ui.visuals().faint_bg_color);
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, format!("⋯  {} {n}", t("строк без изменений:", "lines the same:")), FontId::proportional(12.0), weak);
+                    continue;
+                }
+            };
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_height(row_h);
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let (left, right): (Option<usize>, Option<usize>) = match l {
                     Line::Same(i, j) | Line::Change(i, j) => (Some(*i), Some(*j)),
@@ -317,7 +344,7 @@ fn text_diff(ui: &mut Ui, a: &str, b: &str, dark: bool) {
                         Some(i) => code_line(ui, if side == 0 { la[i] } else { lb[i] }, &words, ground, word, w - num_w - 6.0),
                         None => {
                             // (A gap where the other side has a line.)
-                            let (r, _) = ui.allocate_exact_size(egui::vec2(w - num_w - 6.0, ui.text_style_height(&egui::TextStyle::Monospace) + 2.0), egui::Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(w - num_w - 6.0, code_h), egui::Sense::hover());
                             ui.painter().rect_filled(r, 2.0, ui.visuals().faint_bg_color);
                         }
                     }

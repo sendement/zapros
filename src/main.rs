@@ -42,6 +42,7 @@ mod plan;
 mod pw;
 mod diff;
 mod diff_ui;
+mod drift;
 mod results;
 mod route;
 mod script;

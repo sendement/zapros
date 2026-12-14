@@ -449,6 +449,16 @@ pub trait Session: Send {
     fn children(&mut self, path: &[String]) -> Res<Vec<Obj>>;
     /// An object's source (CREATE …).
     fn source(&mut self, path: &[String], kind: ObjKind) -> Res<String>;
+    /// The source looked at again in the background: not waiting long for
+    /// another session's lock.
+    fn source_quick(&mut self, path: &[String], kind: ObjKind) -> Res<String> {
+        self.source(path, kind)
+    }
+    /// What changes when the object does, where it's cheaper to ask for
+    /// than the source.
+    fn stamp(&mut self, _path: &[String]) -> Option<String> {
+        None
+    }
     /// A table's columns or a job, for the designers.
     fn describe(&mut self, _path: &[String], _kind: ObjKind) -> Res<crate::design::ObjDef> {
         Err(Failure::new(crate::i18n::t("Конструктор для этого объекта здесь не поддерживается", "No designer for this object here")))
@@ -687,6 +697,9 @@ pub enum Req {
     Children { path: Vec<String> },
     /// `into`: the tab it goes to (else a new one).
     Source { path: Vec<String>, kind: ObjKind, open_as: String, into: Option<String> },
+    /// Has a tab's object changed? (`stamp`: as last seen; `open`: worth
+    /// connecting for.)
+    Check { tab: String, path: Vec<String>, kind: ObjKind, stamp: Option<String>, open: bool },
     /// For a designer (`key`: whose).
     Describe { key: String, path: Vec<String>, kind: ObjKind },
     /// Where a name in the code leads (Ctrl+click).
@@ -772,7 +785,10 @@ pub enum What {
     /// The file's done (or why not).
     Exported { run: u64, msg: Result<String, String> },
     Children { path: Vec<String>, items: Result<Vec<Obj>, String> },
-    Source { path: Vec<String>, open_as: String, into: Option<String>, text: Result<String, String> },
+    Source { path: Vec<String>, kind: ObjKind, open_as: String, into: Option<String>, text: Result<String, String> },
+    /// A tab's object looked at again: its stamp, its source (None: the
+    /// stamp's the same).
+    Checked { tab: String, path: Vec<String>, stamp: Option<String>, text: Option<Result<String, String>> },
     Described { key: String, def: Result<crate::design::ObjDef, String> },
     Located { name: String, found: Result<Option<(Vec<String>, ObjKind)>, String> },
     Searched { q: String, code: bool, found: Result<Vec<Found>, String> },
@@ -1438,7 +1454,21 @@ fn work(spec: Spec, password: Arc<crate::pw::Pass>, rx: Receiver<Req>, events: S
             }
             Req::Source { path, kind, open_as, into } => {
                 let text = if ensure(&mut session) { session.as_mut().unwrap().source(&path, kind) } else { Err(Failure::new("no connection")) };
-                tell(What::Source { path, open_as, into, text: text.map_err(|f| f.message) });
+                tell(What::Source { path, kind, open_as, into, text: text.map_err(|f| f.message) });
+            }
+            Req::Check { tab, path, kind, stamp, open } => {
+                // (In the background: a connection isn't made for it.)
+                let (now, text) = if (open || session.is_some()) && ensure(&mut session) {
+                    let s = session.as_mut().unwrap();
+                    let now = s.stamp(&path);
+                    if now.is_some() && now == stamp { (now, None) } else { (now, Some(s.source_quick(&path, kind))) }
+                } else {
+                    (None, Some(Err(Failure::new("no connection"))))
+                };
+                if matches!(&text, Some(Err(f)) if f.lost) {
+                    session = None;
+                }
+                tell(What::Checked { tab, path, stamp: now, text: text.map(|t| t.map_err(|f| f.message)) });
             }
             Req::Describe { key, path, kind } => {
                 let def = if ensure(&mut session) { session.as_mut().unwrap().describe(&path, kind) } else { Err(Failure::new("no connection")) };

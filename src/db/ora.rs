@@ -396,6 +396,12 @@ impl Session for Ora {
         })
     }
 
+    fn stamp(&mut self, path: &[String]) -> Option<String> {
+        let (schema, name) = (path.first()?, path.last()?);
+        let rows = self.rows("SELECT object_type, timestamp, TO_CHAR(last_ddl_time, 'YYYYMMDDHH24MISS') FROM all_objects WHERE owner = :1 AND object_name = :2 ORDER BY 1", &[schema, name]).ok()?;
+        (!rows.is_empty()).then(|| rows.into_iter().map(|r| r.join(" ")).collect::<Vec<_>>().join("\n"))
+    }
+
     fn source(&mut self, path: &[String], kind: ObjKind) -> Res<String> {
         if !self.meta_ready {
             self.conn

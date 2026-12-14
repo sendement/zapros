@@ -1344,6 +1344,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         let nb_tip = t("Вкладка как блокнот: независимые блоки SQL и Markdown, у каждого свой вывод. Выключить — снова одно полотно", "The tab as a notebook: separate SQL and Markdown cells, each with its own output. Off: one text again");
         let outline_on = if nb { app.session.nb_outline } else { app.session.outline };
         let outline_tip = if nb { t("Панель блоков: заголовки, переход к блоку по щелчку   Ctrl+Shift+O", "Cells panel: their titles, a click goes to one   Ctrl+Shift+O") } else { t("Панель структуры: функции, процедуры, типы, запросы   Ctrl+Shift+O", "Structure panel: functions, procedures, types, statements   Ctrl+Shift+O") };
+        let can_nb = app.can_notebook();
         let mut do_notebook = false;
         let mut do_outline = false;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1385,7 +1386,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                     }
                     ui.separator();
                     let mut b = nb;
-                    if ui.checkbox(&mut b, format!("📓 {}", t("Блокнот", "Notebook"))).on_hover_text(nb_tip).clicked() {
+                    if can_nb && ui.checkbox(&mut b, format!("📓 {}", t("Блокнот", "Notebook"))).on_hover_text(nb_tip).clicked() {
                         do_notebook = true;
                         ui.close();
                     }
@@ -1397,7 +1398,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 });
                 r.0.on_hover_text(if pending { t("Ещё: формат, копирование, транзакция (есть незафиксированные изменения), блокнот, структура", "More: format, copy, the transaction (uncommitted changes), notebook, structure") } else { t("Ещё: формат, копирование, блокнот, структура", "More: format, copy, notebook, structure") });
             } else {
-                if ui.add(selectable(nb, "📓", (!compact).then(|| t("Блокнот", "Notebook")), ui.visuals().text_color())).on_hover_text(nb_tip).clicked() {
+                if can_nb && ui.add(selectable(nb, "📓", (!compact).then(|| t("Блокнот", "Notebook")), ui.visuals().text_color())).on_hover_text(nb_tip).clicked() {
                     do_notebook = true;
                 }
                 if ui.add(selectable(outline_on, "☰", (!compact).then(|| t("Структура", "Structure")), ui.visuals().text_color())).on_hover_text(outline_tip).clicked() {
@@ -1713,7 +1714,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
                 egui::ScrollArea::both()
                     .id_salt(("editor-scroll", &tab_id, tab.on_body))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| editor::show(ui, egui::Id::new(("editor", &tab_id, part)), &mut tab.text, &mut rt.ed, &cx))
+                    .show(ui, |ui| editor::show(ui, editor::tab_editor(&tab_id, part), &mut tab.text, &mut rt.ed, &cx))
                     .inner
             })
             .inner;

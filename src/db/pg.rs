@@ -527,6 +527,15 @@ impl Session for Pg {
         }
     }
 
+    fn source_quick(&mut self, path: &[String], kind: ObjKind) -> Res<String> {
+        // (A view being replaced in someone's open transaction is locked.)
+        let was = self.one("select current_setting('lock_timeout')", &[])?;
+        self.one("select set_config('lock_timeout', '2000', false)", &[])?;
+        let r = self.source(path, kind);
+        self.one("select set_config('lock_timeout', $1, false)", &[&was]).ok();
+        r
+    }
+
     fn source(&mut self, path: &[String], kind: ObjKind) -> Res<String> {
         let p: Vec<&str> = path.iter().map(String::as_str).collect();
         let (s, name) = match p.as_slice() {

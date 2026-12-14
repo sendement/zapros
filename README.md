@@ -385,6 +385,16 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   code opened from the database (the tree, Ctrl+click, a search) can't be
   changed by a stray key: the padlock over the code grows and blinks
   instead. A click on it allows editing; another locks it again.
+  It stays one text: a notebook isn't offered for it. Edits not run yet
+  are kept with the tab, after a restart too.
+- **Someone changed it meanwhile.** While such a tab's open, its object is
+  looked at again in the database (every half a minute, on coming back to
+  the tab, and before it's written). Not edited here, the tab takes the
+  new code; edited, a window shows the difference side by side (the
+  database's against yours, or what was changed there) and lets you take
+  the database's or put it off: a mark stays over the code, and the window
+  asks once more before yours is written over it. Not for sequences and
+  jobs, nor for tabs opened by a version before 0.40.
 - **From a declaration to its body and back.** Ctrl+click on a package's
   function or procedure, or its right-click menu (in the code and in the
   structure panel); overloads are told apart by their parameters. The

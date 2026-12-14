@@ -328,6 +328,8 @@ pub struct TabRt {
     pub outline_due: Option<Instant>,
     /// An edit tried with the code locked: since when, the last time.
     pub lock_nudge: Option<(Instant, Instant)>,
+    /// Its object compared with the database's (see `crate::drift`).
+    pub drift: crate::drift::State,
 }
 
 pub struct PasswordAsk {
@@ -424,6 +426,10 @@ pub struct App {
     /// "Table from a file…", while open.
     pub import: Option<crate::import_ui::ImportDlg>,
     pub(crate) dirty: bool,
+    /// The tab and the window's focus as `crate::drift` last saw them; a
+    /// run it has let through.
+    pub drift_at: (String, bool),
+    pub drift_sure: bool,
     last_save: Instant,
     /// The session shared with the other windows of zapros.
     pub sync: crate::sync::Sync,
@@ -576,6 +582,8 @@ impl App {
             key_capture: false,
             param_values: HashMap::new(),
             dirty: false,
+            drift_at: Default::default(),
+            drift_sure: false,
             last_save: Instant::now(),
             sync,
             results_max: false,
@@ -1570,9 +1578,17 @@ impl App {
         self.tab_mut().session = tab.session.clone();
     }
 
+    /// Whether the current tab may be turned into a notebook (or back).
+    pub fn can_notebook(&self) -> bool {
+        self.tab().lock.is_none() || self.tab().is_notebook()
+    }
+
     /// The current tab as a notebook or as one text.
     pub fn toggle_notebook(&mut self) {
-        if self.refuse_locked() {
+        // An object's code stays one text (one made a notebook before can
+        // still be turned back).
+        if !self.can_notebook() {
+            self.toast(t("Код объекта базы блокнотом не показывается", "An object's code isn't shown as a notebook"));
             return;
         }
         let d = self.dialect_of(self.tab_conn(self.ws(), self.tab()).as_deref());
@@ -1701,6 +1717,7 @@ impl App {
         if !self.ensure_live(ctx, conn, None) {
             return;
         }
+        let Some((prog, scope)) = crate::drift::gate_script(self, &key, prog, scope, conn) else { return };
         let sid = self.seat_of(&key, conn);
         let run = self.next_run;
         self.next_run += 1;
@@ -1740,6 +1757,7 @@ impl App {
         if !self.ensure_live(ctx, conn, Some((tab_id.clone(), stmts.clone()))) {
             return;
         }
+        let Some(stmts) = crate::drift::gate_run(self, &tab_id, stmts, conn) else { return };
         let sid = self.seat_of(&tab_id, conn);
         let run = self.next_run;
         self.next_run += 1;
@@ -2075,6 +2093,9 @@ impl App {
                         let sid = from.clone().unwrap_or_default();
                         name = format!("{name} · {}", self.seat_name(&sid));
                     }
+                    if result.is_ok() {
+                        crate::drift::ended(self, &ev.conn, from.as_deref().unwrap_or_default(), op == TxOp::Rollback);
+                    }
                     match result {
                         Ok(()) => match op {
                             TxOp::Commit => self.toast(format!("{name}: {}", t("изменения зафиксированы", "changes committed"))),
@@ -2181,6 +2202,10 @@ impl App {
                     let rels = self.live.get(&ev.conn).map(|l| l.rels.clone()).unwrap_or_default();
                     let keys = self.live.get(&ev.conn).map(|l| l.keys.clone()).unwrap_or_default();
                     let ddl = matches!(sql::first_word(&sql).to_ascii_uppercase().as_str(), "CREATE" | "DROP" | "ALTER" | "RENAME" | "TRUNCATE" | "COMMENT");
+                    if ddl && let Some(tab) = self.runs.get(&run).cloned() {
+                        let seat = self.run_seats.get(&run).cloned().unwrap_or_default();
+                        crate::drift::ran(self, &tab, &ev.conn, &seat, &sql, outcome.as_ref().err());
+                    }
                     if let Some(rt) = self.runs.get(&run).and_then(|t| self.rt.get_mut(t)) {
                         let ms = fmt_took(took);
                         let how = match &outcome {
@@ -2253,6 +2278,7 @@ impl App {
                 What::Finished { run, cancelled } => {
                     if let Some(tab) = self.runs.remove(&run) {
                         if let Some(rt) = self.rt.get_mut(&tab) {
+                            rt.drift.due = true;
                             if rt.run.as_ref().is_some_and(|r| r.run == run) {
                                 let took = rt.run.take().map(|r| r.since.elapsed()).unwrap_or_default();
                                 rt.last_run = Some((took, cancelled));
@@ -2289,7 +2315,8 @@ impl App {
                         }
                     }
                 }
-                What::Source { path: _, open_as: _, into: Some(into), text } => {
+                What::Source { path, kind, open_as: _, into: Some(into), text } => {
+                    let origin = text.as_ref().ok().and_then(|s| crate::drift::origin(&ev.conn, path, kind, s, self.settings.format.bare_names, self.dialect_of(Some(&ev.conn))));
                     let bare = self.settings.format.bare_names;
                     let d = self.dialect_of(Some(&ev.conn));
                     let s = match text {
@@ -2303,9 +2330,11 @@ impl App {
                         if tb.object.is_none() {
                             tb.split_package();
                         }
+                        tb.origin = origin;
                         // Opened from a search: what was looked for, picked.
                         let text = tb.text.clone();
                         if let Some(rt) = self.rt.get_mut(&into) {
+                            rt.drift = Default::default();
                             if let Some(q) = rt.find_after_load.take() {
                                 if let Some(r) = crate::search::find_in(&text, &q, false, false).into_iter().next() {
                                     rt.ed.select = Some((r.start, r.end));
@@ -2385,14 +2414,17 @@ impl App {
                         }
                     }
                 }
-                What::Source { path: _, open_as, into: None, text } => match text {
+                What::Checked { tab, path, stamp, text } => crate::drift::checked(self, ctx, &tab, &path, stamp, text),
+                What::Source { path, kind, open_as, into: None, text } => match text {
                     Ok(s) => {
                         let conn = ev.conn.clone();
+                        let origin = crate::drift::origin(&conn, path, kind, &s, self.settings.format.bare_names, self.dialect_of(Some(&conn)));
                         let s = if self.settings.format.bare_names { crate::sql::complete::bare_names(&s, self.dialect_of(Some(&conn))) } else { s };
                         self.new_tab(Some(open_as), s, Some(conn));
                         // A package: specification and body apart.
                         self.tab_mut().split_package();
                         self.tab_mut().lock = Some(true);
+                        self.tab_mut().origin = origin;
                     }
                     Err(e) => self.toast(e),
                 },
@@ -2784,6 +2816,8 @@ impl eframe::App for App {
             }
         }
         crate::dialogs::all(self, &ctx);
+        crate::drift::tick(self, &ctx);
+        crate::drift::window(self, &ctx);
         crate::dash_ui::close_ask_window(self, &ctx);
         crate::nav::palette(self, &ctx);
         crate::nav::goto_line(self, &ctx);

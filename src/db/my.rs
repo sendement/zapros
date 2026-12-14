@@ -509,6 +509,14 @@ impl Session for My {
         })
     }
 
+    fn source_quick(&mut self, path: &[String], kind: ObjKind) -> Res<String> {
+        // (A table being altered is locked till that's over.)
+        self.conn.query_drop("SET @zapros_wait = @@SESSION.lock_wait_timeout, SESSION lock_wait_timeout = 2").ok();
+        let r = self.source(path, kind);
+        self.conn.query_drop("SET SESSION lock_wait_timeout = @zapros_wait").ok();
+        r
+    }
+
     fn source(&mut self, path: &[String], kind: ObjKind) -> Res<String> {
         let p: Vec<&str> = path.iter().map(String::as_str).collect();
         match (p.as_slice(), kind) {
