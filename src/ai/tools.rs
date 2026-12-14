@@ -369,6 +369,10 @@ fn edit_tab(app: &mut App, c: &Call) -> Exec {
         Some(n) => format!("{id}#{n}"),
         None => id.clone(),
     };
+    if tb.lock == Some(true) {
+        app.nudge_lock(&id);
+        return err("the tab is locked: it shows the code of a database object, and only the user unlocks it, by a click on the padlock over the code (nothing changed). Ask for that, or put the new code in a new tab");
+    }
     let after = if let Some(t) = c.args.get("text").and_then(Value::as_str) {
         // (Small models write a whole new text unread, losing the rest.)
         if app.ai.seen.get(&seen_key) != Some(&before) {

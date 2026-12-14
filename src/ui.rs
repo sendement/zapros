@@ -443,7 +443,7 @@ fn query_menu(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 Action::Cancel => app.cancel(),
                 Action::Commit => app.commit_current(true),
                 Action::Rollback => app.commit_current(false),
-                Action::Save | Action::Open { .. } | Action::Help { .. } | Action::Star { .. } | Action::Compare(_) => {}
+                Action::Save | Action::Open { .. } | Action::Help { .. } | Action::Star { .. } | Action::Compare(_) | Action::Part(_) => {}
             }
         }
     };
@@ -1644,7 +1644,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             actions = crate::notebook_ui::show(app, ui);
             return;
         }
-        if app.tab().other.is_some() {
+        if app.tab().other.is_some() || app.tab().lock.is_some() {
             crate::outline_ui::parts_bar(app, ui);
             ui.add_space(2.0);
         }
@@ -1697,9 +1697,10 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         let settings = app.settings.clone();
         let tab = &mut app.session.workspaces[wi].tabs[ti];
         let part = tab.on_body;
+        let locked = tab.lock == Some(true);
         let issues = std::mem::take(&mut rt.issues);
         let server_err = rt.server_err.clone();
-        let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &issues, server_err: server_err.as_ref(), rels: &rels, lent: &[], routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about }, rows: 30, read_only: held, outer_wheel: false, under: None };
+        let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &issues, server_err: server_err.as_ref(), rels: &rels, lent: &[], routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about }, rows: 30, other: tab.other.as_deref(), read_only: held || locked, outer_wheel: false, under: None };
         // The code on a rounded ground, as a notebook cell's.
         let v = ui.visuals();
         let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.045 } else { 0.035 });
@@ -1726,7 +1727,11 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             app.hold_tab(&tab_id);
         }
         actions = out.actions;
-        app.rt.insert(tab_id, rt);
+        let refused = out.refused && locked;
+        app.rt.insert(tab_id.clone(), rt);
+        if refused {
+            app.nudge_lock(&tab_id);
+        }
     });
     actions
 }

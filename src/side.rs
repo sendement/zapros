@@ -135,6 +135,9 @@ fn first_rows(kind: Kind, rel: &str) -> String {
 }
 
 fn insert_at_cursor(app: &mut App, s: &str) {
+    if app.refuse_locked() {
+        return;
+    }
     let id = app.tab().id.clone();
     let at = app.rt.get(&id).and_then(|r| r.ed.cursor).map_or(app.tab().text.len(), |c| c.0.min(app.tab().text.len()));
     app.tab_mut().text.insert_str(at, s);

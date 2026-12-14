@@ -42,6 +42,9 @@ pub enum Action {
     /// Compare this code (the pick, or the editor's whole text) with
     /// another: a comparison's tab, it on the left.
     Compare(String),
+    /// Ctrl+click on a package's function (or its menu): its place in the
+    /// other part.
+    Part(Range<usize>),
 }
 
 /// Text put in place of `range` in an editor's text on its next frame
@@ -122,6 +125,9 @@ pub struct EditorState {
     /// The caret's row's top, on the screen.
     #[cfg(test)]
     pub(crate) caret_top: Option<f32>,
+    /// The caret's middle, on the screen.
+    #[cfg(test)]
+    pub(crate) caret_at: Option<egui::Pos2>,
     /// The pick grown by meaning.
     grown: Grown,
     /// How the statements' last runs went.
@@ -177,6 +183,15 @@ pub struct EditorState {
     pub goto: Option<usize>,
     /// Pick this (bytes) next frame, focus, and scroll it into sight.
     pub select: Option<(usize, usize)>,
+    /// The function the menu's open on: where it's declared, its body.
+    pub(crate) twin: Option<crate::sql::twin::Twin>,
+    /// Where the hints' list is, and it's being pressed (a click, its
+    /// scroll bar): it stays though the press took the focus.
+    popup_rect: Option<egui::Rect>,
+    popup_held: bool,
+    /// Frames more to ask for the focus (a menu closing after a choice in
+    /// it takes it away).
+    refocus: u8,
     /// A pick waiting to be scrolled to (once laid out).
     scroll_to: Option<(usize, usize)>,
     /// What a search found here (lit under the text), and the one it's on.
@@ -204,6 +219,15 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    /// The caret at `r`'s start, scrolled into sight, the place lit a
+    /// moment (the caret there already or not).
+    pub fn go_to(&mut self, r: Range<usize>) {
+        self.goto = Some(r.start);
+        self.refocus = 2;
+        self.scroll_to = Some((r.start, r.start));
+        self.flash = Some((r, std::time::Instant::now()));
+    }
+
     /// How many carets there are, when more than one.
     pub fn carets(&self) -> Option<usize> {
         self.many.as_ref().map(|m| m.0.len())
@@ -504,7 +528,10 @@ pub struct Ctx<'a> {
     pub db: crate::sql::complete::Db<'a>,
     /// Rows it takes at least (a notebook's cell: as many as its text has).
     pub rows: usize,
-    /// Shown, selectable, not changed (another window is typing in it).
+    /// A package's other part (its specification or its body).
+    pub other: Option<&'a str>,
+    /// Shown, selectable, not changed (locked, or another window is typing
+    /// in it).
     pub read_only: bool,
     /// The wheel while selecting goes to the scroll area outside (a
     /// notebook's), left for it in `OUTER_WHEEL` — scroll areas between
@@ -527,6 +554,8 @@ pub fn outer_caret_id() -> egui::Id {
 
 pub struct Out {
     pub changed: bool,
+    /// Read-only, and an edit was tried.
+    pub refused: bool,
     pub actions: Vec<Action>,
 }
 
@@ -1947,6 +1976,19 @@ fn follow_links(ui: &mut egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str
             }
         }
     }
+    // A package's own function: from its heading to its other place, from
+    // a call to its body.
+    if output.response.clicked() && name_at(text, at).is_some_and(|w| rect_of(&w).expand(2.0).contains(pos)) {
+        if let Some(p) = crate::sql::twin::jump(text, cx.other, at, cx.dialect) {
+            if p.other {
+                out.actions.push(Action::Part(p.at));
+            } else {
+                st.go_to(p.at);
+                ctx.request_repaint();
+            }
+            return;
+        }
+    }
     // A function, operator or keyword the reference knows: its help.
     if let Some((r, entry)) = help_at(text, at, cx.dialect) {
         let wr = rect_of(&r);
@@ -1999,6 +2041,24 @@ fn follow_links(ui: &mut egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str
         Some(crate::sql::follow::Target::Object { schema, name, call }) => out.actions.push(Action::Open { schema, name, call }),
         None => {}
     }
+}
+
+/// A menu's lines to a package's function's two places; the one chosen.
+/// (`code`: in the code's menu, more lines after.)
+pub fn twin_menu(ui: &mut egui::Ui, w: &crate::sql::twin::Twin, code: bool) -> Option<crate::sql::twin::Place> {
+    let mut go = None;
+    for (p, label) in [(&w.decl, t("К объявлению", "To the declaration of")), (&w.body, t("К телу", "To the body of"))] {
+        let Some(p) = p else { continue };
+        let b = egui::Button::new(format!("ƒ  {label} {}", w.name));
+        if ui.add(if code { b.shortcut_text(if cfg!(target_os = "macos") { t("⌘+щелчок", "⌘+click") } else { t("Ctrl+щелчок", "Ctrl+click") }) } else { b }).clicked() {
+            go = Some(p.clone());
+            ui.close();
+        }
+    }
+    if code && (w.decl.is_some() || w.body.is_some()) {
+        ui.separator();
+    }
+    go
 }
 
 fn set_cursor(ctx: &egui::Context, id: egui::Id, text: &str, a: usize, b: usize) {
@@ -2268,10 +2328,40 @@ fn shortcuts(i: &mut egui::InputState, keys: &crate::keys::Keymap) -> Vec<Action
     v
 }
 
+/// A read-only text's keys: those that would change it taken out (a cut
+/// copies); whether there were any.
+fn refuse_edits(i: &mut egui::InputState, keys: &crate::keys::Keymap) -> bool {
+    use egui::Event;
+    let mut tried = false;
+    for c in [crate::keys::Cmd::Rename, crate::keys::Cmd::Quick] {
+        tried |= crate::keys::take(i, keys, c);
+    }
+    let mut cut = false;
+    i.events.retain(|e| {
+        let edit = match e {
+            Event::Text(_) | Event::Paste(_) | Event::Ime(egui::ImeEvent::Commit(_)) => true,
+            Event::Cut => {
+                cut = true;
+                true
+            }
+            Event::Key { key: Key::Backspace | Key::Delete, pressed: true, .. } => true,
+            Event::Key { key: Key::Enter | Key::Tab, pressed: true, modifiers, .. } => !modifiers.command && !modifiers.alt,
+            Event::Key { key: Key::Z | Key::Y, pressed: true, modifiers, .. } => modifiers.command,
+            _ => false,
+        };
+        tried |= edit;
+        !edit
+    });
+    if cut {
+        i.events.push(Event::Copy);
+    }
+    tried
+}
+
 pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorState, cx: &Ctx) -> Out {
     // Read-only: whatever the keys below would do is undone at the end.
     let kept = cx.read_only.then(|| text.clone());
-    let mut out = Out { changed: false, actions: Vec::new() };
+    let mut out = Out { changed: false, refused: false, actions: Vec::new() };
     let ctx = ui.ctx().clone();
     // (Esc takes the focus off before this: it's only to close the menu.)
     if st.quick.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -2284,6 +2374,13 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         ctx.memory_mut(|m| m.request_focus(id));
     }
     let focused = ctx.memory(|m| m.has_focus(id));
+    if cx.read_only {
+        st.popup = None;
+        st.rename = None;
+        if focused {
+            out.refused = ui.input_mut(|i| refuse_edits(i, &cx.settings.keys));
+        }
+    }
     // Pasted (or a bracket typed, maybe round a selection): laid out after,
     // when that's on (the text as it was, to see what changed).
     // (Pasted with brackets left open: they're closed; each fix-up an
@@ -2305,6 +2402,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
     }
     if let Some(g) = st.goto.take() {
+        let g = floor(text, g.min(text.len()));
         set_cursor(&ctx, id, text, g, g);
         ctx.memory_mut(|m| m.request_focus(id));
     }
@@ -2314,7 +2412,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         ctx.memory_mut(|m| m.request_focus(id));
         st.scroll_to = Some((a, b));
     }
-    if std::mem::take(&mut st.focus) {
+    if std::mem::take(&mut st.focus) || st.refocus > 0 {
+        if st.refocus > 0 {
+            st.refocus -= 1;
+            ctx.request_repaint();
+        }
         ctx.memory_mut(|m| m.request_focus(id));
     }
     // (The window knows the keys are an editor's.)
@@ -2639,6 +2741,12 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                 }
             }
         });
+        // (Read-only: a comment, a moved line… undone, the caret stays.)
+        if let Some(k) = kept.as_ref().filter(|k| *k != text) {
+            *text = k.clone();
+            new_sel = None;
+            out.refused = true;
+        }
         if let Some((x, y)) = new_sel {
             set_cursor(&ctx, id, text, x, y);
         }
@@ -3057,6 +3165,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
     }
 
+    let mut went = false;
     // Under the text: the caret's line (faint; the bands only change hue a
     // little), the words like the one picked or under a resting caret, and
     // the brackets under the pointer (or picked) with their pairs.
@@ -3118,7 +3227,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             }
         }
         // A pick asked for: scrolled into sight.
-        if let Some((a, b)) = st.scroll_to.take() {
+        // (Folded away: once its fold is open.)
+        let shut = st.scroll_to.is_some_and(|(a, _)| hidden.iter().any(|r| r.start < a && a <= r.end));
+        if let Some((a, b)) = if shut { None } else { st.scroll_to.take() } {
+            let (a, b) = (floor(text, a.min(text.len())), floor(text, b.min(text.len())));
+            went = true;
             let p = output.galley.pos_from_cursor(CCursor::new(char_of(text, a))).translate(gp);
             let q = output.galley.pos_from_cursor(CCursor::new(char_of(text, b))).translate(gp);
             ui.scroll_to_rect(p.union(q).expand(20.0), Some(egui::Align::Center));
@@ -3456,6 +3569,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             }
             None => (lo, hi),
         };
+        st.twin = crate::sql::twin::twin(text, cx.other, at.unwrap_or(keep.0), cx.dialect);
         ctx.data_mut(|d| d.insert_temp(menu_sel, keep));
         ctx.memory_mut(|m| m.request_focus(id));
     }
@@ -3472,6 +3586,14 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             }
             r.clicked()
         };
+        if let Some(p) = st.twin.as_ref().and_then(|t| twin_menu(ui, t, true)) {
+            if p.other {
+                out.actions.push(Action::Part(p.at));
+            } else {
+                st.go_to(p.at);
+                ctx.request_repaint();
+            }
+        }
         if item(ui, &format!("▶  {}", tr("Выполнить запрос", "Run statement")), "Ctrl+Enter", true) {
             out.actions.push(Action::RunStatement);
         }
@@ -3482,7 +3604,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             out.actions.push(Action::Explain);
         }
         ui.separator();
-        if item(ui, tr("Вырезать", "Cut"), "Ctrl+X", has_sel) {
+        if item(ui, tr("Вырезать", "Cut"), "Ctrl+X", has_sel && !cx.read_only) {
             ctx.copy_text(text[a..b].to_string());
             text.replace_range(a..b, "");
             set_cursor(&ctx, id, text, a, a);
@@ -3491,7 +3613,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         if item(ui, tr("Копировать", "Copy"), "Ctrl+C", has_sel) {
             ctx.copy_text(text[a..b].to_string());
         }
-        if item(ui, tr("Вставить", "Paste"), "Ctrl+V", true) {
+        if item(ui, tr("Вставить", "Paste"), "Ctrl+V", !cx.read_only) {
             // The system's clipboard comes in as a paste to the editor.
             ctx.memory_mut(|m| m.request_focus(id));
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -3514,15 +3636,15 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             ctx.memory_mut(|m| m.request_focus(id));
         }
         ui.separator();
-        if item(ui, &format!("✨  {}", tr("Форматировать", "Format")), "Ctrl+Shift+F", true) {
+        if item(ui, &format!("✨  {}", tr("Форматировать", "Format")), "Ctrl+Shift+F", !cx.read_only) {
             out.actions.push(Action::Format);
         }
-        if item(ui, tr("Закомментировать строки", "Comment lines"), "Ctrl+/", true) {
+        if item(ui, tr("Закомментировать строки", "Comment lines"), "Ctrl+/", !cx.read_only) {
             let (s, e) = toggle_comment(text, a, b);
             set_cursor(&ctx, id, text, e, s);
             out.changed = true;
         }
-        if item(ui, tr("Блочный комментарий /* */", "Block comment /* */"), &crate::keys::label(&cx.settings.keys, crate::keys::Cmd::BlockComment), true) {
+        if item(ui, tr("Блочный комментарий /* */", "Block comment /* */"), &crate::keys::label(&cx.settings.keys, crate::keys::Cmd::BlockComment), !cx.read_only) {
             let (s, e) = toggle_block(text, a, b, cx.dialect);
             set_cursor(&ctx, id, text, e, s);
             out.changed = true;
@@ -3544,7 +3666,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             open_quick(st, text, a, b, cx);
             ctx.memory_mut(|m| m.request_focus(id));
         }
-        if item(ui, tr("Дублировать строку", "Duplicate line"), "Ctrl+D", true) {
+        if item(ui, tr("Дублировать строку", "Duplicate line"), "Ctrl+D", !cx.read_only) {
             let (s, e) = lines_of(text, a, b);
             let block = text[s..e].to_string();
             text.insert_str(e, &format!("\n{block}"));
@@ -3554,7 +3676,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
         ui.separator();
         for (label, upper) in [(tr("ВЕРХНИЙ РЕГИСТР", "UPPER CASE"), true), (tr("нижний регистр", "lower case"), false)] {
-            if item(ui, label, "", has_sel) {
+            if item(ui, label, "", has_sel && !cx.read_only) {
                 let s = if upper { text[a..b].to_uppercase() } else { text[a..b].to_lowercase() };
                 text.replace_range(a..b, &s);
                 set_cursor(&ctx, id, text, a + s.len(), a);
@@ -3566,10 +3688,22 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     // Hints.
     let cursor_b = output.cursor_range.map(|r| byte_of(text, r.primary.index.0));
     let has_focus = output.response.has_focus();
-    if !has_focus {
+    // Pressed on the hints' list: the focus comes back at once, the list
+    // stays for the click (or its scroll bar).
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        st.popup_held = st.popup.is_some() && st.popup_rect.zip(ctx.input(|i| i.pointer.interact_pos())).is_some_and(|(r, p)| r.contains(p));
+    }
+    if st.popup_held && !has_focus {
+        ctx.memory_mut(|m| m.request_focus(id));
+        ctx.request_repaint();
+    }
+    if !has_focus && !st.popup_held {
         st.popup = None;
     }
-    if let Some(c) = cursor_b.filter(|_| has_focus && cx.settings.hints && st.many.is_none()) {
+    if !ctx.input(|i| i.pointer.any_down()) {
+        st.popup_held = false;
+    }
+    if let Some(c) = cursor_b.filter(|_| has_focus && cx.settings.hints && st.many.is_none() && !cx.read_only) {
         // (A bracket or a comma: a call's parameters, when it's one.)
         // (A quote: a column's values, when it's one's.)
         let word_char = typed.as_deref().is_some_and(|s| s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') || s == "(" || s == "," || s == "'");
@@ -3646,7 +3780,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     // scroll area takes egui's "keep it in view" for both directions; room
     // above for the cell's header stuck on top).
     let by_keys = !ctx.input(|i| i.pointer.any_down());
-    if let (true, Some(cr)) = (focused && by_keys && (now != st.cursor || out.changed), output.cursor_range) {
+    if let (true, Some(cr)) = (focused && by_keys && !went && (now != st.cursor || out.changed), output.cursor_range) {
         let at = output.galley.pos_from_cursor(cr.primary).translate(output.galley_pos.to_vec2());
         if cx.outer_wheel {
             let r = egui::Rect::from_min_max(at.min - egui::vec2(0.0, 40.0 + row_h + sticky_room(st, &output, clip, cr.primary, cx)), at.max + egui::vec2(0.0, row_h));
@@ -3803,56 +3937,44 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             None => {}
         }
     }
+    #[cfg(test)]
+    {
+        st.caret_at = output.cursor_range.map(|c| output.galley.pos_from_cursor(c.primary).translate(output.galley_pos.to_vec2()).center());
+    }
     quick_ui(ui, &ctx, id, text, st, &output, gutter, row_h, cx, &mut out);
     sticky_ui(ui, &ctx, id, text, st, &output, cx);
     let mut picked: Option<usize> = None;
-    if let (Some(pop), Some(cr)) = (st.popup.as_ref(), output.cursor_range) {
-        let at = output.galley.pos_from_cursor(cr.primary).translate(output.galley_pos.to_vec2());
-        egui::Area::new(id.with("hints")).order(egui::Order::Foreground).fixed_pos(at.left_bottom() + egui::vec2(0.0, 2.0)).show(&ctx, |ui| {
+    let spot = match output.cursor_range {
+        Some(cr) => Some(output.galley.pos_from_cursor(cr.primary).translate(output.galley_pos.to_vec2()).left_bottom() + egui::vec2(0.0, 2.0)),
+        // (Being pressed: the focus is away this frame; where it was.)
+        None => st.popup_rect.map(|r| r.min),
+    };
+    let was_rect = st.popup_rect.take();
+    let right = was_rect.map(|r| r.right() - 7.0);
+    if let (Some(pop), Some(at)) = (st.popup.as_ref(), spot) {
+        let area = egui::Area::new(id.with("hints")).order(egui::Order::Foreground).fixed_pos(at).show(&ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_min_width(260.0);
                 ui.set_max_width(520.0);
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     if pop.typed_first {
                         let typed = text.get(pop.hints.range.clone()).unwrap_or("");
-                        let sel = pop.sel == 0;
-                        let r = ui
-                            .horizontal(|ui| {
-                                let resp = ui.add(egui::Button::selectable(sel, egui::RichText::new(format!("↵  {typed}")).monospace()).frame_when_inactive(sel));
-                                ui.label(egui::RichText::new(t("как набрано", "as typed")).weak().small());
-                                resp
-                            })
-                            .inner;
-                        if sel {
-                            r.scroll_to_me(None);
-                        }
-                        if r.clicked() {
+                        if hint_row(ui, pop.sel == 0, &format!("↵  {typed}"), t("как набрано", "as typed"), right) {
                             picked = Some(usize::MAX);
                         }
                     }
                     for (k, it) in pop.hints.items.iter().enumerate() {
                         let sel = k + pop.typed_first as usize == pop.sel;
-                        let r = ui
-                            .horizontal(|ui| {
-                                let resp = ui.add(egui::Button::selectable(sel, egui::RichText::new(format!("{}  {}", it.kind.icon(), it.label)).monospace()).frame_when_inactive(sel));
-                                if !it.detail.is_empty() {
-                                    ui.label(egui::RichText::new(&it.detail).weak().small());
-                                }
-                                resp
-                            })
-                            .inner;
-                        if sel {
-                            r.scroll_to_me(None);
-                        }
-                        if r.clicked() {
+                        if hint_row(ui, sel, &format!("{}  {}", it.kind.icon(), it.label), &it.detail, right) {
                             picked = Some(k);
                         }
                     }
                 });
-                let help = if pop.typed_first { t("↑↓ выбор · Enter/Tab вставить (на «как набрано» — перенос) · Esc закрыть", "↑↓ choose · Enter/Tab insert (on \"as typed\": a new line) · Esc close") } else { t("↑↓ выбор · Enter/Tab вставить · Esc закрыть", "↑↓ choose · Enter/Tab insert · Esc close") };
+                let help = if pop.typed_first { t("↑↓ выбор · Enter/Tab или щелчок — вставить (на «как набрано» — перенос) · Esc закрыть", "↑↓ choose · Enter/Tab or a click: insert (on \"as typed\": a new line) · Esc close") } else { t("↑↓ выбор · Enter/Tab или щелчок — вставить · Esc закрыть", "↑↓ choose · Enter/Tab or a click: insert · Esc close") };
                 ui.label(egui::RichText::new(help).weak().small());
             });
         });
+        st.popup_rect = Some(if output.cursor_range.is_some() { area.response.rect } else { was_rect.unwrap_or(area.response.rect) });
     }
     if let Some(k) = picked {
         let pop = st.popup.take().unwrap();
@@ -3871,6 +3993,29 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         out.changed = false;
     }
     out
+}
+
+/// A row of the hints' list: clicks all along it, not on its name only.
+/// (`right`: the list's edge, as of the last frame.)
+fn hint_row(ui: &mut egui::Ui, sel: bool, label: &str, detail: &str, right: Option<f32>) -> bool {
+    let under = ui.painter().add(egui::Shape::Noop);
+    let row = ui.horizontal(|ui| {
+        let r = ui.add(egui::Button::selectable(sel, egui::RichText::new(label).monospace()).frame_when_inactive(sel));
+        if !detail.is_empty() {
+            ui.label(egui::RichText::new(detail).weak().small());
+        }
+        r
+    });
+    if sel {
+        row.inner.scroll_to_me(None);
+    }
+    let mut rect = row.response.rect;
+    rect.max.x = right.unwrap_or(rect.max.x);
+    let all = ui.interact(rect, row.inner.id.with("row"), egui::Sense::click());
+    if all.hovered() && !sel {
+        ui.painter().set(under, egui::Shape::rect_filled(rect, crate::ui::RADIUS, ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.6)));
+    }
+    all.clicked() || row.inner.clicked()
 }
 
 /// The selection (bytes), if any; else None.

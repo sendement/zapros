@@ -127,6 +127,10 @@ pub fn hits(app: &App) -> Vec<Hit> {
 /// The text a hit is in.
 fn text_mut<'a>(app: &'a mut App, ws: usize, tab: usize, cell: &Option<String>) -> Option<&'a mut String> {
     let tb = app.session.workspaces.get_mut(ws)?.tabs.get_mut(tab)?;
+    // (A locked one isn't changed.)
+    if tb.lock == Some(true) {
+        return None;
+    }
     match cell {
         Some(c) => tb.notebook.as_mut()?.cells.iter_mut().find(|x| &x.id == c).map(|x| &mut x.text),
         None => Some(&mut tb.text),
@@ -313,6 +317,16 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
         app.find.cur = k;
         go(app, &hs[k]);
     }
+    // (Locked code: left as it is, its lock says so.)
+    if replace_one || replace_all {
+        let locked: Vec<String> = hs.iter().enumerate().filter(|(k, _)| replace_all || *k == app.find.cur).map(|(_, h)| &app.session.workspaces[h.ws].tabs[h.tab]).filter(|tb| tb.lock == Some(true)).map(|tb| tb.id.clone()).collect();
+        for id in &locked {
+            app.nudge_lock(id);
+        }
+        if replace_one && !locked.is_empty() {
+            replace_one = false;
+        }
+    }
     if replace_one {
         if let Some(h) = hs.get(app.find.cur).cloned() {
             let with = app.find.replace.clone();
@@ -329,6 +343,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
         let with = app.find.replace.clone();
         // From the end of each text: the earlier ranges stay right.
         let mut all = hs.clone();
+        all.retain(|h| app.session.workspaces[h.ws].tabs[h.tab].lock != Some(true));
         all.sort_by(|a, b| (a.ws, a.tab, &a.cell).cmp(&(b.ws, b.tab, &b.cell)).then(b.range.start.cmp(&a.range.start)));
         for h in &all {
             if let Some(text) = text_mut(app, h.ws, h.tab, &h.cell) {

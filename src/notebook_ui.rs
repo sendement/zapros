@@ -430,7 +430,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
                             // (Its header stuck on top ends there: see `band` below.)
                             let view = ui.clip_rect();
                             let under = lift.is_none().then(|| egui::Rangef::new(view.top() + 7.0 + head_h + 3.0, view.bottom()));
-                            let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &issues, server_err: server_err.as_ref(), rels: &rels, lent: &lent, routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about }, rows, read_only: held, outer_wheel: true, under };
+                            let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &issues, server_err: server_err.as_ref(), rels: &rels, lent: &lent, routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about }, rows, other: None, read_only: held, outer_wheel: true, under };
                             let id = egui::Id::new(("cell", &tab.id, &cell.id));
                             // The code on a rounded ground of its own (a shade
                             // off the cell's), as wide as the output's table.

@@ -7627,3 +7627,257 @@ fn expired_password_changed_at_login() {
     h.state_mut().disconnect("my");
     sql("drop user zap_ui").unwrap();
 }
+
+/// shop_pkg in two parts in a tab of an Oracle connection (not connected).
+fn pkg_tab(h: &mut Harness<'static, App>, lock: Option<bool>) {
+    let ora = Spec { id: "ora".into(), name: "ora".into(), kind: Kind::Oracle, host: "127.0.0.1".into(), port: 1, save_password: false, ..Default::default() };
+    h.state_mut().conns.list.push(ora);
+    let pkg = include_str!("../examples/seed/ora.sql");
+    let a = pkg.find("create or replace package shop_pkg").unwrap();
+    let b = pkg.find("create or replace function order_vat").unwrap();
+    h.state_mut().new_tab(Some("SHOP_PKG".into()), pkg[a..b].to_string(), Some("ora".into()));
+    h.state_mut().tab_mut().split_package();
+    h.state_mut().tab_mut().lock = lock;
+    h.state_mut().session.outline = true;
+    h.state_mut().ask = None;
+    settle(h);
+    h.state_mut().ask = None;
+    for _ in 0..5 {
+        h.step();
+    }
+}
+
+fn caret_text(h: &Harness<'static, App>) -> String {
+    let st = h.state();
+    let at = st.rt[&st.tab().id].ed.cursor.expect("a caret").0;
+    st.tab().text[at..].chars().take(24).collect()
+}
+
+/// Where the byte `at` of the editor's text is on the screen (the caret's
+/// put there).
+fn char_pos(h: &mut Harness<'static, App>, at: usize) -> egui::Pos2 {
+    focus_editor(h, at);
+    for _ in 0..40 {
+        h.step();
+    }
+    h.state().rt[&h.state().tab().id].ed.caret_at.unwrap()
+}
+
+#[test]
+fn objects_code_is_locked() {
+    let (mut h, _g) = harness("lock", "", false);
+    pkg_tab(&mut h, Some(true));
+    let was = h.state().tab().text.clone();
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, 10);
+    let before = h.state().rt[&id].ed.cursor;
+    assert!(h.state().rt[&id].lock_nudge.is_none());
+    shot(&mut h, "lock-shut");
+    // Typing, erasing, a paste, a line moved or commented: nothing changes,
+    // the caret stays, the lock says so.
+    type_text(&mut h, "x");
+    assert!(h.state().rt[&id].lock_nudge.is_some(), "the lock flashes");
+    for _ in 0..8 {
+        h.step();
+    }
+    shot(&mut h, "lock-nudged");
+    for (k, m) in [(egui::Key::Enter, egui::Modifiers::NONE), (egui::Key::Tab, egui::Modifiers::NONE), (egui::Key::Backspace, egui::Modifiers::NONE), (egui::Key::Delete, egui::Modifiers::NONE), (egui::Key::D, egui::Modifiers::COMMAND), (egui::Key::Slash, egui::Modifiers::COMMAND), (egui::Key::ArrowDown, egui::Modifiers::ALT | egui::Modifiers::SHIFT), (egui::Key::Z, egui::Modifiers::COMMAND)] {
+        h.state_mut().rt.get_mut(&id).unwrap().lock_nudge = None;
+        key(&mut h, k, m);
+        h.step();
+        assert_eq!(h.state().tab().text, was, "{k:?}");
+        assert_eq!(h.state().rt[&id].ed.cursor, before, "{k:?}: the caret stays");
+        assert!(h.state().rt[&id].lock_nudge.is_some(), "{k:?}: the lock flashes");
+    }
+    h.input_mut().events.push(egui::Event::Paste("drop".into()));
+    h.step();
+    h.state_mut().format();
+    h.step();
+    assert_eq!(h.state().tab().text, was);
+    // The arrows still move.
+    h.state_mut().rt.get_mut(&id).unwrap().lock_nudge = None;
+    key(&mut h, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    h.step();
+    assert_ne!(h.state().rt[&id].ed.cursor, before);
+    assert!(h.state().rt[&id].lock_nudge.is_none());
+    // Unlocked by a click: typed in as ever.
+    let p = h.get_by_label("Защищено от правки").rect().center();
+    click_at(&mut h, p, egui::PointerButton::Primary);
+    assert_eq!(h.state().tab().lock, Some(false));
+    focus_editor(&mut h, 0);
+    type_text(&mut h, "x");
+    h.step();
+    assert!(h.state().tab().text.starts_with('x'));
+    shot(&mut h, "lock-open");
+    assert!(h.query_by_label("Правка разрешена").is_some());
+}
+
+#[test]
+fn own_scripts_have_no_lock() {
+    let (mut h, _g) = harness("lock-none", "select 1;\n", false);
+    settle(&mut h);
+    assert_eq!(h.state().tab().lock, None);
+    assert!(h.query_by_label("Защищено от правки").is_none());
+}
+
+#[test]
+fn package_function_there_and_back() {
+    let (mut h, _g) = harness("pkg-twin", "", false);
+    pkg_tab(&mut h, Some(true));
+    focus_editor(&mut h, 0);
+    // The structure: the part on screen only.
+    assert_eq!(h.get_all_by_label("→ customer_ltv").count(), 1);
+    let at = h.state().tab().text.find("customer_ltv").unwrap();
+    // Ctrl+click on the declaration: the body's heading.
+    let p = char_pos(&mut h, at + 2);
+    click_with(&mut h, p, egui::Modifiers::COMMAND);
+    assert!(h.state().tab().on_body, "the body's shown");
+    assert!(caret_text(&h).starts_with("customer_ltv"), "{}", caret_text(&h));
+    shot(&mut h, "twin-body");
+    // And back, by the menu.
+    let p = h.state().rt[&h.state().tab().id].ed.caret_at.unwrap() + egui::vec2(12.0, 0.0);
+    click_at(&mut h, p, egui::PointerButton::Secondary);
+    for _ in 0..5 {
+        h.step();
+    }
+    shot(&mut h, "twin-menu");
+    let b = h.get_by_label_contains("К объявлению customer_ltv").rect().center();
+    click_at(&mut h, b, egui::PointerButton::Primary);
+    for _ in 0..10 {
+        h.step();
+    }
+    assert!(!h.state().tab().on_body);
+    assert!(caret_text(&h).starts_with("customer_ltv"));
+    // The structure's row has the menu too.
+    let r = h.get_by_label("→ customer_ltv").rect().center();
+    click_at(&mut h, r, egui::PointerButton::Secondary);
+    for _ in 0..5 {
+        h.step();
+    }
+    shot(&mut h, "twin-panel-menu");
+    let b = h.get_by_label_contains("К телу customer_ltv").rect().center();
+    click_at(&mut h, b, egui::PointerButton::Primary);
+    for _ in 0..10 {
+        h.step();
+    }
+    assert!(h.state().tab().on_body && caret_text(&h).starts_with("customer_ltv"));
+}
+
+#[test]
+fn structure_row_clicked_again_after_scrolling_away() {
+    let mut text = String::from("select 1 as first_one;\n");
+    for i in 0..200 {
+        text += &format!("select {i} from t{i};\n");
+    }
+    let (mut h, _g) = harness("outline-again", &text, false);
+    h.state_mut().session.outline = true;
+    focus_editor(&mut h, 0);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    let top = |h: &Harness<'static, App>| h.state().rt[&id].ed.text_rect.unwrap().top();
+    let row = h.get_by_label("→ SELECT … FROM t3").rect().center();
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    for _ in 0..40 {
+        h.step();
+    }
+    let home = top(&h);
+    // The wheel takes the text away; the caret's still there.
+    let over = egui::pos2(500.0, 300.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(over));
+    h.input_mut().events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -1500.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE });
+    for _ in 0..60 {
+        h.step();
+    }
+    assert!(top(&h) < home - 500.0, "scrolled away: {} {home}", top(&h));
+    let c = h.state().rt[&id].ed.cursor;
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    for _ in 0..60 {
+        h.step();
+    }
+    assert_eq!(h.state().rt[&id].ed.cursor.map(|c| c.0), c.map(|c| c.0));
+    assert!((top(&h) - home).abs() < 2.0, "back in sight: {} {home}", top(&h));
+    // A slow press (egui's no click) goes there too.
+    let row = h.get_by_label("→ SELECT … FROM t5").rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(row));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    for _ in 0..70 {
+        h.step();
+    }
+    h.input_mut().events.push(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(caret_text(&h).starts_with("select 5 from t5"), "{}", caret_text(&h));
+}
+
+#[test]
+fn hints_taken_by_a_click() {
+    let text = "select o.\n  from orders o";
+    let (mut h, _g) = harness("hints-click", text, false);
+    settle(&mut h);
+    focus_editor(&mut h, 9);
+    key(&mut h, egui::Key::Space, egui::Modifiers::COMMAND);
+    for _ in 0..3 {
+        h.step();
+    }
+    let id = h.state().tab().id.clone();
+    let row = {
+        let n = h.get_by_label_contains("  total").rect();
+        // Beside its name: the whole row clicks.
+        egui::pos2(n.right() + 60.0, n.center().y)
+    };
+    h.input_mut().events.push(egui::Event::PointerMoved(row));
+    h.step();
+    h.step();
+    shot(&mut h, "hints-hover");
+    // (A hand's press is some frames long.)
+    h.input_mut().events.push(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    for _ in 0..6 {
+        h.step();
+        assert!(h.state().rt[&id].ed.popup.is_some(), "the list stays while pressed");
+    }
+    h.input_mut().events.push(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.state().tab().text.starts_with("select o.total\n"), "{}", h.state().tab().text);
+    assert!(h.state().rt[&id].ed.popup.is_none());
+    // Typed on at once, after what was put in.
+    type_text(&mut h, ",");
+    h.step();
+    assert!(h.state().tab().text.starts_with("select o.total,\n"), "{}", h.state().tab().text);
+    // A click elsewhere closes the list.
+    key(&mut h, egui::Key::Space, egui::Modifiers::COMMAND);
+    h.step();
+    assert!(h.state().rt[&id].ed.popup.is_some());
+    click_at(&mut h, egui::pos2(600.0, 400.0), egui::PointerButton::Primary);
+    h.step();
+    assert!(h.state().rt[&id].ed.popup.is_none());
+}
+
+#[test]
+fn opened_from_the_database_locked() {
+    let (mut h, _g) = harness("lock-db", "", false);
+    settle(&mut h);
+    h.state_mut().request_children("lite", Vec::new());
+    settle(&mut h);
+    // Beside (Ctrl+click in the tree, a search), and by a double click.
+    h.state_mut().open_source_next("lite", vec!["tables".into(), "orders".into()], crate::db::ObjKind::Table, "orders".into());
+    settle(&mut h);
+    assert_eq!(h.state().tab().lock, Some(true));
+    assert!(h.state().tab().text.to_lowercase().contains("orders"), "{}", h.state().tab().text);
+    h.state().live["lite"].meta.send(crate::db::Req::Source { path: vec!["tables".into(), "orders".into()], kind: crate::db::ObjKind::Table, open_as: "orders again".into(), into: None });
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(5));
+        h.step();
+        if h.state().tab().title == "orders again" {
+            break;
+        }
+    }
+    assert_eq!((h.state().tab().title.as_str(), h.state().tab().lock), ("orders again", Some(true)));
+    // Replace in all leaves it as it is.
+    let was = h.state().tab().text.clone();
+    h.state_mut().format();
+    assert_eq!(h.state().tab().text, was);
+}

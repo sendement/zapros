@@ -44,10 +44,62 @@ fn entities(app: &mut App, ctx: &egui::Context) -> (Vec<Entity>, Vec<Entity>) {
     (a, b)
 }
 
-/// Specification | Body over the editor of a split package.
+/// How long the lock stays lit after the last key (seconds).
+pub const NUDGE: f32 = 0.9;
+
+/// The lock over an object's code: shut, typing changes nothing (it grows
+/// and its frame blinks then); a click opens it, and shuts it again.
+fn lock(app: &mut App, ui: &mut egui::Ui) {
+    let Some(shut) = app.tab().lock else { return };
+    let id = app.tab().id.clone();
+    let v = ui.visuals().clone();
+    let (icon, label) = if shut { ("🔒", t("Защищено от правки", "Locked")) } else { ("🔓", t("Правка разрешена", "Unlocked")) };
+    let amber = if v.dark_mode { Color32::from_rgb(250, 190, 60) } else { Color32::from_rgb(205, 130, 0) };
+    // How grown (0…1), how lit its frame.
+    let (mut grown, mut lit) = (0.0_f32, 0.0_f32);
+    if let Some((since, last)) = app.rt.get(&id).and_then(|r| r.lock_nudge).filter(|_| shut) {
+        let (a, b) = (since.elapsed().as_secs_f32(), last.elapsed().as_secs_f32());
+        if b < NUDGE {
+            let fade = ((NUDGE - b) / 0.3).clamp(0.0, 1.0);
+            grown = (a / 0.12).min(1.0) * fade;
+            lit = (0.65 + 0.35 * (a * std::f32::consts::TAU * 3.0).cos()) * fade;
+            ui.ctx().request_repaint();
+        }
+    }
+    let k = 1.0 + 0.16 * grown;
+    let text = |size: f32, c: Color32| {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(icon, 0.0, egui::TextFormat::simple(FontId::proportional(size), if shut { amber } else { crate::ui::GREEN }));
+        job.append(label, 6.0, egui::TextFormat::simple(FontId::proportional(size), c));
+        job
+    };
+    let plain = ui.painter().layout_job(text(13.0, v.text_color()));
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(plain.size().x + 18.0, ui.spacing().interact_size.y), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let g = if grown > 0.0 { ui.painter().layout_job(text((13.0 * k * 4.0).round() / 4.0, v.strong_text_color())) } else { plain };
+    let big = egui::Rect::from_center_size(rect.center(), rect.size() * k);
+    let edge = crate::themes::mix(v.widgets.inactive.bg_stroke.color, amber, lit);
+    let fill = if r.hovered() { v.widgets.hovered.weak_bg_fill } else { v.widgets.inactive.weak_bg_fill };
+    // (Grown, it's over its neighbours.)
+    let painter = if grown > 0.0 { ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("lock-grown"))) } else { ui.painter().clone() };
+    painter.rect(big, crate::ui::RADIUS, crate::themes::mix(fill, amber, 0.25 * lit), Stroke::new(1.0 + 1.2 * lit, edge), egui::StrokeKind::Inside);
+    painter.galley(big.center() - g.size() / 2.0, g, v.text_color());
+    let tip = if shut { t("Это код из базы: печать его не меняет. Щелчок — разрешить правку", "The database's code: typing doesn't change it. Click: allow editing") } else { t("Щелчок — снова защитить от правки", "Click: lock it again") };
+    if r.on_hover_text(tip).clicked() {
+        app.tab_mut().lock = Some(!shut);
+        let rt = app.rt.entry(id).or_default();
+        rt.lock_nudge = None;
+        rt.ed.focus = true;
+        app.touch();
+    }
+}
+
+/// Over an object's code: Specification | Body of a split package, and its
+/// lock.
 pub fn parts_bar(app: &mut App, ui: &mut egui::Ui) {
     let tab = app.tab();
     if tab.other.is_none() {
+        ui.horizontal(|ui| lock(app, ui));
         return;
     }
     let on_body = tab.on_body;
@@ -77,6 +129,8 @@ pub fn parts_bar(app: &mut App, ui: &mut egui::Ui) {
                 pick = Some(body);
             }
         }
+        ui.add_space(14.0);
+        lock(app, ui);
         ui.add_space(10.0);
         let hint = if on_body { t("тело пакета — выполняется (компилируется) отдельно", "the package body: runs (compiles) on its own") } else { t("спецификация — выполняется (компилируется) отдельно", "the specification: runs (compiles) on its own") };
         ui.label(RichText::new(hint).small().weak());
@@ -94,9 +148,14 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     let tab_id = app.tab().id.clone();
     let cursor = app.rt.get(&tab_id).and_then(|r| r.ed.cursor).map(|c| c.0);
     let v = ui.visuals().clone();
-    let mut go: Option<(Option<bool>, usize)> = None;
+    // Where to: in the other part, the place.
+    let mut go: Option<(bool, std::ops::Range<usize>)> = None;
     ui.horizontal(|ui| {
         ui.label(RichText::new(t("Структура", "Structure")).strong());
+        // A package in two parts: the one on screen.
+        if split {
+            ui.label(RichText::new(if on_body { t("тело", "body") } else { t("спецификация", "specification") }).weak().small());
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(egui::Button::new("🗙").frame(false)).on_hover_text(t("Скрыть   Ctrl+Shift+O", "Hide   Ctrl+Shift+O")).clicked() {
                 app.session.outline = false;
@@ -114,15 +173,20 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     }
     let filter = app.outline_filter.to_lowercase();
     ui.add_space(2.0);
-    // The lists shown: (entities, part, the other part's, cursor's entity).
-    let mut lists: Vec<(Vec<Entity>, Option<bool>, Vec<Entity>)> = Vec::new();
+    // The lists shown: the part on screen; looked for, the other one's too
+    // (with what's found there).
+    let mut lists: Vec<(Vec<Entity>, Option<bool>)> = Vec::new();
     if split {
         // (Members at the package's level.)
         let flat = |ents: &[Entity]| ents.iter().filter(|e| !matches!(e.kind, Ent::Package | Ent::PackageBody)).map(|e| Entity { depth: e.depth.saturating_sub(1), ..e.clone() }).collect::<Vec<_>>();
-        lists.push((flat(&spec), Some(false), flat(&body)));
-        lists.push((flat(&body), Some(true), flat(&spec)));
+        let (here, there) = if on_body { (&body, &spec) } else { (&spec, &body) };
+        lists.push((flat(here), Some(on_body)));
+        let there = flat(there);
+        if !filter.is_empty() && there.iter().any(|e| e.name.to_lowercase().contains(&filter)) {
+            lists.push((there, Some(!on_body)));
+        }
     } else {
-        lists.push((spec, None, Vec::new()));
+        lists.push((spec, None));
     }
     enum Row {
         Head(bool),
@@ -131,8 +195,8 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     }
     let mut rows = Vec::new();
     let mut here: Vec<Option<usize>> = Vec::new();
-    for (li, (ents, part, _)) in lists.iter().enumerate() {
-        if let Some(b) = part {
+    for (li, (ents, part)) in lists.iter().enumerate() {
+        if let Some(b) = part.as_ref().filter(|_| lists.len() > 1) {
             rows.push(Row::Head(*b));
         }
         // The cursor's entity: only in the part on screen.
@@ -169,7 +233,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                     let head = if *body { t("Тело", "Body") } else { t("Спецификация", "Specification") };
                     let color = if *body == on_body { v.strong_text_color() } else { v.weak_text_color() };
                     ui.painter().text(egui::pos2(rect.left() + 2.0, rect.bottom() - 3.0), Align2::LEFT_BOTTOM, head, FontId::proportional(11.5), color);
-                    if resp.on_hover_text(t("Показать эту часть", "Show this part")).clicked() {
+                    if pressed_here(ui, &resp.on_hover_text(t("Показать эту часть", "Show this part"))) {
                         show_part = Some(*body);
                     }
                     continue;
@@ -180,7 +244,8 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                 }
                 Row::Ent(li, i) => (*li, *i),
             };
-            let (ents, part, other) = &lists[li];
+            let (ents, part) = &lists[li];
+            let there = part.is_some_and(|p| p != on_body);
             let e = &ents[i];
             if Some(i) == here[li] {
                 ui.painter().rect_filled(rect, crate::ui::RADIUS, v.selection.bg_fill.gamma_multiply(if v.dark_mode { 0.45 } else { 0.30 }));
@@ -207,29 +272,63 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             }
             let tip = format!("{} {}\n{}", e.kind.name(), e.name, e.detail);
             let resp = resp.on_hover_text(tip.trim());
-            if resp.clicked() || (enter && picked == Some(k)) {
-                go = Some((*part, e.at));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("→ {}", if e.name.is_empty() { e.kind.name() } else { &e.name })));
+            let sub = matches!(e.kind, Ent::Function | Ent::Procedure) && e.depth > 0 || split && matches!(e.kind, Ent::Function | Ent::Procedure);
+            let places = |app: &App| {
+                let tab = app.tab();
+                let d = app.dialect_of(app.tab_conn(app.ws(), tab).as_deref());
+                let (here, other) = if there { (tab.other.as_deref().unwrap_or(""), Some(tab.text.as_str())) } else { (tab.text.as_str(), tab.other.as_deref()) };
+                crate::sql::twin::twin(here, other, e.at, d)
+            };
+            if pressed_here(ui, &resp) || (enter && picked == Some(k)) {
+                // (Its name there, or the BEGIN it starts at.)
+                go = Some((there, e.at..e.at + if e.kind == Ent::Init { 5 } else { e.name.len().max(1) }));
             }
             // Double click on a declaration: to its body.
-            if resp.double_clicked() && e.decl && matches!(e.kind, Ent::Function | Ent::Procedure) {
-                if let Some(b) = other.iter().find(|b| b.kind == e.kind && b.name.eq_ignore_ascii_case(&e.name) && !b.decl) {
-                    go = Some((part.map(|p| !p), b.at));
+            if resp.double_clicked() && e.decl && sub {
+                if let Some(p) = places(app).and_then(|w| w.body) {
+                    go = Some((p.other != there, p.at));
                 }
+            }
+            // Its menu: to the declaration, to the body.
+            if sub {
+                if resp.secondary_clicked() {
+                    let w = places(app);
+                    app.rt.entry(tab_id.clone()).or_default().ed.twin = w;
+                }
+                resp.context_menu(|ui| {
+                    let Some(w) = app.rt.get(&tab_id).and_then(|r| r.ed.twin.clone()) else {
+                        ui.close();
+                        return;
+                    };
+                    if w.decl.is_none() && w.body.is_none() {
+                        ui.label(RichText::new(if e.decl { t("тела у неё здесь нет", "it has no body here") } else { t("отдельно не объявлена", "not declared apart") }).weak());
+                    }
+                    if let Some(p) = crate::editor::twin_menu(ui, &w, false) {
+                        go = Some((p.other != there, p.at));
+                    }
+                });
             }
         }
     });
     if let Some(b) = show_part {
         app.show_part(b);
     }
-    if let Some((part, at)) = go {
-        if let Some(b) = part {
-            app.show_part(b);
-        }
-        let id = app.tab().id.clone();
-        let rt = app.rt.entry(id).or_default();
-        rt.ed.goto = Some(at);
-        app.area = crate::nav::Area::Editor;
+    if let Some((other, at)) = go {
+        app.go_place(other, at);
     }
+}
+
+/// A click on a panel's row — also a slow one, or one the hand moved in:
+/// pressed and let go on the same row (egui takes neither for a click).
+fn pressed_here(ui: &egui::Ui, r: &egui::Response) -> bool {
+    let id = r.id.with("pressed");
+    let (down, up, pos) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
+    if down && r.is_pointer_button_down_on() {
+        ui.data_mut(|d| d.insert_temp(id, true));
+    }
+    let held = up && ui.data_mut(|d| d.remove_temp::<bool>(id)).unwrap_or(false);
+    r.clicked() || held && pos.is_some_and(|p| r.rect.contains(p) && ui.clip_rect().contains(p))
 }
 
 /// A panel's keys in its search: ↑ ↓ PgUp PgDn move the picked row among
@@ -419,7 +518,8 @@ pub fn notebook_panel(app: &mut App, ui: &mut egui::Ui) {
             ui.painter().galley(egui::pos2(x + 4.0, rect.center().y - g.size().y / 2.0), g, color);
             let tip = cell.text.lines().take(8).collect::<Vec<_>>().join("\n");
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("→ {}", row.title)));
-            if resp.on_hover_text(tip).clicked() || (enter && picked == Some(k)) {
+            let resp = resp.on_hover_text(tip);
+            if pressed_here(ui, &resp) || (enter && picked == Some(k)) {
                 go = Some(row.id.clone());
             }
         }

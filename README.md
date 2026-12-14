@@ -381,6 +381,14 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 - **Backdrop gradient**: behind the tabs, panels and status line, any
   number of colour stops, linear at an angle or from the centre, its
   strength over the scheme's own backdrop; presets to start from.
+- **An object's code opens locked.** A package, function, view or table
+  code opened from the database (the tree, Ctrl+click, a search) can't be
+  changed by a stray key: the padlock over the code grows and blinks
+  instead. A click on it allows editing; another locks it again.
+- **From a declaration to its body and back.** Ctrl+click on a package's
+  function or procedure, or its right-click menu (in the code and in the
+  structure panel); overloads are told apart by their parameters. The
+  structure panel shows the part on screen; its search looks in both.
 - **Packages in two parts.** An Oracle package (opened from the tree or a
   file) shows its specification and body as two sub-tabs (Alt+1 / Alt+2),
   each run (compiled) on its own and saved together; the script's "/"
@@ -423,7 +431,7 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 - **Structure panel** (Ctrl+Shift+O) beside the editor: the script's
   statements and the objects they create; in a package its functions,
   procedures, types, subtypes, cursors, exceptions, constants, variables
-  and initialization (both parts when split). A click goes there, a double
+  and initialization (of the part on screen). A click goes there, a double
   click on a declaration goes to its body; the entity under the cursor is
   lit; a search narrows it. Beside a notebook it lists the cells (a
   Markdown cell by its headings, a SQL one by its first line or comment):

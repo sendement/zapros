@@ -415,6 +415,9 @@ pub struct Tab {
     pub compare: Option<Compare>,
     /// A dashboard's tab (its id): its tiles instead of the text.
     pub dash: Option<String>,
+    /// An object's code from the database: locked against typing (true),
+    /// or unlocked by hand. None: a script of one's own, no lock.
+    pub lock: Option<bool>,
 }
 
 /// Two queries compared: their texts, their plans, their results.
@@ -623,7 +626,7 @@ impl Notebook {
 
 impl Default for Tab {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None, compare: None, dash: None }
+        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None, compare: None, dash: None, lock: None }
     }
 }
 

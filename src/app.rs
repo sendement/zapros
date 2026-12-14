@@ -326,6 +326,8 @@ pub struct TabRt {
     pub outline: Option<(u64, Vec<sql::outline::Entity>, Vec<sql::outline::Entity>)>,
     /// The text changed: worked out again once typing pauses.
     pub outline_due: Option<Instant>,
+    /// An edit tried with the code locked: since when, the last time.
+    pub lock_nudge: Option<(Instant, Instant)>,
 }
 
 pub struct PasswordAsk {
@@ -749,6 +751,40 @@ impl App {
         conns.into_iter().flat_map(|c| self.pending_on(c)).collect()
     }
 
+    /// The current tab's code is locked (it's the database's): the lock
+    /// flashes, the edit's not to be made.
+    pub fn refuse_locked(&mut self) -> bool {
+        if self.tab().lock != Some(true) {
+            return false;
+        }
+        let id = self.tab().id.clone();
+        self.nudge_lock(&id);
+        true
+    }
+
+    /// An edit of a locked tab tried: its lock grows and blinks a moment.
+    pub fn nudge_lock(&mut self, tab: &str) {
+        let now = Instant::now();
+        let rt = self.rt.entry(tab.to_string()).or_default();
+        // (Typed on: it goes on, not from the start at each key.)
+        let since = rt.lock_nudge.filter(|(_, last)| last.elapsed().as_secs_f32() < crate::outline_ui::NUDGE).map_or(now, |x| x.0);
+        rt.lock_nudge = Some((since, now));
+        self.ctx.request_repaint();
+    }
+
+    /// The caret to a place of the current tab (`other`: of the package's
+    /// other part, shown then).
+    pub fn go_place(&mut self, other: bool, at: std::ops::Range<usize>) {
+        if other {
+            let body = !self.tab().on_body;
+            self.show_part(body);
+        }
+        let id = self.tab().id.clone();
+        self.rt.entry(id).or_default().ed.go_to(at);
+        self.area = crate::nav::Area::Editor;
+        self.ctx.request_repaint();
+    }
+
     /// Shows the package's body (or specification) in the current tab.
     pub fn show_part(&mut self, body: bool) {
         let id = self.tab().id.clone();
@@ -1073,6 +1109,7 @@ impl App {
     /// The object's code in a tab beside the current one.
     pub fn open_source_next(&mut self, conn: &str, path: Vec<String>, kind: crate::db::ObjKind, title: String) {
         let id = self.new_tab_next(Some(title), String::new(), Some(conn.to_string()));
+        self.tab_mut().lock = Some(true);
         self.load_source(conn, &path, kind, &id);
     }
 
@@ -1088,6 +1125,7 @@ impl App {
         }
         let id = self.new_tab_next(Some(format!("{} {title}", kind.icon())), String::new(), Some(conn.to_string()));
         self.tab_mut().object = Some(config::ObjRef { conn: conn.to_string(), path: path.clone(), kind, code: false });
+        self.tab_mut().lock = Some(true);
         self.load_source(conn, &path, kind, &id);
     }
 
@@ -1522,6 +1560,9 @@ impl App {
 
     /// The current tab as a notebook or as one text.
     pub fn toggle_notebook(&mut self) {
+        if self.refuse_locked() {
+            return;
+        }
         let d = self.dialect_of(self.tab_conn(self.ws(), self.tab()).as_deref());
         let on = !self.tab().is_notebook();
         self.tab_mut().set_notebook(on, d);
@@ -1875,6 +1916,9 @@ impl App {
     }
 
     pub fn format(&mut self) {
+        if self.refuse_locked() {
+            return;
+        }
         if self.tab_held_elsewhere() {
             self.toast(t("Эту вкладку сейчас правят в другом окне", "This tab is being edited in another window"));
             return;
@@ -2336,6 +2380,7 @@ impl App {
                         self.new_tab(Some(open_as), s, Some(conn));
                         // A package: specification and body apart.
                         self.tab_mut().split_package();
+                        self.tab_mut().lock = Some(true);
                     }
                     Err(e) => self.toast(e),
                 },
@@ -2719,6 +2764,7 @@ impl eframe::App for App {
                 Action::Open { schema, name, call } => self.locate(&ctx, schema, name, call),
                 Action::Help { entry, at } => self.help = Some((entry, at)),
                 Action::Compare(text) => crate::diff_ui::open_with(self, text),
+                Action::Part(at) => self.go_place(true, at),
                 Action::Star { cols, range, editor, qualify, at } => {
                     let d = self.dialect_of(self.tab_conn(self.ws(), self.tab()).as_deref());
                     self.star = Some(crate::dialogs::StarWin { on: vec![true; cols.len()], cols, range, editor, qualify, at, d });
