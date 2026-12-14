@@ -127,11 +127,16 @@ fn same_user(a: &Spec, b: &Spec) -> bool {
         && if ora { a.user.trim().eq_ignore_ascii_case(b.user.trim()) && a.database.trim().eq_ignore_ascii_case(b.database.trim()) } else { a.user.trim() == b.user.trim() }
 }
 
+/// The signs a made-up password may have: not quotes, a backslash, a space,
+/// `@` `/` `:` (they cut "user/password@host" apart), `&` `;` `|` `<` `>`
+/// (SQL*Plus's and shells' own), `?` ("=?" in a ClickHouse header is
+/// taken for encoded text).
+pub const SIGNS: &[u8] = b"!#$%*+-.=^_~";
+
 /// One that goes by the usual rules: 20 characters, starting with a
-/// letter, with capitals, small letters, digits and a sign no shell,
-/// URL or SQL minds.
+/// letter, with capitals, small letters, digits and three different signs.
 pub fn made_up() -> String {
-    const SETS: [&[u8]; 4] = [b"ABCDEFGHJKLMNPQRSTUVWXYZ", b"abcdefghijkmnpqrstuvwxyz", b"23456789", b"_"];
+    const SETS: [&[u8]; 4] = [b"ABCDEFGHJKLMNPQRSTUVWXYZ", b"abcdefghijkmnpqrstuvwxyz", b"23456789", SIGNS];
     let all: Vec<u8> = SETS[..3].concat();
     // (Even among `n`: bytes past the last whole round are thrown away.)
     let pick = |n: usize| loop {
@@ -144,6 +149,12 @@ pub fn made_up() -> String {
     let letters: Vec<u8> = SETS[..2].concat();
     let mut v = vec![letters[pick(letters.len())]];
     let mut rest: Vec<u8> = SETS.iter().map(|s| s[pick(s.len())]).collect();
+    while rest.len() < 6 {
+        let c = SIGNS[pick(SIGNS.len())];
+        if !rest.contains(&c) {
+            rest.push(c);
+        }
+    }
     while rest.len() < 19 {
         rest.push(all[pick(all.len())]);
     }
@@ -420,7 +431,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 ui.label("");
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut c.show, t("Показать", "Show"));
-                    if ui.button(t("Придумать", "Make one up")).on_hover_text(t("20 знаков: буквы, цифры и подчёркивание", "20 characters: letters, digits and an underscore")).clicked() {
+                    if ui.button(t("Придумать", "Make one up")).on_hover_text(t("20 знаков: буквы, цифры и три спецсимвола (%, #, ! и другие)", "20 characters: letters, digits and three signs (%, #, ! and others)")).clicked() {
                         c.new = made_up();
                         c.again = c.new.clone();
                         c.show = true;
@@ -486,7 +497,7 @@ mod tests {
             let p = made_up();
             assert_eq!(p.len(), 20);
             assert!(p.starts_with(|c: char| c.is_ascii_alphabetic()), "{p}");
-            assert!(p.contains(|c: char| c.is_ascii_uppercase()) && p.contains(|c: char| c.is_ascii_lowercase()) && p.contains(|c: char| c.is_ascii_digit()) && p.contains('_'), "{p}");
+            assert!(p.contains(|c: char| c.is_ascii_uppercase()) && p.contains(|c: char| c.is_ascii_lowercase()) && p.contains(|c: char| c.is_ascii_digit()) && p.bytes().filter(|b| SIGNS.contains(b)).count() == 3, "{p}");
         }
         assert_ne!(made_up(), made_up());
     }

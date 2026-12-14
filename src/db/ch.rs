@@ -21,6 +21,19 @@ fn side_agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(PING_WAIT)).http_status_as_error(false).build().into()
 }
 
+/// Who asks. The server reads "=?" in a header as encoded text and drops
+/// spaces at its ends: such a password goes as Basic (which a user's name
+/// with a colon can't).
+fn login(r: ureq::RequestBuilder<ureq::typestate::WithBody>, user: &str, key: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+    use base64::Engine as _;
+    let mangled = |s: &str| s.contains("=?") || s.trim() != s;
+    if (mangled(user) || mangled(key)) && !user.contains(':') {
+        r.header("Authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{key}"))))
+    } else {
+        r.header("X-ClickHouse-User", user).header("X-ClickHouse-Key", key)
+    }
+}
+
 /// Looks at a query from aside while its answer is awaited. HTTP has no
 /// heartbeat: a link a firewall or a VPN dropped leaves the wait hanging
 /// forever. The server done with the query (or not answering) and still
@@ -41,7 +54,7 @@ impl Watch {
         std::thread::spawn(move || {
             let side = side_agent();
             let ask = |sql: String| -> Option<String> {
-                let mut r = side.post(&base).header("X-ClickHouse-User", &user).header("X-ClickHouse-Key", &key).send(sql).ok()?;
+                let mut r = login(side.post(&base), &user, &key).send(sql).ok()?;
                 if !r.status().is_success() {
                     return None;
                 }
@@ -230,7 +243,7 @@ impl Ch {
     }
 
     fn post(&self, sql: &str, query_id: Option<&str>, session: bool) -> Res<ureq::http::Response<ureq::Body>> {
-        let mut r = self.agent.post(&self.base).header("X-ClickHouse-User", &self.user).header("X-ClickHouse-Key", &self.password);
+        let mut r = login(self.agent.post(&self.base), &self.user, &self.password);
         if !self.database.is_empty() {
             r = r.query("database", &self.database);
         }
@@ -602,12 +615,12 @@ impl Session for Ch {
         let (agent, base, user, key, running) = (side_agent(), self.base.clone(), self.user.clone(), self.password.clone(), self.running.clone());
         Arc::new(move || {
             let Some(id) = running.lock().unwrap().take() else { return };
-            agent.post(&base).header("X-ClickHouse-User", &user).header("X-ClickHouse-Key", &key).send(format!("KILL QUERY WHERE query_id = {} ASYNC", literal(&id))).ok();
+            login(agent.post(&base), &user, &key).send(format!("KILL QUERY WHERE query_id = {} ASYNC", literal(&id))).ok();
         })
     }
 
     fn ping(&mut self) -> bool {
-        let r = self.agent.post(&self.base).config().timeout_global(Some(PING_WAIT)).build().header("X-ClickHouse-User", &self.user).header("X-ClickHouse-Key", &self.password).send("SELECT 1");
+        let r = login(self.agent.post(&self.base).config().timeout_global(Some(PING_WAIT)).build(), &self.user, &self.password).send("SELECT 1");
         r.is_ok_and(|r| r.status().is_success())
     }
 
@@ -640,7 +653,7 @@ mod tests {
         let (agent, base, user, key, session) = (ch.agent.clone(), ch.base.clone(), ch.user.clone(), ch.password.clone(), ch.session.clone());
         let holder = std::thread::spawn(move || {
             let sql = "SELECT sleepEachRow(1) FROM numbers(9) SETTINGS max_block_size = 1";
-            agent.post(&base).header("X-ClickHouse-User", &user).header("X-ClickHouse-Key", &key).query("session_id", &session).send(sql).map(|mut r| r.body_mut().read_to_string().ok()).ok();
+            login(agent.post(&base), &user, &key).query("session_id", &session).send(sql).map(|mut r| r.body_mut().read_to_string().ok()).ok();
         });
         std::thread::sleep(Duration::from_millis(500));
         let old = ch.session.clone();

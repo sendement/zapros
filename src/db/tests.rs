@@ -1832,6 +1832,12 @@ fn passwords_run_out_and_change() {
     let near = |i: Info, days: i64| assert!(i.known && i.left.is_some_and(|l| (l - days * DAY).abs() < 2 * 3600), "{days}: {i:?}");
     // (Quotes, a backslash, letters of another alphabet.)
     const ODD: &str = "N'ew\\ 1_Ж";
+    // (Every sign a made-up one may have: taken, and good for a login.)
+    let signs = format!("Aa1{}", std::str::from_utf8(crate::pw::SIGNS).unwrap());
+    let all_signs = |sp: &Spec, old: &str| {
+        renew(sp, old, &signs, Term::Keep).unwrap_or_else(|e| panic!("{:?}: {e:?}", sp.kind));
+        open(sp, &signs).unwrap_or_else(|e| panic!("{:?}: {e:?}", sp.kind));
+    };
     if let Some((admin, pw)) = spec("ZAPROS_TEST_PG", Kind::Postgres) {
         let me = Spec { user: "zap_pw".into(), read_only: true, ..admin.clone() };
         quiet(&admin, &pw, "drop role if exists zap_pw");
@@ -1853,6 +1859,7 @@ fn passwords_run_out_and_change() {
         near(info(&me, "new2"), 90);
         renew(&me, "new2", "new3", Term::Never).unwrap();
         assert!(info(&me, "new3").left.is_none());
+        all_signs(&me, "new3");
         run(&admin, &pw, &["drop role zap_pw"]);
     }
     if let Some((app, pw)) = spec("ZAPROS_TEST_MY", Kind::MySql) {
@@ -1876,6 +1883,7 @@ fn passwords_run_out_and_change() {
         run(&admin, &pw, &["revoke select on mysql.* from zap_pw", "alter user zap_pw password expire never"]);
         let i = info(&me, "new3");
         assert!(i.known && i.left.is_none(), "{i:?}");
+        all_signs(&me, "new3");
         run(&admin, &pw, &["drop user zap_pw"]);
     }
     if let Some((admin, pw)) = spec("ZAPROS_TEST_CH", Kind::ClickHouse) {
@@ -1895,6 +1903,10 @@ fn passwords_run_out_and_change() {
         assert!(open(&me, ODD).is_err());
         renew(&me, "new2", "new3", Term::Never).unwrap();
         assert!(info(&me, "new3").left.is_none());
+        all_signs(&me, "new3");
+        // What its headers would spoil.
+        renew(&me, &signs, " a:b=?c ", Term::Keep).unwrap();
+        assert!(open(&me, " a:b=?c ").unwrap().ping());
         run(&admin, &pw, &["drop user zap_pw"]);
     }
     if let Some((app, pw)) = spec("ZAPROS_TEST_ORA", Kind::Oracle) {
@@ -1920,6 +1932,7 @@ fn passwords_run_out_and_change() {
         run(&admin, &pw, &["alter profile zap_pw limit password_life_time unlimited"]);
         let i = info(&me, "new2");
         assert!(i.known && i.left.is_none(), "{i:?}");
+        all_signs(&me, "new2");
         run(&admin, &pw, &["drop user zap_pw cascade", "drop profile zap_pw cascade"]);
     }
 }
