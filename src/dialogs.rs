@@ -36,6 +36,7 @@ impl ConnEdit {
 pub fn all(app: &mut App, ctx: &egui::Context) {
     conn_edit(app, ctx);
     password(app, ctx);
+    crate::pw::window(app, ctx);
     confirm(app, ctx);
     tx_ask(app, ctx);
     crate::edit_ui::ask(app, ctx);
@@ -578,6 +579,10 @@ fn password(app: &mut App, ctx: &egui::Context) {
         ui.label(RichText::new(format!("{} @ {}:{}", spec.user, spec.host, spec.port)).weak());
         if let Some(e) = &ask.error {
             ui.colored_label(Color32::from_rgb(230, 80, 80), crate::app::head(e, 300));
+            // (These two refuse an expired one as a wrong one.)
+            if matches!(spec.kind, Kind::Postgres | Kind::ClickHouse) {
+                ui.label(RichText::new(t("Если пароль верный, мог истечь его срок: сервер этого не говорит, продлевает администратор.", "If it's the right one, its term may have run out: the server doesn't say so, an administrator extends it.")).small().weak());
+            }
         }
         let r = ui.add(egui::TextEdit::singleline(&mut ask.password).password(true).desired_width(f32::INFINITY));
         r.request_focus();
@@ -1559,6 +1564,10 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.label(t("Строк за раз (порция загрузки результата)", "Rows per batch (a result loads in batches)"));
                     num(ui, &mut s.row_limit, 1..=10_000_000);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t("Напоминать об истечении пароля за (дней, 0 — никогда)", "Tell of a password running out ahead by (days, 0: never)"));
+                    num(ui, &mut s.password_days, 0..=365);
                 });
                 ui.checkbox(&mut s.continue_on_error, t("Продолжать скрипт после ошибки", "Go on with the script after an error"));
                 ui.checkbox(&mut s.confirm_unsafe, t("Спрашивать перед UPDATE / DELETE без WHERE", "Ask before UPDATE / DELETE without WHERE"));

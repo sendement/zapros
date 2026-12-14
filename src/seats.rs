@@ -133,7 +133,7 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let l = self.live.get_mut(conn)?;
-        let (spec, password, scopes) = (l.spec.clone(), l.password.clone(), l.scopes.clone());
+        let (spec, password, scopes) = (l.spec.clone(), l.pass.clone(), l.scopes.clone());
         Some(l.seats.entry(sid.to_string()).or_insert_with(|| {
             let auto = starts_auto(&spec);
             Seat { worker: Worker::spawn_sharing(spec, password, tx, ctx, scopes), auto, pending: false, up: false }

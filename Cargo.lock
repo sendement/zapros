@@ -6316,6 +6316,7 @@ dependencies = [
  "native-tls",
  "oracle",
  "postgres-native-tls",
+ "postgres-protocol",
  "rusqlite",
  "rust_xlsxwriter",
  "serde",

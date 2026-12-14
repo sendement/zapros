@@ -524,6 +524,10 @@ pub trait Session: Send {
     fn last_rowid(&mut self) -> Option<String> {
         None
     }
+    /// What the server says of the term of the password in use.
+    fn password(&mut self) -> Res<crate::pw::Info> {
+        Ok(crate::pw::Info { known: true, ..Default::default() })
+    }
     /// Commits (or rolls back) the open transaction.
     fn finish(&mut self, _commit: bool) -> Res<()> {
         Err(Failure::new("transactions aren't supported"))
@@ -576,6 +580,22 @@ pub fn open(spec: &Spec, password: &str) -> Res<Box<dyn Session>> {
         Kind::Oracle => Err(Failure::new("built without Oracle support")),
         Kind::Sqlite => lite::Lite::open(spec).map(|s| Box::new(s) as Box<dyn Session>),
         Kind::MySql => my::My::open(spec, password).map(|s| Box::new(s) as Box<dyn Session>),
+    }
+}
+
+/// Gives the connection's user a new password, in a link of its own (an
+/// expired one too, where the server lets it be changed at the login).
+pub fn renew(spec: &Spec, old: &str, new: &str, term: crate::pw::Term) -> Res<()> {
+    let spec = &Spec { read_only: false, ..spec.clone() };
+    match spec.kind {
+        Kind::Postgres => pg::Pg::open(spec, old)?.renew(new, term),
+        Kind::ClickHouse => ch::Ch::open(spec, old)?.renew(new, term),
+        #[cfg(feature = "oracle")]
+        Kind::Oracle => ora::renew(spec, old, new),
+        #[cfg(not(feature = "oracle"))]
+        Kind::Oracle => Err(Failure::new("built without Oracle support")),
+        Kind::Sqlite => Err(Failure::new("SQLite has no passwords")),
+        Kind::MySql => my::renew(spec, old, new),
     }
 }
 
@@ -692,6 +712,8 @@ pub enum Req {
     /// the table as it was named in the statement, and the schema it was
     /// found in when the lock came off (it must still lead there).
     Edit { id: u64, ops: Vec<crate::edit::Op>, first: (Option<String>, String, String) },
+    /// When the password in use runs out.
+    Password,
     Tx(TxOp),
     /// The server's session `id` ended (from the other session).
     Kill { id: String },
@@ -726,6 +748,7 @@ pub struct Event {
 pub enum What {
     Connecting,
     Connected { version: String },
+    Password(crate::pw::Info),
     /// A hung session ended on the server (or why not).
     Killed(Result<(), String>),
     ConnectFailed(String),
@@ -811,10 +834,10 @@ pub struct Worker {
 impl Worker {
     #[cfg(test)]
     pub fn spawn(spec: Spec, password: String, events: Sender<Event>, ctx: egui::Context) -> Self {
-        Self::spawn_sharing(spec, password, events, ctx, Scopes::default())
+        Self::spawn_sharing(spec, crate::pw::Pass::new(password), events, ctx, Scopes::default())
     }
 
-    pub fn spawn_sharing(spec: Spec, password: String, events: Sender<Event>, ctx: egui::Context, scopes: Scopes) -> Self {
+    pub fn spawn_sharing(spec: Spec, password: Arc<crate::pw::Pass>, events: Sender<Event>, ctx: egui::Context, scopes: Scopes) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         let cancel: Arc<Mutex<Option<Canceller>>> = Arc::default();
@@ -1115,11 +1138,9 @@ fn apply_edit(s: &mut dyn Session, ops: &[crate::edit::Op], first: &(Option<Stri
     r
 }
 
-fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, ctx: egui::Context, generation: u64, sh: Shared) {
+fn work(spec: Spec, password: Arc<crate::pw::Pass>, rx: Receiver<Req>, events: Sender<Event>, ctx: egui::Context, generation: u64, sh: Shared) {
     let Shared { cancel, busy, stop, server, gone, current, dropped, scopes } = sh;
     let conn = spec.id.clone();
-    // The saved password, read here: the secret store may take a while.
-    let password = if password.is_empty() && spec.save_password && spec.kind != Kind::Sqlite { crate::secrets::get(&spec.id).unwrap_or_default() } else { password };
     let tell = |what: What| {
         events.send(Event { conn: conn.clone(), generation, what }).ok();
         ctx.request_repaint();
@@ -1147,7 +1168,12 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
             }
         }
         tell(What::Connecting);
-        match open(&spec, &password) {
+        // (The saved one's read here: the secret store may take a while.)
+        let mut opened = open(&spec, &password.read(&spec));
+        if opened.as_ref().is_err_and(|e| crate::app::auth_failed(&e.message)) && password.reread(&spec) {
+            opened = open(&spec, &password.read(&spec));
+        }
+        match opened {
             Ok(mut s) => {
                 s.set_auto(auto.get());
                 *cancel.lock().unwrap() = Some(s.canceller());
@@ -1187,8 +1213,11 @@ fn work(spec: Spec, password: String, rx: Receiver<Req>, events: Sender<Event>, 
                 let r = if ensure(&mut session) { session.as_mut().unwrap().kill(&id).map_err(|f| f.message) } else { Err("no connection".into()) };
                 tell(What::Killed(r));
             }
-            Req::Connect => {
-                ensure(&mut session);
+            // (A connection begins with it: the term's asked at once.)
+            Req::Connect | Req::Password => {
+                if ensure(&mut session) {
+                    tell(What::Password(session.as_mut().unwrap().password().unwrap_or_default()));
+                }
             }
             Req::Run { run, stmts, limit, go_on } => {
                 let mut cancelled = false;

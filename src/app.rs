@@ -28,7 +28,10 @@ pub enum ConnState {
 /// A connection in use: its two workers and what's known of its database.
 pub struct Live {
     pub spec: Spec,
-    pub password: String,
+    pub pass: Arc<crate::pw::Pass>,
+    /// What the server says of its term; when it runs out (Unix time).
+    pub pw: crate::pw::Info,
+    pub pw_until: Option<i64>,
     /// Where queries run, by session id ("" the common one, always here).
     pub seats: std::collections::BTreeMap<String, Seat>,
     /// Scripts' variables, the sessions' to share.
@@ -370,6 +373,7 @@ pub struct App {
     pub open_dirs: HashSet<std::path::PathBuf>,
     pub conn_edit: Option<crate::dialogs::ConnEdit>,
     pub ask: Option<PasswordAsk>,
+    pub pw_change: Option<crate::pw::Change>,
     pub confirm: Option<Confirm>,
     /// Uncommitted changes on these connections: commit or roll back, then…
     pub tx_ask: Option<(Vec<(String, String)>, TxThen)>,
@@ -462,7 +466,7 @@ fn session_path() -> std::path::PathBuf {
 }
 
 /// Typical auth failures: ask for the password then.
-fn auth_failed(m: &str) -> bool {
+pub(crate) fn auth_failed(m: &str) -> bool {
     let l = m.to_lowercase();
     ["password", "authentication", "ora-01017", "ora-01005", "code: 516", "code: 194", "пароль", "подлинност"].iter().any(|s| l.contains(s))
 }
@@ -538,6 +542,7 @@ impl App {
             open_dirs: HashSet::new(),
             conn_edit: None,
             ask: None,
+            pw_change: None,
             confirm: None,
             tx_ask: None,
             edit_ask: Vec::new(),
@@ -702,14 +707,15 @@ impl App {
 
     pub fn start_live(&mut self, ctx: &egui::Context, spec: Spec, password: String) {
         let scopes = crate::db::Scopes::default();
-        let common = Worker::spawn_sharing(spec.clone(), password.clone(), self.tx.clone(), ctx.clone(), scopes.clone());
-        let meta = Worker::spawn_sharing(spec.clone(), password.clone(), self.tx.clone(), ctx.clone(), Default::default());
+        let pass = crate::pw::Pass::new(password);
+        let common = Worker::spawn_sharing(spec.clone(), pass.clone(), self.tx.clone(), ctx.clone(), scopes.clone());
+        let meta = Worker::spawn_sharing(spec.clone(), pass.clone(), self.tx.clone(), ctx.clone(), Default::default());
         meta.send(Req::Connect);
         let id = spec.id.clone();
         // (What the tree had stays shown, looked at again once drawn.)
         self.mark_stale(&id, &[]);
         let seats = [(String::new(), Seat { worker: common, auto: crate::seats::starts_auto(&spec), pending: false, up: false })].into();
-        self.live.insert(id, Live { spec, password, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default(), parts: Arc::default(), parts_asked: HashMap::new(), values: Arc::default(), values_asked: HashMap::new(), about: Arc::default(), about_asked: HashMap::new() });
+        self.live.insert(id, Live { spec, pass, pw: Default::default(), pw_until: None, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default(), parts: Arc::default(), parts_asked: HashMap::new(), values: Arc::default(), values_asked: HashMap::new(), about: Arc::default(), about_asked: HashMap::new() });
     }
 
     /// Commit, roll back, or switch auto-commit in a session; asks first
@@ -854,7 +860,7 @@ impl App {
     }
 
     pub fn reconnect(&mut self, ctx: &egui::Context, conn: &str) {
-        let pw = self.live.get(conn).map(|l| l.password.clone());
+        let pw = self.live.get(conn).map(|l| l.pass.given());
         self.disconnect(conn);
         match pw {
             Some(p) if !p.is_empty() => {
@@ -1809,7 +1815,7 @@ impl App {
         }
         let server = seat.worker.server_id();
         seat.worker.abandon();
-        let fresh = Worker::spawn_sharing(l.spec.clone(), l.password.clone(), self.tx.clone(), self.ctx.clone(), l.scopes.clone());
+        let fresh = Worker::spawn_sharing(l.spec.clone(), l.pass.clone(), self.tx.clone(), self.ctx.clone(), l.scopes.clone());
         fresh.take_over(&seat.worker);
         seat.worker = fresh;
         seat.up = false;
@@ -1941,6 +1947,10 @@ impl App {
                         self.open_nodes.insert((conn, Vec::new()));
                     }
                 }
+                What::Password(i) => {
+                    l.pw = i;
+                    l.pw_until = i.left.map(|s| chrono::Utc::now().timestamp() + s);
+                }
                 What::ConnectFailed(m) => {
                     if !named {
                         l.state = ConnState::Failed(m.clone());
@@ -1957,7 +1967,15 @@ impl App {
                             rt.shown = Pane::Messages;
                         }
                     }
-                    if from_meta && auth_failed(&m) && self.ask.is_none() {
+                    if from_meta && crate::pw::expired(&m) {
+                        self.live.remove(&conn);
+                        // (One window at a time: the other's asked for
+                        // once it's connected again.)
+                        if self.pw_change.is_none() {
+                            self.change_password(&conn, true);
+                        }
+                        self.tree.insert((conn, Vec::new()), Node::Failed(m));
+                    } else if from_meta && auth_failed(&m) && self.ask.is_none() {
                         let save = self.spec(&conn).is_some_and(|s| s.save_password);
                         self.live.remove(&conn);
                         self.ask = Some(PasswordAsk { conn, password: String::new(), save, error: Some(m), then: None });

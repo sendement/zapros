@@ -193,6 +193,8 @@ pub struct Settings {
     pub tab_width: usize,
     /// Rows a result loads in one batch (more on demand).
     pub row_limit: usize,
+    /// Told of a password this many days before it runs out (0: never).
+    pub password_days: u32,
     /// An empty line ends a statement (for "run statement").
     pub blank_line_splits: bool,
     /// Go on after a failed statement when running a script.
@@ -323,6 +325,7 @@ impl Default for Settings {
             font_size: 14.0,
             tab_width: 4,
             row_limit: 500,
+            password_days: 14,
             blank_line_splits: true,
             continue_on_error: false,
             check: true,
@@ -758,11 +761,13 @@ pub struct Session {
     pub db_sessions: Vec<DbSession>,
     /// The side panel shows the sessions (before side_boards).
     pub side_sessions: bool,
+    /// Per connection: the day its password's notice was put off.
+    pub pw_later: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, nb_outline: false, schema_filters: Default::default(), db_sessions: Vec::new(), side_sessions: false }
+        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, nb_outline: false, schema_filters: Default::default(), db_sessions: Vec::new(), side_sessions: false, pw_later: Default::default() }
     }
 }
 

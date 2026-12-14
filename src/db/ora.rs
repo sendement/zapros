@@ -43,6 +43,30 @@ fn connect_string(spec: &Spec) -> String {
     }
 }
 
+/// The login as the settings say.
+fn connector(spec: &Spec, password: &str) -> Connector {
+    let mut c = Connector::new(spec.user.as_str(), password, connect_string(spec));
+    let mut user = spec.user.trim().to_string();
+    // "sys as sysdba"
+    let up = user.to_uppercase();
+    if let Some(name) = up.strip_suffix(" AS SYSDBA") {
+        user = spec.user[..name.len()].to_string();
+        c = Connector::new(user.as_str(), password, connect_string(spec));
+        c.privilege(oracle::Privilege::Sysdba);
+    }
+    c
+}
+
+/// A new password given at the login: the only way past an expired one
+/// (ORA-28001), good for any other too. It goes to the server encrypted,
+/// in no statement.
+pub fn renew(spec: &Spec, old: &str, new: &str) -> Res<()> {
+    if let Err(message) = crate::drivers::init_oracle() {
+        return Err(Failure::new(format!("{message}\n\n{}", crate::drivers::hint())));
+    }
+    connector(spec, old).new_password(new).connect().map(|_| ()).map_err(fail)
+}
+
 /// A script's text without the "/" (and blank lines) at its end.
 pub fn strip_slash(text: &str) -> String {
     let mut t = text.trim_end();
@@ -153,15 +177,7 @@ impl Ora {
         if let Err(message) = crate::drivers::init_oracle() {
             return Err(Failure { message: format!("{message}\n\n{}", crate::drivers::hint()), at: None, lost: false });
         }
-        let mut c = Connector::new(spec.user.as_str(), password, connect_string(spec));
-        let mut user = spec.user.trim().to_string();
-        // "sys as sysdba"
-        let up = user.to_uppercase();
-        if let Some(name) = up.strip_suffix(" AS SYSDBA") {
-            user = spec.user[..name.len()].to_string();
-            c = Connector::new(user.as_str(), password, connect_string(spec));
-            c.privilege(oracle::Privilege::Sysdba);
-        }
+        let c = connector(spec, password);
         let mut conn = c.connect().map_err(|e| {
             let mut f = fail(e);
             if f.message.contains("DPI-1047") {
@@ -830,6 +846,10 @@ impl Session for Ora {
         })
     }
 
+    fn password(&mut self) -> Res<crate::pw::Info> {
+        let r = self.rows("SELECT TO_CHAR(ROUND((expiry_date - SYSDATE) * 86400)) FROM user_users", &[])?;
+        Ok(crate::pw::Info { left: r.first().and_then(|r| r[0].parse().ok()), known: !r.is_empty(), term: false })
+    }
     fn version(&mut self) -> String {
         self.conn.server_version().map(|(v, banner)| banner.lines().next().map(str::to_string).unwrap_or_else(|| format!("Oracle {v}"))).unwrap_or_default()
     }

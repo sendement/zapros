@@ -416,6 +416,9 @@ fn conn_menu(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             if on && ui.button(t("Отключиться", "Disconnect")).clicked() {
                 app.leave(ctx, &id, TxThen::Disconnect);
             }
+            if app.spec(&id).is_some_and(|s| s.kind != crate::db::Kind::Sqlite) && ui.button(t("Сменить пароль…", "Change the password…")).clicked() {
+                app.change_password(&id, false);
+            }
             if ui.button(t("Изменить…", "Edit…")).clicked() {
                 app.conn_edit = Some(crate::dialogs::ConnEdit::new(app.spec(&id).cloned()));
             }
@@ -1603,6 +1606,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         ui.set_clip_rect(sheet.shrink(1.0));
         script_tabs(app, ui);
         ui.add_space(3.0);
+        crate::pw::strip(app, ui);
         // A board: its canvas instead of everything else.
         if let Some(id) = app.tab().board.clone() {
             crate::board_ui::show(app, ui, &id);

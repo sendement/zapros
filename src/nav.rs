@@ -138,7 +138,7 @@ pub fn menu(r: &egui::Response, now: bool, add: impl FnOnce(&mut egui::Ui)) {
 
 /// A window or a question open over the rest.
 pub fn window_open(app: &App) -> bool {
-    app.settings_open || app.conn_edit.is_some() || app.export.is_some() || app.star.is_some() || app.ws_edit.is_some() || app.about || app.import.is_some() || app.find.open || app.ask.is_some() || app.confirm.is_some() || app.tab_rename.is_some() || app.save_as.is_some() || app.project_input.is_some() || app.tx_ask.is_some() || !app.edit_ask.is_empty()
+    app.settings_open || app.conn_edit.is_some() || app.export.is_some() || app.star.is_some() || app.ws_edit.is_some() || app.about || app.import.is_some() || app.find.open || app.ask.is_some() || app.pw_change.is_some() || app.confirm.is_some() || app.tab_rename.is_some() || app.save_as.is_some() || app.project_input.is_some() || app.tx_ask.is_some() || !app.edit_ask.is_empty()
 }
 
 /// Esc for a window: pressed, with no menu open over it (that goes first).

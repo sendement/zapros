@@ -227,12 +227,11 @@ impl My {
         b
     }
 
-    pub fn open(spec: &Spec, password: &str) -> Res<Self> {
+    fn link(spec: &Spec, base: OptsBuilder) -> Res<(Conn, Opts)> {
         // Like the mysql client's ssl-mode=REQUIRED: encrypted, the
         // certificate not checked.
         let tls = SslOpts::default().with_danger_accept_invalid_certs(true).with_danger_skip_domain_validation(true);
-        let base = Self::builder(spec, password);
-        let (conn, opts) = match spec.tls {
+        Ok(match spec.tls {
             Tls::Disable => {
                 let o: Opts = base.into();
                 (Conn::new(o.clone()).map_err(fail)?, o)
@@ -254,7 +253,11 @@ impl My {
                     }
                 }
             }
-        };
+        })
+    }
+
+    pub fn open(spec: &Spec, password: &str) -> Res<Self> {
+        let (conn, opts) = Self::link(spec, Self::builder(spec, password))?;
         let mut s = Self { conn, opts, dirty: false, auto: true, stop: Arc::default(), maria: false };
         s.maria = s.one("SELECT version()", &[]).is_ok_and(|v| v.to_lowercase().contains("mariadb"));
         Ok(s)
@@ -303,6 +306,23 @@ impl My {
             })
             .collect())
     }
+}
+
+/// The user's own password changed; an expired one lets in for just that.
+pub fn renew(spec: &Spec, old: &str, new: &str) -> Res<()> {
+    // (Such a session takes no other statement: none at its start, no
+    // asking for the server's packet size.)
+    let b = My::builder(spec, old).init(Vec::<String>::new()).max_allowed_packet(Some(4 << 20)).additional_capabilities(mysql::consts::CapabilityFlags::CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS);
+    let (mut conn, _) = My::link(spec, b)?;
+    let set = format!("ALTER USER USER() IDENTIFIED BY {}", literal(new));
+    match conn.query_drop(&set) {
+        // The server wants the old one said too.
+        Err(mysql::Error::MySqlError(e)) if e.code == 3892 => conn.query_drop(format!("{set} REPLACE {}", literal(old))),
+        // MariaDB.
+        Err(mysql::Error::MySqlError(e)) if e.code == 1064 => conn.query_drop(format!("SET PASSWORD = PASSWORD({})", literal(new))),
+        r => r,
+    }
+    .map_err(fail)
 }
 
 impl Session for My {
@@ -805,6 +825,23 @@ impl Session for My {
         })
     }
 
+    fn password(&mut self) -> Res<crate::pw::Info> {
+        let told = |s: String| crate::pw::Info { left: s.parse().ok(), known: true, term: false };
+        if self.maria {
+            // (11.5 and later show a user its own.)
+            let r = self.rows("SELECT TIMESTAMPDIFF(SECOND, NOW(), PASSWORD_EXPIRATION_TIME) FROM information_schema.USERS WHERE REPLACE(USER, '\\'', '') = CURRENT_USER()", &[]);
+            return Ok(r.ok().and_then(|r| r.into_iter().next()?.into_iter().next()).map(told).unwrap_or_default());
+        }
+        // (Days from the last change: in a table few may read.)
+        let sql = "SELECT IF(COALESCE(password_lifetime, @@default_password_lifetime) = 0, NULL, TIMESTAMPDIFF(SECOND, NOW(), password_last_changed + INTERVAL COALESCE(password_lifetime, @@default_password_lifetime) DAY)) FROM mysql.user WHERE CONCAT(user, '@', host) = CURRENT_USER()";
+        if let Ok(r) = self.rows(sql, &[]) {
+            return Ok(r.into_iter().next().and_then(|r| r.into_iter().next()).map(told).unwrap_or_default());
+        }
+        // The rest see only whether it runs out at all.
+        let made = self.one("SHOW CREATE USER CURRENT_USER()", &[])?.to_uppercase();
+        let never = made.contains("PASSWORD EXPIRE NEVER") || made.contains("PASSWORD EXPIRE DEFAULT") && self.one("SELECT @@default_password_lifetime", &[])? == "0";
+        Ok(crate::pw::Info { left: None, known: never, term: false })
+    }
     fn version(&mut self) -> String {
         let v = self.one("SELECT version()", &[]).unwrap_or_default();
         let name = if v.to_lowercase().contains("mariadb") { "MariaDB" } else { "MySQL" };

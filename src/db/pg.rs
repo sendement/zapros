@@ -100,6 +100,22 @@ impl Pg {
         Ok(s)
     }
 
+    /// The password as its hash (psql's \password does so: the password
+    /// itself is in no log of the server's).
+    pub fn renew(&mut self, new: &str, term: crate::pw::Term) -> Res<()> {
+        use crate::pw::Term;
+        use postgres_protocol::password;
+        let user = self.one("select session_user::text", &[])?;
+        // (Old servers: "on" / "off", md5.)
+        let hash = if self.one("select current_setting('password_encryption')", &[])?.contains("scram") { password::scram_sha_256(new.as_bytes()) } else { password::md5(new.as_bytes(), &user) };
+        let until = match term {
+            Term::Keep => String::new(),
+            Term::Never => " VALID UNTIL 'infinity'".into(),
+            Term::Days(n) => format!(" VALID UNTIL {}", literal(&self.one(&format!("select (now() + interval '{n} days')::text"), &[])?)),
+        };
+        self.simple(&format!("ALTER ROLE {} PASSWORD {}{until}", quoted(&user), literal(&hash))).map(|_| ())
+    }
+
     fn simple(&mut self, sql: &str) -> Res<Vec<SimpleQueryMessage>> {
         self.rt.block_on(self.client.simple_query(sql)).map_err(|e| fail(e, sql))
     }
@@ -191,6 +207,11 @@ pub fn ident(s: &str) -> String {
     } else {
         format!("\"{}\"", s.replace('"', "\"\""))
     }
+}
+
+/// A name always in quotes (a keyword may be one).
+fn quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 fn literal(s: &str) -> String {
@@ -739,6 +760,11 @@ impl Session for Pg {
         })
     }
 
+    fn password(&mut self) -> Res<crate::pw::Info> {
+        let r = self.rows("select case when isfinite(rolvaliduntil) then extract(epoch from rolvaliduntil - now())::bigint::text end, rolsuper::text from pg_roles where rolname = session_user", &[])?;
+        let r = r.into_iter().next().unwrap_or_default();
+        Ok(crate::pw::Info { left: r.first().and_then(|s| s.parse().ok()), known: !r.is_empty(), term: r.get(1).is_some_and(|s| s == "true") })
+    }
     fn version(&mut self) -> String {
         self.one("select version()", &[]).unwrap_or_default().split(" on ").next().unwrap_or_default().to_string()
     }

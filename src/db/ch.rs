@@ -289,6 +289,29 @@ impl Ch {
         Ok(out)
     }
 
+    /// How the user was made (needs the right to see users): its name, and
+    /// "VALID UNTIL '…'" as written there.
+    fn me(&mut self) -> Res<(String, Option<String>)> {
+        let user = self.one("SELECT currentUser()")?;
+        let made = self.one(&format!("SHOW CREATE USER {}", ident(&user)))?;
+        // (A date and nothing else: it goes back into a statement.)
+        let until = made.rsplit_once(" VALID UNTIL '").and_then(|(_, r)| r.split('\'').next()).filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit() || " :-.".contains(c))).map(literal);
+        Ok((user, until))
+    }
+
+    pub fn renew(&mut self, new: &str, term: crate::pw::Term) -> Res<()> {
+        use crate::pw::Term;
+        let until = match term {
+            // (A new password takes its old term off unless it's said again.)
+            Term::Keep => self.me().ok().and_then(|m| m.1),
+            Term::Never => None,
+            Term::Days(n) => Some(literal(&self.one(&format!("SELECT toString(now() + INTERVAL {n} DAY)"))?)),
+        };
+        let user = self.one("SELECT currentUser()")?;
+        let until = until.map(|u| format!(" VALID UNTIL {u}")).unwrap_or_default();
+        self.post_retry(&format!("ALTER USER {} IDENTIFIED BY {}{until}", ident(&user), literal(new)), None, &mut |_| {}).map(|_| ())
+    }
+
     fn one(&mut self, sql: &str) -> Res<String> {
         Ok(self.rows(sql)?.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or_default())
     }
@@ -588,6 +611,15 @@ impl Session for Ch {
         r.is_ok_and(|r| r.status().is_success())
     }
 
+    fn password(&mut self) -> Res<crate::pw::Info> {
+        // (Most users may not see how they were made.)
+        let Ok((_, until)) = self.me() else { return Ok(Default::default()) };
+        let left = match until {
+            Some(u) => self.one(&format!("SELECT toString(toInt64(toUnixTimestamp(toDateTime({u}))) - toInt64(toUnixTimestamp(now())))"))?.parse().ok(),
+            None => None,
+        };
+        Ok(crate::pw::Info { left, known: true, term: true })
+    }
     fn version(&mut self) -> String {
         self.one("SELECT version()").map(|v| format!("ClickHouse {v}")).unwrap_or_default()
     }

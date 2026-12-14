@@ -190,6 +190,9 @@ pub fn tree_rows(app: &mut App, ui: &mut egui::Ui) {
                     }
                     let name = ui.add(egui::Label::new(RichText::new(spec.title()).strong()).sense(egui::Sense::click()).selectable(false));
                     ui.label(RichText::new(spec.kind.name()).small().weak());
+                    if let Some(w) = app.pw_soon(&spec.id) {
+                        ui.label(RichText::new("⚠").small().color(Color32::from_rgb(230, 160, 50))).on_hover_text(format!("{} {w}", t("Пароль", "The password")));
+                    }
                     (arrow, name)
                 });
             let lit = app.area == crate::nav::Area::Tree;
@@ -247,6 +250,10 @@ pub fn tree_rows(app: &mut App, ui: &mut egui::Ui) {
                 if ui.button(t("Сделать подключением пространства", "Make the workspace's connection")).clicked() {
                     app.ws_mut().conn = Some(spec.id.clone());
                     app.touch();
+                    ui.close();
+                }
+                if spec.kind != crate::db::Kind::Sqlite && ui.button(t("Сменить пароль…", "Change the password…")).clicked() {
+                    app.change_password(&spec.id, false);
                     ui.close();
                 }
                 if ui.button(t("Изменить…", "Edit…")).clicked() {

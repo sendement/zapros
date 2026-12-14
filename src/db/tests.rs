@@ -1813,3 +1813,113 @@ fn result_rows_changed_on_servers() {
         }
     }
 }
+
+/// A password's term told and the password changed, as a plain user
+/// `zap_pw` made for it (and gone afterwards).
+#[test]
+fn passwords_run_out_and_change() {
+    use crate::pw::{Info, Term, expired};
+    const DAY: i64 = 86400;
+    let run = |sp: &Spec, pw: &str, qs: &[&str]| {
+        let mut s = open(sp, pw).unwrap_or_else(|e| panic!("{:?}: {e:?}", sp.kind));
+        s.set_auto(true);
+        for q in qs {
+            s.run_limit(q, 0, &mut |_| {}).unwrap_or_else(|e| panic!("{:?} {q}: {e:?}", sp.kind));
+        }
+    };
+    let quiet = |sp: &Spec, pw: &str, q: &str| open(sp, pw).unwrap().run_limit(q, 0, &mut |_| {}).map(|_| ()).ok();
+    let info = |sp: &Spec, pw: &str| open(sp, pw).unwrap_or_else(|e| panic!("{:?}: {e:?}", sp.kind)).password().unwrap();
+    let near = |i: Info, days: i64| assert!(i.known && i.left.is_some_and(|l| (l - days * DAY).abs() < 2 * 3600), "{days}: {i:?}");
+    // (Quotes, a backslash, letters of another alphabet.)
+    const ODD: &str = "N'ew\\ 1_Ж";
+    if let Some((admin, pw)) = spec("ZAPROS_TEST_PG", Kind::Postgres) {
+        let me = Spec { user: "zap_pw".into(), read_only: true, ..admin.clone() };
+        quiet(&admin, &pw, "drop role if exists zap_pw");
+        run(&admin, &pw, &["create role zap_pw login password 'old' valid until 'infinity'"]);
+        let i = info(&me, "old");
+        assert!(i.known && i.left.is_none() && !i.term, "{i:?}");
+        run(&admin, &pw, &["do $$ begin execute format('alter role zap_pw valid until %L', now() + interval '5 days'); end $$"]);
+        near(info(&me, "old"), 5);
+        renew(&me, "old", ODD, Term::Keep).unwrap();
+        near(info(&me, ODD), 5);
+        // (Where the server asks for it at all: trust takes any.)
+        assert!(open(&me, "old").is_err(), "the old one's gone");
+        assert!(renew(&me, "old", "x", Term::Keep).is_err());
+        // The term: an administrator's.
+        assert!(renew(&me, ODD, "x", Term::Days(90)).is_err());
+        run(&admin, &pw, &["alter role zap_pw superuser"]);
+        assert!(info(&me, ODD).term);
+        renew(&me, ODD, "new2", Term::Days(90)).unwrap();
+        near(info(&me, "new2"), 90);
+        renew(&me, "new2", "new3", Term::Never).unwrap();
+        assert!(info(&me, "new3").left.is_none());
+        run(&admin, &pw, &["drop role zap_pw"]);
+    }
+    if let Some((app, pw)) = spec("ZAPROS_TEST_MY", Kind::MySql) {
+        let admin = Spec { user: "root".into(), ..app };
+        let me = Spec { user: "zap_pw".into(), database: String::new(), ..admin.clone() };
+        quiet(&admin, &pw, "drop user if exists zap_pw");
+        run(&admin, &pw, &["create user zap_pw identified by 'old' password expire interval 5 day"]);
+        assert!(!info(&me, "old").known, "a plain user isn't told");
+        run(&admin, &pw, &["grant select on mysql.* to zap_pw"]);
+        near(info(&me, "old"), 5);
+        renew(&me, "old", ODD, Term::Keep).unwrap();
+        assert!(open(&me, "old").is_err());
+        run(&admin, &pw, &["alter user zap_pw password require current"]);
+        renew(&me, ODD, "new2", Term::Keep).unwrap();
+        run(&admin, &pw, &["alter user zap_pw password expire"]);
+        let e = open(&me, "new2").err().unwrap();
+        assert!(expired(&e.message), "{e:?}");
+        let e = renew(&me, "wrong", "new3", Term::Keep).unwrap_err();
+        assert!(!expired(&e.message), "{e:?}");
+        renew(&me, "new2", "new3", Term::Keep).unwrap();
+        run(&admin, &pw, &["revoke select on mysql.* from zap_pw", "alter user zap_pw password expire never"]);
+        let i = info(&me, "new3");
+        assert!(i.known && i.left.is_none(), "{i:?}");
+        run(&admin, &pw, &["drop user zap_pw"]);
+    }
+    if let Some((admin, pw)) = spec("ZAPROS_TEST_CH", Kind::ClickHouse) {
+        let me = Spec { user: "zap_pw".into(), ..admin.clone() };
+        run(&admin, &pw, &["drop user if exists zap_pw", "create user zap_pw identified by 'old'"]);
+        assert!(!info(&me, "old").known, "a plain user isn't told");
+        let e = renew(&me, "old", "x", Term::Keep).unwrap_err();
+        assert!(e.message.contains("ALTER USER"), "{e:?}");
+        run(&admin, &pw, &["grant show users, alter user on *.* to zap_pw"]);
+        let i = info(&me, "old");
+        assert!(i.known && i.left.is_none() && i.term, "{i:?}");
+        renew(&me, "old", ODD, Term::Days(5)).unwrap();
+        near(info(&me, ODD), 5);
+        // Its term stays when the password changes.
+        renew(&me, ODD, "new2", Term::Keep).unwrap();
+        near(info(&me, "new2"), 5);
+        assert!(open(&me, ODD).is_err());
+        renew(&me, "new2", "new3", Term::Never).unwrap();
+        assert!(info(&me, "new3").left.is_none());
+        run(&admin, &pw, &["drop user zap_pw"]);
+    }
+    if let Some((app, pw)) = spec("ZAPROS_TEST_ORA", Kind::Oracle) {
+        let admin = Spec { user: "system".into(), ..app };
+        let me = Spec { user: "zap_pw".into(), ..admin.clone() };
+        if open(&admin, &pw).is_err() {
+            return;
+        }
+        quiet(&admin, &pw, "drop user zap_pw cascade");
+        quiet(&admin, &pw, "drop profile zap_pw cascade");
+        run(&admin, &pw, &["create profile zap_pw limit password_life_time 10 password_grace_time 3", "create user zap_pw identified by \"old\" profile zap_pw", "grant create session to zap_pw"]);
+        near(info(&me, "old"), 10);
+        renew(&me, "old", ODD, Term::Keep).unwrap();
+        assert!(open(&me, "old").is_err());
+        near(info(&me, ODD), 10);
+        run(&admin, &pw, &["alter user zap_pw password expire"]);
+        let e = open(&me, ODD).err().unwrap();
+        assert!(expired(&e.message), "{e:?}");
+        let e = renew(&me, "wrong", "new2", Term::Keep).unwrap_err();
+        assert!(!expired(&e.message), "{e:?}");
+        renew(&me, ODD, "new2", Term::Keep).unwrap();
+        near(info(&me, "new2"), 10);
+        run(&admin, &pw, &["alter profile zap_pw limit password_life_time unlimited"]);
+        let i = info(&me, "new2");
+        assert!(i.known && i.left.is_none(), "{i:?}");
+        run(&admin, &pw, &["drop user zap_pw cascade", "drop profile zap_pw cascade"]);
+    }
+}

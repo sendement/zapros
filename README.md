@@ -385,6 +385,15 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   file) shows its specification and body as two sub-tabs (Alt+1 / Alt+2),
   each run (compiled) on its own and saved together; the script's "/"
   after each is left out on screen and put back when they're joined.
+- **A password running out** is told of in good time (two weeks ahead, the
+  settings say how many days): a line over the script and a mark in the
+  tree. "Change…" there, or "Change the password…" in a connection's menu,
+  gives it a new one (typed or made up) on PostgreSQL, MySQL, ClickHouse
+  and Oracle, saves it, and passes it to the same user's other
+  connections. A login Oracle or MySQL refuses only for an expired
+  password opens the same window. MySQL and ClickHouse show the term only
+  to users with the right to see it; in PostgreSQL only an administrator
+  can move it.
 - **Changing rows in the table** (a tab's or a notebook cell's): the lock
   above the table, shut by default. Opening it asks the server whether the
   table may be changed: a view, a joined or grouped query, a read-only

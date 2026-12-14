@@ -39,6 +39,7 @@ mod icons_data;
 mod notebook_ui;
 mod outline_ui;
 mod plan;
+mod pw;
 mod diff;
 mod diff_ui;
 mod results;

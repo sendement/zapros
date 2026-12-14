@@ -7492,3 +7492,138 @@ fn variable_font_picked() {
     let ctx = h.ctx.clone();
     assert!(crate::fonts::install(&ctx, &h.state().settings.fonts.clone()).is_empty());
 }
+
+/// Steps until the change's window closed itself or said something.
+fn password_changed(h: &mut Harness<'static, App>) {
+    for _ in 0..600 {
+        h.step();
+        if h.state().pw_change.is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shot(h, "password-stuck");
+    panic!("not changed");
+}
+
+fn type_in(h: &mut Harness<'static, App>, id: &str, s: &str) {
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(id)));
+    h.step();
+    type_text(h, s);
+}
+
+#[test]
+fn password_told_and_changed() {
+    let Ok(v) = std::env::var("ZAPROS_TEST_PG") else { return };
+    let p: Vec<String> = v.split(':').map(String::from).collect();
+    let (mut h, _g) = harness("password", SCRIPT, true);
+    let admin = h.state().spec("pg").unwrap().clone();
+    let sql = |q: &str| crate::db::open(&admin, &p[4]).unwrap().run_limit(q, 10, &mut |_| {}).map(|_| ());
+    sql("drop role if exists zap_ui").unwrap();
+    sql("create role zap_ui login password 'old'").unwrap();
+    sql("do $$ begin execute format('alter role zap_ui valid until %L', now() + interval '5 days 1 hour'); end $$").unwrap();
+    // Two connections of the one user: a saved password, and one typed in.
+    for (id, save) in [("own", true), ("twin", true), ("typed", false)] {
+        h.state_mut().conns.list.push(Spec { id: id.into(), name: format!("{id} (zap_ui)"), user: "zap_ui".into(), save_password: save, ..admin.clone() });
+        if save {
+            crate::secrets::set(id, "old").unwrap();
+        }
+    }
+    let ctx = h.ctx.clone();
+    let typed = h.state().spec("typed").unwrap().clone();
+    h.state_mut().start_live(&ctx, typed, "old".into());
+    h.state_mut().ensure_live(&ctx, "own", None);
+    settle(&mut h);
+    assert!(h.state().pw_soon("own").is_some_and(|s| s.contains("через 5 дней")), "{:?}", h.state().pw_soon("own"));
+    assert!(h.state().pw_soon("lite").is_none());
+    shot(&mut h, "password-strip");
+    // Put off till tomorrow: the user's other connection too.
+    h.get_by_label("Завтра").click();
+    h.step();
+    h.step();
+    assert!(h.query_by_label("Завтра").is_none());
+    h.state_mut().session.pw_later.clear();
+    h.step();
+    h.get_by_label("Сменить…").click();
+    h.step();
+    h.step();
+    type_in(&mut h, "pw-new", "Новый_1");
+    type_in(&mut h, "pw-again", "Новый_2");
+    h.step();
+    shot(&mut h, "password-window");
+    h.get_by_label("Пароли не совпадают");
+    key(&mut h, egui::Key::Backspace, egui::Modifiers::NONE);
+    type_text(&mut h, "1");
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    password_changed(&mut h);
+    settle(&mut h);
+    // Kept everywhere: in the store, for the twin, for the one typed in.
+    for id in ["own", "twin"] {
+        assert_eq!(crate::secrets::get(id).as_deref(), Some("Новый_1"), "{id}");
+    }
+    let l = &h.state().live["typed"];
+    assert_eq!(l.pass.read(&l.spec), "Новый_1");
+    assert!(h.state().toast.as_ref().unwrap().0.contains("twin"), "{:?}", h.state().toast);
+    // A new session of a connection open all along logs in with it.
+    assert!(!h.state().live["typed"].seats[""].up);
+    h.state().live["typed"].seats[""].worker.send(crate::db::Req::Connect);
+    for _ in 0..400 {
+        h.step();
+        if h.state().live["typed"].seats[""].up {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.state().live["typed"].seats[""].up);
+    // Wrong: told in the window, nothing changed.
+    h.state_mut().change_password("own", false);
+    h.step();
+    type_in(&mut h, "pw-old", "wrong");
+    type_in(&mut h, "pw-new", "x1");
+    type_in(&mut h, "pw-again", "x1");
+    h.get_by_label("Сменить").click();
+    for _ in 0..200 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shot(&mut h, "password-refused");
+    assert!(h.state().pw_change.is_some());
+    assert_eq!(crate::secrets::get("own").as_deref(), Some("Новый_1"));
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.state().pw_change.is_none());
+    for id in ["own", "typed"] {
+        h.state_mut().disconnect(id);
+    }
+    sql("drop role zap_ui").unwrap();
+}
+
+/// Refused only for its term: the window to change it opens by itself,
+/// and the connection goes on with the new one.
+#[test]
+fn expired_password_changed_at_login() {
+    let Ok(v) = std::env::var("ZAPROS_TEST_MY") else { return };
+    let p: Vec<&str> = v.split(':').collect();
+    let (mut h, _g) = harness("password-expired", SCRIPT, false);
+    let root = Spec { id: "my".into(), name: "магазин".into(), kind: Kind::MySql, host: p[0].into(), port: p[1].parse().unwrap(), user: "root".into(), ..Default::default() };
+    let pw = p[4].to_string();
+    let sql = |q: &str| crate::db::open(&root, &pw).unwrap().run_limit(q, 10, &mut |_| {}).map(|_| ());
+    sql("drop user if exists zap_ui").unwrap();
+    sql("create user zap_ui identified by 'old' password expire").unwrap();
+    h.state_mut().conns.list.push(Spec { user: "zap_ui".into(), ..root.clone() });
+    crate::secrets::set("my", "old").unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "my", None);
+    settle(&mut h);
+    assert!(h.state().pw_change.is_some() && h.state().ask.is_none());
+    h.get_by_label("Придумать").click();
+    h.step();
+    h.step();
+    shot(&mut h, "password-expired");
+    h.get_by_label("Сменить").click();
+    password_changed(&mut h);
+    settle(&mut h);
+    assert!(h.state().live["my"].state == ConnState::Ready, "{:?}", h.state().live["my"].state);
+    assert_eq!(crate::secrets::get("my").unwrap().len(), 20);
+    h.state_mut().disconnect("my");
+    sql("drop user zap_ui").unwrap();
+}
