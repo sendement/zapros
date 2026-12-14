@@ -2409,7 +2409,10 @@ impl App {
         // Fonts changed (or none yet): put in, sizes with them.
         if self.fonts_applied.as_ref() != Some(&self.settings.fonts) {
             let f = self.settings.fonts.clone();
-            crate::fonts::install(ctx, &f);
+            let bad = crate::fonts::install(ctx, &f);
+            if !bad.is_empty() {
+                self.toast = Some((format!("{}: {}", t("Шрифт не читается, взят системный", "Can't use this font, the system's is taken"), bad.join(", ")), Instant::now()));
+            }
             ctx.all_styles_mut(|s| crate::fonts::sizes(s, &f));
             self.fonts_applied = Some(f);
         }

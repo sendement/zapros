@@ -115,12 +115,52 @@ fn pattern(family: &str, generic: &str, bold: bool) -> String {
     if bold { format!("{base}:bold") } else { base }
 }
 
-pub fn install(ctx: &egui::Context, f: &Fonts) {
+/// A font's file as egui takes it. None: egui can't (it would panic on
+/// it, at every start from then on).
+fn load(bytes: Vec<u8>, index: u32, bold: bool) -> Option<egui::FontData> {
+    use skrifa::MetadataProvider as _;
+    // (fontconfig's index: the face in the file in the low half, a variable
+    // font's named instance, counted from 1, in the high one.)
+    let (face, instance) = (index & 0xffff, (index >> 16) as usize & 0x7fff);
+    let mut coords: Vec<([u8; 4], f32)> = Vec::new();
+    {
+        let font = skrifa::FontRef::from_index(&bytes, face).ok()?;
+        // (Pictures only, an emoji font: letters would come out empty.)
+        if let Some(g) = font.charmap().map('a') {
+            font.outline_glyphs().get(g)?;
+        }
+        let axes = font.axes();
+        if let Some(inst) = instance.checked_sub(1).and_then(|i| font.named_instances().get(i)) {
+            coords = axes.iter().zip(inst.user_coords()).map(|(a, v)| (a.tag().to_be_bytes(), v)).collect();
+        } else if bold && let Some(a) = axes.iter().find(|a| a.tag() == skrifa::Tag::new(b"wght")) {
+            coords.push((*b"wght", 700f32.clamp(a.min_value(), a.max_value())));
+        }
+    }
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = face;
+    data.tweak.coords = egui::epaint::text::VariationCoords::new(coords);
+    // Tried apart from the window, some text drawn: what's broken deeper
+    // in the file shows here.
+    let tried = data.clone();
+    std::panic::catch_unwind(move || {
+        let mut defs = egui::FontDefinitions::default();
+        defs.font_data.insert("tried".into(), Arc::new(tried));
+        defs.families.entry(FontFamily::Proportional).or_default().insert(0, "tried".into());
+        let mut fonts = egui::epaint::text::Fonts::new(Default::default(), defs);
+        fonts.with_pixels_per_point(1.0).layout_no_wrap("Select 0 — Выбор".into(), egui::FontId::proportional(14.0), egui::Color32::WHITE);
+    })
+    .ok()?;
+    Some(data)
+}
+
+/// Puts the fonts in; gives back the chosen families that can't be used
+/// (the system's are there instead).
+pub fn install(ctx: &egui::Context, f: &Fonts) -> Vec<String> {
     let mut defs = egui::FontDefinitions::default();
-    let add = |defs: &mut egui::FontDefinitions, key: &str, (bytes, index): (Vec<u8>, u32)| {
-        let mut data = egui::FontData::from_owned(bytes);
-        data.index = index;
+    let add = |defs: &mut egui::FontDefinitions, key: &str, pat: &str| -> bool {
+        let Some(data) = fc_match(pat).and_then(|(bytes, index)| load(bytes, index, pat.ends_with(":bold"))) else { return false };
         defs.font_data.insert(key.into(), Arc::new(data));
+        true
     };
     let egui_prop = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let egui_mono = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
@@ -128,8 +168,7 @@ pub fn install(ctx: &egui::Context, f: &Fonts) {
     // glyphs: symbols, Cyrillic, whatever the first lacks).
     let chain = |defs: &mut egui::FontDefinitions, key: &str, pat: String, rest: &[String]| -> Vec<String> {
         let mut v = Vec::new();
-        if let Some(font) = fc_match(&pat) {
-            add(defs, key, font);
+        if add(defs, key, &pat) {
             v.push(key.to_string());
         }
         for r in rest {
@@ -144,8 +183,7 @@ pub fn install(ctx: &egui::Context, f: &Fonts) {
     // nothing comes out as an empty square whatever font is picked.
     let mut tail: Vec<String> = Vec::new();
     for (key, pat) in [("sys-sans", "sans-serif".to_string()), ("sys-mono", "monospace".to_string()), ("sys-shapes", ":charset=25a6 25b8 25cf 22c8 21b5 2713 2715 23f1".to_string())] {
-        if let Some(font) = fc_match(&pat) {
-            add(&mut defs, key, font);
+        if add(&mut defs, key, &pat) {
             tail.push(key.to_string());
         }
     }
@@ -161,6 +199,7 @@ pub fn install(ctx: &egui::Context, f: &Fonts) {
     }
     let code_bold = chain(&mut defs, "code-bold", pattern(&f.code, "monospace", true), &code);
     let table = if f.table.trim().is_empty() { code.clone() } else { chain(&mut defs, "table", pattern(&f.table, "monospace", false), &code) };
+    let bad = [("ui", &f.ui), ("code", &f.code), ("table", &f.table)].into_iter().filter(|(k, n)| !n.trim().is_empty() && !defs.font_data.contains_key(*k)).map(|(_, n)| n.clone()).collect();
     // Shapes (● ▦ ▸ ⋈) the sans font lacks: the code font has them.
     let mut ui_all = ui.clone();
     if defs.font_data.contains_key("code") && !ui_all.contains(&"code".to_string()) {
@@ -172,6 +211,7 @@ pub fn install(ctx: &egui::Context, f: &Fonts) {
     defs.families.insert(FontFamily::Name("bold".into()), ui_bold);
     defs.families.insert(FontFamily::Name("table".into()), table);
     ctx.set_fonts(defs);
+    bad
 }
 
 /// The text styles' sizes from the interface's size; the tables' style.
@@ -185,4 +225,33 @@ pub fn sizes(s: &mut egui::Style, f: &Fonts) {
     s.text_styles.insert(TextStyle::Heading, FontId::proportional((k * 18.0 / 13.0).round()));
     s.text_styles.insert(TextStyle::Monospace, FontId::monospace(k));
     s.text_styles.insert(TextStyle::Name("table".into()), FontId::new(f.table_size.clamp(7.0, 32.0), FontFamily::Name("table".into())));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every family in the settings' list, either as it is or bold: shown
+    /// or refused, never a panic.
+    #[test]
+    fn any_installed_font_is_safe() {
+        let (mut n, mut instances) = (0, 0);
+        for (name, _) in families() {
+            for bold in [false, true] {
+                let Some((bytes, index)) = fc_match(&pattern(name, "sans-serif", bold)) else { continue };
+                instances += usize::from(index > 0xffff);
+                match load(bytes, index, bold) {
+                    Some(d) => {
+                        n += 1;
+                        assert!(d.index <= 0xffff);
+                        assert!(index <= 0xffff || d.tweak.coords != Default::default(), "{name}: its instance's weight");
+                    }
+                    None => println!("refused: {name} {index}"),
+                }
+            }
+        }
+        println!("{n} loaded, {instances} variable instances");
+        assert!(load(b"not a font".to_vec(), 0, false).is_none());
+        assert!(load(Vec::new(), 0, false).is_none());
+    }
 }

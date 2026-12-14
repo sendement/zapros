@@ -6320,6 +6320,7 @@ dependencies = [
  "rust_xlsxwriter",
  "serde",
  "serde_json",
+ "skrifa",
  "tokio",
  "tokio-postgres",
  "ttf-parser",

@@ -7476,3 +7476,19 @@ fn notebook_rows_changed() {
     assert_eq!(n, 6);
     assert_eq!(h.state().rt[&key_].results[0].table.rows.len(), 47);
 }
+
+/// A variable font picked (its bold is an instance inside the one file):
+/// the window goes on, keeps it, and opens with it next time.
+#[test]
+#[cfg(target_os = "linux")]
+fn variable_font_picked() {
+    let Some(name) = ["Adwaita Sans", "Cantarell", "Inter"].into_iter().find(|n| crate::fonts::families().iter().any(|f| f.0 == *n)) else { return };
+    let (mut h, _g) = harness("variable-font", SCRIPT, false);
+    h.state_mut().settings.fonts.ui = name.into();
+    h.state_mut().settings.fonts.code = name.into();
+    settle(&mut h);
+    assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
+    shot(&mut h, "variable-font");
+    let ctx = h.ctx.clone();
+    assert!(crate::fonts::install(&ctx, &h.state().settings.fonts.clone()).is_empty());
+}
