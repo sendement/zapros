@@ -497,8 +497,9 @@ pub fn export_of(app: &mut App, key: &str, i: usize) {
     let Some(v) = app.rt.get(key).and_then(|r| r.results.get(i)) else { return };
     let (sql, open) = (v.sql.clone(), v.cursor.is_some());
     let format = crate::export::Format::Csv;
-    let name = format!("result-{}.{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), format.ext());
-    app.export = Some((key.to_string(), i, crate::export::Export { format, path: save_dir(app).join(name), header: true, sep: ',', split: 0, num: Default::default(), table: crate::export::table_of(&sql), load_all: open }));
+    let own_name = format!("result-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    let name = format!("{own_name}.{}", format.ext());
+    app.export = Some((key.to_string(), i, crate::export::Export { format, path: save_dir(app).join(name), own_name, unnamed: false, header: true, sep: ',', split: 0, num: Default::default(), table: crate::export::table_of(&sql), load_all: open }));
 }
 
 /// The save-a-result window (once a frame, from the app: a notebook's
@@ -526,18 +527,20 @@ pub fn export_window(app: &mut App, ctx: &egui::Context) {
             // The folder and the name apart (the extension follows the format).
             ui.label(t("Папка", "Folder"));
             let mut dir = e.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
-            let mut stem = e.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            // (No name given: the field's empty, the usual name dimmed in it.)
+            let mut stem = if e.unnamed { String::new() } else { e.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() };
             let mut edited = ui.add(egui::TextEdit::singleline(&mut dir).desired_width(crate::dialogs::FIELD_W)).changed();
             ui.end_row();
             ui.label(t("Имя файла", "File name"));
             ui.horizontal(|ui| {
                 let ext = format!(".{}", e.format.ext());
                 let w = ui.fonts_mut(|f| f.layout_no_wrap(ext.clone(), egui::TextStyle::Body.resolve(ui.style()), egui::Color32::WHITE).size().x);
-                edited |= ui.add(egui::TextEdit::singleline(&mut stem).hint_text("result").desired_width(crate::dialogs::FIELD_W - w - ui.spacing().item_spacing.x)).changed();
+                edited |= ui.add(egui::TextEdit::singleline(&mut stem).id_salt("export-name").hint_text(e.own_name.as_str()).desired_width(crate::dialogs::FIELD_W - w - ui.spacing().item_spacing.x)).changed();
                 ui.label(RichText::new(ext).weak());
             });
             if edited {
-                let stem = if stem.trim().is_empty() { "result".to_string() } else { stem.replace('/', "_") };
+                e.unnamed = stem.trim().is_empty();
+                let stem = if e.unnamed { e.own_name.clone() } else { stem.replace('/', "_") };
                 e.path = std::path::PathBuf::from(dir).join(format!("{stem}.{}", e.format.ext()));
             }
             ui.end_row();

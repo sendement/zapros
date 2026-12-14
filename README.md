@@ -478,6 +478,9 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   a `type` or `comment` column go in bare). Without a connection (not
   connected yet, offline, after a restart) hints go on with the tables and
   routines last loaded, kept on disk per connection.
+- **A hint in the middle of a word** replaces the whole of it
+  (`cust|omer_id` + customer_name → customer_name); a bracket or `=>`
+  already there isn't doubled. The list takes clicks too.
 - **The likely next words, dimmed** after the cursor until you type
   something else; Tab takes them: after `GROUP BY` the SELECT's
   expressions not grouped yet, after `ORDER BY` its next alias, after

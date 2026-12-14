@@ -86,6 +86,9 @@ pub struct Export {
     pub format: Format,
     /// The file (with a cut: its name gets _1, _2…).
     pub path: PathBuf,
+    /// The name it has when none is given (no extension), and that none is.
+    pub own_name: String,
+    pub unnamed: bool,
     /// A header row (CSV / TSV / XLSX).
     pub header: bool,
     /// CSV's separator.
@@ -429,7 +432,7 @@ mod tests {
     }
 
     fn ex(format: Format, split: usize, dir: &Path) -> Export {
-        Export { format, path: dir.join(format!("out.{}", format.ext())), header: true, sep: ',', split, num: Numbering::Underscore, table: "t".into(), load_all: false }
+        Export { format, path: dir.join(format!("out.{}", format.ext())), own_name: "out".into(), unnamed: false, header: true, sep: ',', split, num: Numbering::Underscore, table: "t".into(), load_all: false }
     }
 
     #[test]

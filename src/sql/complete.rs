@@ -65,6 +65,71 @@ pub struct Hints {
     pub items: Vec<Item>,
 }
 
+/// A hint put in the middle of a word takes the rest of it too
+/// (`cust|omer_id` + customer_name → customer_name), and the bracket or
+/// the `=>` already after it isn't doubled. The range it replaces, what's
+/// put in, how far after it the caret goes.
+pub fn fitted(text: &str, r: Range<usize>, insert: &str) -> (Range<usize>, String, usize) {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '#';
+    let typed = &text[r.clone()];
+    let rest_len: usize = text[r.end..].chars().take_while(|c| is_word(*c)).map(char::len_utf8).sum();
+    let rest = text[r.end..r.end + rest_len].to_lowercase();
+    let bare = insert.split("$0").next().unwrap_or(insert).trim_end_matches(['(', ' ', '=', '>']).to_lowercase();
+    let in_word = typed.chars().next_back().is_some_and(is_word);
+    // (The hint's own end there already: "|total" + total, too.)
+    let tail = !rest.is_empty() && bare.trim_end_matches(['"', '`', ']']).ends_with(&rest);
+    // A clause typed right before ("na|from t"): another word, not its rest.
+    let clause = !typed.ends_with('_') && matches!(rest.as_str(), "from" | "where" | "join" | "on" | "and" | "or" | "group" | "order" | "having" | "union" | "select");
+    let takes = tail || !clause && (in_word || typed.is_empty() && text[..r.start].ends_with('.'));
+    let r = if takes { r.start..r.end + rest_len } else { r };
+    let after = &text[r.end..];
+    if let Some(name) = insert.strip_suffix("($0)").filter(|_| after.starts_with('(')) {
+        return (r, name.to_string(), 1);
+    }
+    if let Some(name) = insert.strip_suffix(" => $0").filter(|_| after.trim_start_matches(' ').starts_with("=>")) {
+        return (r, name.to_string(), 0);
+    }
+    (r, insert.to_string(), 0)
+}
+
+#[cfg(test)]
+mod fitted_tests {
+    /// "|" the caret, the word before it typed; the result with the caret.
+    fn put(text: &str, insert: &str) -> String {
+        let at = text.find('|').unwrap();
+        let mut s = text.replace('|', "");
+        let a = s[..at].char_indices().rev().take_while(|(_, c)| c.is_alphanumeric() || *c == '_').last().map_or(at, |x| x.0);
+        let (r, ins, skip) = super::fitted(&s, a..at, insert);
+        let mark = ins.find("$0");
+        let ins = ins.replace("$0", "");
+        s.replace_range(r.clone(), &ins);
+        s.insert(r.start + mark.unwrap_or(ins.len()) + skip, '|');
+        s
+    }
+
+    #[test]
+    fn the_rest_of_the_word_goes() {
+        assert_eq!(put("select cust|omer_id, b from t", "customer_id"), "select customer_id|, b from t");
+        assert_eq!(put("select cust|omer_id from t", "customer_name"), "select customer_name| from t");
+        assert_eq!(put("select c.to|tal_sum from t", "\"TotalSum\""), "select c.\"TotalSum\"| from t");
+        assert_eq!(put("select c.|total from t", "note"), "select c.note| from t");
+        assert_eq!(put("select им|я from t", "имя_полное"), "select имя_полное| from t");
+        // At a word's end, or before another one: nothing more taken.
+        assert_eq!(put("select na| from t", "name"), "select name| from t");
+        assert_eq!(put("select |from t", "name"), "select name|from t");
+        assert_eq!(put("select na|from t", "name"), "select name|from t");
+        assert_eq!(put("select valid_|from from t", "valid_from"), "select valid_from| from t");
+        assert_eq!(put("select na|.x", "name"), "select name|.x");
+    }
+
+    #[test]
+    fn brackets_and_arrows_not_doubled() {
+        assert_eq!(put("select cou|nt(id)", "count($0)"), "select count(|id)");
+        assert_eq!(put("select cou|", "count($0)"), "select count(|)");
+        assert_eq!(put("f(p_|id => 5)", "p_id => $0"), "f(p_id| => 5)");
+    }
+}
+
 /// Tables' partitions known so far, by (schema, table) in lower case.
 pub type Parts = std::collections::BTreeMap<(String, String), Vec<crate::db::Part>>;
 pub static NO_PARTS: Parts = Parts::new();

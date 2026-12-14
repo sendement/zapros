@@ -7881,3 +7881,51 @@ fn opened_from_the_database_locked() {
     h.state_mut().format();
     assert_eq!(h.state().tab().text, was);
 }
+
+#[test]
+fn hint_in_the_middle_of_a_word() {
+    let (mut h, _g) = harness("hint-mid", "select o.customer_id\n  from orders o", false);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    focus_editor(&mut h, "select o.cust".len());
+    key(&mut h, egui::Key::Space, egui::Modifiers::COMMAND);
+    h.step();
+    assert!(h.state().rt[&id].ed.popup.as_ref().is_some_and(|p| p.hints.items[0].label == "customer_id"));
+    key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.step();
+    assert_eq!(h.state().tab().text, "select o.customer_id\n  from orders o");
+    // The caret past the whole word.
+    assert_eq!(h.state().rt[&id].ed.cursor.unwrap().0, "select o.customer_id".len());
+}
+
+#[test]
+fn export_name_dimmed_when_empty() {
+    let (mut h, _g) = harness("export-name", SCRIPT, false);
+    settle(&mut h);
+    focus_editor(&mut h, 30);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    crate::results::export_of(h.state_mut(), &id, 0);
+    h.step();
+    h.step();
+    let path = |h: &Harness<'static, App>| h.state().export.as_ref().unwrap().2.path.file_name().unwrap().to_string_lossy().into_owned();
+    let own = path(&h);
+    assert!(own.starts_with("result-"));
+    let field = h.get_all_by_value(own.trim_end_matches(".csv")).next().unwrap().rect().center();
+    click_at(&mut h, field, egui::PointerButton::Primary);
+    key(&mut h, egui::Key::A, egui::Modifiers::COMMAND);
+    key(&mut h, egui::Key::Backspace, egui::Modifiers::NONE);
+    for _ in 0..3 {
+        h.step();
+    }
+    // Emptied: it stays empty, the usual name dimmed (and saved as).
+    assert!(h.state().export.as_ref().unwrap().2.unnamed);
+    assert_eq!(path(&h), own);
+    shot(&mut h, "export-unnamed");
+    // Typed: just that.
+    type_text(&mut h, "orders");
+    h.step();
+    assert_eq!(path(&h), "orders.csv");
+    assert!(!h.state().export.as_ref().unwrap().2.unnamed);
+}

@@ -973,7 +973,19 @@ impl App {
         }
         let h = h.clone();
         let path = hints_file(conn);
+        // (Several in a row: an older one, late, mustn't write over a newer.)
+        static LAST: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let turn = {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let n = last.entry(path.clone()).or_default();
+            *n += 1;
+            *n
+        };
         std::thread::spawn(move || {
+            let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.get(&path) != Some(&turn) {
+                return;
+            }
             let f = HintsFile { rels: (*h.rels).clone(), routines: (*h.routines).clone(), keys: (*h.keys).clone() };
             if let Ok(s) = serde_json::to_string(&f) {
                 config::write_changed(&path, s.as_bytes()).ok();

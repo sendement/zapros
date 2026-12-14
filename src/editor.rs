@@ -2153,8 +2153,8 @@ pub(crate) fn new_line(text: &str, a: usize, b: usize, tab: usize) -> String {
 }
 
 fn accept(text: &mut String, p: &Popup, sel: usize) -> usize {
-    let it = &p.hints.items[sel];
-    edit(text, p.hints.range.clone(), &it.insert)
+    let (r, insert, skip) = complete::fitted(text, p.hints.range.clone(), &p.hints.items[sel].insert);
+    edit(text, r, &insert) + skip
 }
 
 /// The lines a range touches: start of the first, end of the last.
