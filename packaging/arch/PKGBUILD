@@ -28,7 +28,7 @@ makedepends=('cargo')
 # Rust links with lld here; GCC LTO objects from C build scripts break that.
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('714a02278d0cfde6beee7b12f14859e38993a07e6a8aceaa7e35c8ef3e34ab87')
+sha256sums=('d70ae3896f67ca477be350cf46d9882f1146e0d9788ffc0da0d4fef65adde564')
 
 prepare() {
   cd "$pkgname-$pkgver"
