@@ -65,6 +65,8 @@ jobs:
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           lipo -create -output "$app/Contents/MacOS/zapros" \
             target/aarch64-apple-darwin/release/zapros target/x86_64-apple-darwin/release/zapros
+          # (The runner's disk is small: the builds go before the image is made.)
+          rm -rf target
           # The icon: every size from the 1024 one.
           set=dist/zapros.iconset
           mkdir -p $set
