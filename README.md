@@ -488,6 +488,14 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   a `type` or `comment` column go in bare). Without a connection (not
   connected yet, offline, after a restart) hints go on with the tables and
   routines last loaded, kept on disk per connection.
+- **A procedure's own names** (PL/SQL blocks and packages, PL/pgSQL with
+  its `$$` body, MySQL routines): variables, constants, parameters,
+  cursors, loops' records and counters, types and exceptions are hinted
+  with their types — the routine's own and the package's, not another
+  routine's. Resting the pointer on one shows a card: its type (`%TYPE`
+  worked out from the table or the other variable), IN / OUT, NOT NULL,
+  the default, a cursor's query, the fields of a `%ROWTYPE`, a cursor or a
+  loop's record, the comment on its line, and the line it's declared on.
 - **A hint in the middle of a word** replaces the whole of it
   (`cust|omer_id` + customer_name → customer_name); a bracket or `=>`
   already there isn't doubled. The list takes clicks too.
@@ -727,7 +735,7 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   rows go on in the next file), its progress beside the table. Totals on demand: a column header's
   right-click menu has Σ Totals → sum / min / max / average / count, the
   value shows in the table's own last row, pinned at the bottom as the
-  header is at the top (right click there for another or to remove it), worked out again only when the rows change.
+  header is at the top (a click shows it whole over the table, as a cell's value, and copies it; right click there for another or to remove it), worked out again only when the rows change.
   Sorting by several columns (the header's little square opens under the
   mouse into ▲ ▼ ✕; Shift adds a level, the menu too). Columns are picked
   by a click anywhere on their header (Ctrl / Shift for several, or a

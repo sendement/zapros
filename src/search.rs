@@ -44,6 +44,8 @@ pub struct Find {
     pub open: bool,
     /// The query field takes the keys next frame.
     pub focus: bool,
+    /// Put in the app window's middle next frame (just opened).
+    pub place: bool,
     pub query: String,
     pub replace: String,
     pub show_replace: bool,
@@ -192,6 +194,9 @@ pub fn open(app: &mut App) {
     if let Some(p) = picked {
         app.find.query = p;
     }
+    if !app.find.open {
+        app.find.place = true;
+    }
     app.find.open = true;
     app.find.focus = true;
 }
@@ -212,10 +217,15 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
     let mut replace_one = false;
     let mut replace_all = false;
     let before = (app.find.query.clone(), app.find.case, app.find.word, app.find.scope);
-    // A window of its own (moved where it's handy), near the editor's top right.
+    // A window of its own, opened in the app window's middle (moved where
+    // it's handy, it stays there till closed).
     let mut open = true;
-    let at = ui.max_rect().right_top() + egui::vec2(-600.0, 4.0);
-    egui::Window::new(t("Поиск", "Find")).id(egui::Id::new("find-window")).open(&mut open).collapsible(false).resizable(true).default_pos(at).default_width(580.0).show(&ctx, |ui| {
+    let at = ctx.content_rect().center();
+    let mut win = egui::Window::new(t("Поиск", "Find")).id(egui::Id::new("find-window")).open(&mut open).collapsible(false).resizable(true).pivot(egui::Align2::CENTER_CENTER).default_pos(at).default_width(580.0);
+    if std::mem::take(&mut app.find.place) {
+        win = win.current_pos(at);
+    }
+    win.show(&ctx, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let f = &mut app.find;

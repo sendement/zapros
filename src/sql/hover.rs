@@ -13,6 +13,8 @@ pub enum Name {
     /// `made`: by the statement itself (a CTE, a subquery).
     Table { rel: Relation, made: bool },
     Column { rel: Relation, col: String, ty: String, made: bool },
+    /// A procedure's own: a variable, a parameter, a cursor…
+    Var(Box<super::vars::Var>),
 }
 
 /// The name at `at` of the text and what it is.
@@ -100,6 +102,7 @@ mod tests {
             None => "-".into(),
             Some((_, Name::Table { rel, made })) => format!("{}{}", if made { "made " } else { "" }, rel.name),
             Some((_, Name::Column { rel, col, ty, made })) => format!("{}{}.{col} {ty}", if made { "made " } else { "" }, rel.name),
+            Some((_, Name::Var(v))) => format!("var {}", v.name),
         }
     }
 

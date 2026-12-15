@@ -153,6 +153,7 @@ pub fn show(ui: &mut egui::Ui, name: &Name, db: Db) {
     let weak = ui.visuals().weak_text_color();
     let (rel, made) = match name {
         Name::Table { rel, made } | Name::Column { rel, made, .. } => (rel, *made),
+        Name::Var(v) => return var(ui, v, blue, weak),
     };
     let about = if made { None } else { db.about.get(&(rel.schema.to_lowercase(), rel.name.to_lowercase())) };
     if !made {
@@ -207,6 +208,7 @@ pub fn show(ui: &mut egui::Ui, name: &Name, db: Db) {
             let from = if made { format!("{} {}", t("из запроса", "from the query"), rel.name) } else { full };
             ui.label(RichText::new(from).small().color(weak));
         }
+        Name::Var(_) => {}
         Name::Table { .. } => {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&full).strong().monospace());
@@ -268,6 +270,70 @@ pub fn show(ui: &mut egui::Ui, name: &Name, db: Db) {
             }
         }
     }
+}
+
+/// A procedure's own name: what it's declared as, where.
+fn var(ui: &mut egui::Ui, v: &crate::sql::vars::Var, blue: Color32, weak: Color32) {
+    use crate::sql::vars::Sort;
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.spacing_mut().interact_size.y = 0.0;
+    ui.set_max_width(460.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&v.name).strong().monospace());
+        if matches!(v.sort, Sort::Variable | Sort::Constant | Sort::Param(_) | Sort::Routine) && !v.ty.is_empty() {
+            ui.label(RichText::new(cut(&v.ty, 60)).monospace().color(blue));
+        }
+        ui.label(RichText::new(v.what()).small().color(weak));
+    });
+    if let Some(real) = &v.real {
+        ui.label(RichText::new(format!("= {}", cut(real, 60))).monospace().color(blue));
+    }
+    let shown = match v.sort {
+        Sort::Cursor => Some(t("запрос:", "query:")),
+        Sort::Record => Some(t("по:", "over:")),
+        Sort::Counter => Some(t("от и до:", "range:")),
+        Sort::Type => Some(t("это", "is")),
+        _ => None,
+    };
+    if let Some(w) = shown.filter(|_| !v.ty.is_empty()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(w).small().color(weak));
+            ui.label(RichText::new(cut(&v.ty, 200)).monospace());
+        });
+    }
+    if v.not_null || v.default.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            if v.not_null {
+                ui.label(RichText::new("NOT NULL").small().color(weak));
+            }
+            if let Some(d) = &v.default {
+                ui.label(RichText::new(format!(":= {}", cut(d, 60))).small().color(weak));
+            }
+        });
+    }
+    if let Some(row) = &v.row {
+        ui.add_space(3.0);
+        let room = ui.spacing().item_spacing.x * 2.0;
+        egui::Grid::new("card-var-cols").num_columns(2).spacing([room.max(14.0), 2.0]).show(ui, |ui| {
+            for (c, ty) in row.cols.iter().take(COLS) {
+                ui.label(RichText::new(crate::sql::unquote_any(c)).monospace());
+                ui.label(RichText::new(cut(ty, 32)).monospace().color(weak));
+                ui.end_row();
+            }
+        });
+        if row.cols.len() > COLS {
+            let n = (row.cols.len() - COLS) as u64;
+            ui.label(RichText::new(format!("{} {}", t("и ещё", "and"), if is_ru() { counted(n, ["поле", "поля", "полей"], "") } else { format!("{n} more") })).small().color(weak));
+        }
+    }
+    if let Some(n) = &v.note {
+        ui.label(cut(n, 400));
+    }
+    let mut at = format!("{} {}", t("объявлено в строке", "declared on line"), v.line);
+    if let Some(o) = &v.owner {
+        at = format!("{at} · {} {o}", t("в", "in"));
+    }
+    ui.label(RichText::new(at).small().color(weak));
 }
 
 #[cfg(test)]

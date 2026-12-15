@@ -25,6 +25,7 @@ pub mod slips;
 pub mod sticky;
 pub mod outline;
 pub mod twin;
+pub mod vars;
 
 use std::ops::Range;
 

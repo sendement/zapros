@@ -160,7 +160,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             ui.label(RichText::new(if on_body { t("тело", "body") } else { t("спецификация", "specification") }).weak().small());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(egui::Button::new("🗙").frame(false)).on_hover_text(t("Скрыть   Ctrl+Shift+O", "Hide   Ctrl+Shift+O")).clicked() {
+            if crate::ui::close_cross(ui).on_hover_text(t("Скрыть   Ctrl+Shift+O", "Hide   Ctrl+Shift+O")).clicked() {
                 app.session.outline = false;
                 app.touch();
             }
@@ -442,7 +442,7 @@ pub fn notebook_panel(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new(t("Блоки", "Cells")).strong());
         ui.label(RichText::new(nb.cells.len().to_string()).weak().small());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(egui::Button::new("🗙").frame(false)).on_hover_text(t("Скрыть   Ctrl+Shift+O", "Hide   Ctrl+Shift+O")).clicked() {
+            if crate::ui::close_cross(ui).on_hover_text(t("Скрыть   Ctrl+Shift+O", "Hide   Ctrl+Shift+O")).clicked() {
                 app.session.nb_outline = false;
                 app.touch();
             }

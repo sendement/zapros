@@ -1389,7 +1389,10 @@ fn hover_card(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &str, st: 
         return;
     }
     let key = st.job.as_ref().map_or(0, |j| j.0);
-    let tell = || crate::sql::hover::at(text, a, cx.dialect, cx.rels, cx.lent, cx.settings.blank_line_splits).map(|(_, n)| n);
+    let tell = || {
+        let var = crate::sql::vars::at(text, a, cx.dialect, cx.rels, cx.settings.blank_line_splits).map(|(_, v)| crate::sql::hover::Name::Var(Box::new(v)));
+        var.or_else(|| crate::sql::hover::at(text, a, cx.dialect, cx.rels, cx.lent, cx.settings.blank_line_splits).map(|(_, n)| n))
+    };
     if let Some(name) = st.hover.of(ctx, key, a..z, cx.rels.len(), tell) {
         egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), id.with("card"), egui::PopupAnchor::ParentRect(rect)).gap(4.0).show(|ui| crate::card::show(ui, name, cx.db));
     }

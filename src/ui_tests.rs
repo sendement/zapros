@@ -8299,3 +8299,112 @@ fn drift_on_the_servers() {
         h.state_mut().disconnect("my");
     }
 }
+
+#[test]
+fn toolbar_fits_its_width() {
+    let (mut h, _g) = harness("toolbar-fit", "select 1;\n", false);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    settle(&mut h);
+    h.state_mut().tx("lite", crate::db::TxOp::Auto(false));
+    settle(&mut h);
+    for w in (700u16..=1900).step_by(40).chain((700u16..=1900).step_by(40).rev()) {
+        h.set_size(egui::vec2(w as f32, 800.0));
+        for _ in 0..4 {
+            h.step();
+        }
+        if std::env::var_os("ZAPROS_SHOT_ALL").is_some() {
+            shot(&mut h, &format!("toolbar-{w}"));
+        }
+        // The roll-back button (or the "⋯" menu holding it) ends before
+        // the right group's first button.
+        let back = h.query_by_label_contains("Откатить").map(|n| n.rect());
+        if let Some(b) = back {
+            let right = ["Структура", "Блокнот"].iter().flat_map(|l| h.query_all_by_label_contains(l).map(|n| n.rect()).collect::<Vec<_>>()).filter(|r| (r.center().y - b.center().y).abs() < 4.0).map(|r| r.min.x).fold(w as f32 - 76.0, f32::min);
+            assert!(b.max.x < right, "width {w}: roll back ends at {} but the panel buttons start at {right}", b.max.x);
+        }
+    }
+}
+
+#[test]
+fn picks_keep_stripes_and_totals_show_on_top() {
+    let (mut h, _g) = harness("picks", "select id, total, note from orders order by id limit 12;\n", false);
+    focus_editor(&mut h, 5);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    {
+        let v = &mut h.state_mut().rt.get_mut(&id).unwrap().results[0];
+        v.totals.insert(1, (crate::results::Agg::Sum, String::new()));
+        v.totals_stale = true;
+        crate::results::pick_cell(v, (2, 0), egui::Modifiers::NONE);
+        crate::results::pick_cell(v, (3, 1), egui::Modifiers::COMMAND);
+        crate::results::pick_cell(v, (5, 2), egui::Modifiers::COMMAND);
+    }
+    for _ in 0..4 {
+        h.step();
+    }
+    shot(&mut h, "picks-stripes");
+    let sum = h.state().rt[&id].results[0].totals[&1].1.clone();
+    assert!(!sum.is_empty());
+    h.get_by_label(&format!("Σ {sum}")).click();
+    for _ in 0..4 {
+        h.step();
+    }
+    let v = &h.state().rt[&id].results[0];
+    assert_eq!(v.total_sel, Some(1));
+    assert!(v.sel.is_none() && v.cells.is_empty());
+    assert!(h.query_by_label_contains("Σ Сумма · total:").is_some(), "the total over the table");
+    shot(&mut h, "total-on-top");
+    // A cell clicked: the cell's value there again.
+    {
+        let v = &mut h.state_mut().rt.get_mut(&id).unwrap().results[0];
+        crate::results::pick_cell(v, (0, 2), egui::Modifiers::NONE);
+    }
+    h.step();
+    h.step();
+    assert!(h.query_by_label_contains("Σ Сумма · total:").is_none());
+    assert_eq!(h.state().rt[&id].results[0].total_sel, None);
+}
+
+#[test]
+fn find_opens_in_the_middle() {
+    let (mut h, _g) = harness("find-mid", SCRIPT, false);
+    focus_editor(&mut h, 3);
+    key(&mut h, egui::Key::F, egui::Modifiers::COMMAND);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.state().find.open);
+    let r = h.ctx.memory(|m| m.area_rect(egui::Id::new("find-window"))).expect("the window");
+    let mid = h.ctx.content_rect().center();
+    assert!((r.center() - mid).length() < 30.0, "{r:?} vs {mid:?}");
+    shot(&mut h, "find-middle");
+}
+
+#[test]
+fn variable_card_in_a_procedure() {
+    let (mut h, _g) = harness("varcard", "", false);
+    let ora = Spec { id: "ora".into(), name: "ora".into(), kind: Kind::Oracle, host: "127.0.0.1".into(), port: 1, save_password: false, ..Default::default() };
+    h.state_mut().conns.list.push(ora);
+    let src = "create or replace procedure add_order(p_id in number, p_note varchar2 default 'web') is\n  v_total number(12,2) not null := 0; -- what the order costs\n  cursor c_lines is select id, total from orders where customer_id = p_id;\nbegin\n  for r in c_lines loop\n    v_total := v_total + r.total;\n  end loop;\nend;\n/\n";
+    h.state_mut().new_tab(Some("ADD_ORDER".into()), src.to_string(), Some("ora".into()));
+    h.state_mut().ask = None;
+    settle(&mut h);
+    h.state_mut().ask = None;
+    let hover = |h: &mut Harness<'static, App>, piece: &str, name: &str| {
+        let p = place_of(h, piece);
+        h.input_mut().events.push(egui::Event::PointerMoved(p));
+        for _ in 0..60 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        shot(h, name);
+    };
+    hover(&mut h, "v_total + r", "card-variable");
+    h.get_by_label_contains("number(12,2)");
+    h.get_by_label_contains("what the order costs");
+    h.get_by_label_contains("объявлено в строке 2 · в add_order");
+    hover(&mut h, "p_id;", "card-parameter");
+    h.get_by_label_contains("параметр IN");
+}

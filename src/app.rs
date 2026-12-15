@@ -135,6 +135,9 @@ pub struct ResultView {
     pub totals: std::collections::BTreeMap<usize, (crate::results::Agg, String)>,
     /// Rows changed since the totals were worked out.
     pub totals_stale: bool,
+    /// The total clicked (its column): shown whole over the table while
+    /// no cell is chosen.
+    pub total_sel: Option<usize>,
     pub sel: Option<(usize, usize)>,
     /// Several cells picked (Ctrl, Shift, a drag), the focused one among
     /// them; one alone: empty.

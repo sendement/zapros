@@ -688,6 +688,7 @@ pub fn pick_cell(v: &mut ResultView, at: (usize, usize), m: egui::Modifiers) {
     }
     v.picked.clear();
     v.rows_picked.clear();
+    v.total_sel = None;
 }
 
 /// Every cell between the run's start and `to`, as shown (`add`: those
@@ -864,6 +865,12 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                 New::Unset => t("не задано", "not given").into(),
             };
             ui.label(RichText::new(s).small().monospace());
+        } else if let Some((c, (a, val))) = v.total_sel.filter(|_| cell.is_none() && v.cells.is_empty()).and_then(|c| Some((c, v.totals.get(&c)?.clone()))).filter(|(c, _)| *c < v.table.cols.len()) {
+            ui.label(RichText::new(format!("Σ {} · {}:", a.name(), v.table.cols[c].name)).small().strong());
+            ui.label(RichText::new(crate::app::head(&val, 240)).small().monospace());
+            if ui.button("🗐").on_hover_text(t("Копировать значение", "Copy value")).clicked() {
+                ctx.copy_text(val);
+            }
         } else if let Some((r, c)) = cell {
             ui.label(RichText::new(format!("{}:", v.table.cols[c].name)).small().strong());
             let s = crate::edit_ui::shown(v, r, c).unwrap_or_else(|| "NULL".into());
@@ -915,13 +922,15 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     let dark = ui.visuals().dark_mode;
     let sel_fill = if dark { egui::Color32::from_rgb(84, 84, 92) } else { egui::Color32::from_rgb(192, 192, 200) };
     let sel_bg = if dark { egui::Color32::from_rgb(135, 135, 145) } else { egui::Color32::from_rgb(140, 140, 150) };
+    // Over the cells see-through, so the rows' stripes stay seen.
+    let cell_fill = if dark { egui::Color32::from_rgba_unmultiplied(200, 200, 225, 80) } else { egui::Color32::from_rgba_unmultiplied(40, 40, 80, 66) };
     // Several cells picked: those besides the focused one.
-    let many_fill = if dark { egui::Color32::from_rgb(64, 72, 92) } else { egui::Color32::from_rgb(206, 216, 238) };
+    let many_fill = if dark { egui::Color32::from_rgba_unmultiplied(100, 125, 205, 110) } else { egui::Color32::from_rgba_unmultiplied(60, 100, 220, 56) };
     // The focused cell's frame: a soft one, a little clearer with the keys.
     let (frame_on, frame_off) = if dark { (egui::Color32::from_rgb(140, 146, 164), egui::Color32::from_rgb(112, 112, 122)) } else { (egui::Color32::from_rgb(126, 134, 156), egui::Color32::from_rgb(158, 158, 168)) };
     let mut copy_rows: Option<Vec<usize>> = None;
     let mut copy_cells: Option<bool> = None;
-    let row_fill = if dark { egui::Color32::from_rgb(58, 58, 64) } else { egui::Color32::from_rgb(214, 214, 220) };
+    let row_fill = if dark { egui::Color32::from_rgba_unmultiplied(220, 220, 240, 40) } else { egui::Color32::from_rgba_unmultiplied(40, 40, 80, 40) };
     let null_bg = if dark { egui::Color32::from_rgba_unmultiplied(140, 120, 200, 20) } else { egui::Color32::from_rgba_unmultiplied(120, 100, 190, 20) };
     let picked_bg = if dark { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14) } else { egui::Color32::from_rgba_unmultiplied(0, 0, 0, 14) };
     // The chosen cell's row and its column's header: a shade lighter.
@@ -1249,7 +1258,7 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                             }
                             let focus = sel == Some((ri, c));
                             if focus || cells.contains(&(ri, c)) {
-                                p.rect_filled(cell, 0.0, if focus || cells.is_empty() { sel_fill } else { many_fill });
+                                p.rect_filled(cell, 0.0, if focus || cells.is_empty() { cell_fill } else { many_fill });
                             }
                             if focus {
                                 if clip.is_positive() {
@@ -1510,11 +1519,18 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                 continue;
             }
             let p = p.with_clip_rect(room);
+            let chosen = v.total_sel == Some(c) && v.sel.is_none() && v.cells.is_empty();
             if sel_col == Some(c) {
                 p.rect_filled(cell, 0.0, head_sel);
             }
+            if chosen {
+                p.rect_filled(cell, 0.0, cell_fill);
+            }
             let total = v.totals.get(&c).cloned();
             let r = ui.interact(room, ui.id().with(("total", tab, i, c)), egui::Sense::click());
+            if let Some((_, val)) = &total {
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Σ {val}")));
+            }
             if r.hovered() && total.is_some() {
                 p.rect_filled(cell, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
             }
@@ -1534,7 +1550,16 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                 None => r,
             };
             if let (true, Some((_, val))) = (r.clicked(), &total) {
+                // Shown whole over the table, as a cell is (and copied).
                 copy = Some(val.clone());
+                v.sel = None;
+                v.cells.clear();
+                v.picked.clear();
+                v.rows_picked.clear();
+                v.total_sel = Some(c);
+            }
+            if chosen {
+                p.rect_stroke(cell.shrink(0.5), 0.0, egui::Stroke::new(1.0, frame_off), egui::StrokeKind::Inside);
             }
             r.context_menu(|ui| {
                 for b in Agg::ALL {
@@ -1641,7 +1666,7 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     }
     // The new rows, in a table like this one under it.
     if let Some(e) = edit.as_deref_mut().filter(|e| !e.drafts.new.is_empty()) {
-        let look = NewLook { head_bg, sel_fill, edge, frame: if keys.on { frame_on } else { frame_off }, changed: crate::edit_ui::changed_bg(dark), bad: gone_bg, null_bg, small: small.clone(), num_w: hash_head.width(), heads: &heads, width: table_rect.width(), rows: new_shown, failed };
+        let look = NewLook { head_bg, sel_fill, cell_fill, edge, frame: if keys.on { frame_on } else { frame_off }, changed: crate::edit_ui::changed_bg(dark), bad: gone_bg, null_bg, small: small.clone(), num_w: hash_head.width(), heads: &heads, width: table_rect.width(), rows: new_shown, failed };
         let (clicked, t2) = new_table(ui, (tab, i), e, &view, &cols, &look, &mut todo, &mut type_seen);
         keys.clicked |= clicked;
         typed = typed.or(t2);
@@ -2006,6 +2031,7 @@ fn move_on(v: &mut ResultView, at: Option<Place>, go: crate::edit_ui::Go) {
 struct NewLook<'a> {
     head_bg: Color32,
     sel_fill: Color32,
+    cell_fill: Color32,
     edge: Color32,
     frame: Color32,
     changed: Color32,
@@ -2096,7 +2122,7 @@ fn new_table(ui: &mut egui::Ui, id: (&str, usize), e: &mut crate::edit::Edit, vi
                 pc.rect_filled(cell, 0.0, look.bad);
             }
             if here {
-                pc.rect_filled(cell, 0.0, look.sel_fill);
+                pc.rect_filled(cell, 0.0, look.cell_fill);
                 pc.rect_stroke(cell, 0.0, egui::Stroke::new(1.0, look.frame), egui::StrokeKind::Inside);
             }
             let (text, f, color) = match &val {

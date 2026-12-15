@@ -22,6 +22,8 @@ pub enum Kind {
     Value,
     /// The query's next clause (GROUP BY at its end, HAVING after it…).
     Clause,
+    /// A procedure's own: a variable, a parameter, a cursor…
+    Var,
     Column,
     Table,
     Schema,
@@ -39,6 +41,7 @@ impl Kind {
             Kind::Partition => "◫",
             Kind::Value => "◦",
             Kind::Clause => "¶",
+            Kind::Var => "v",
             Kind::Column => "▸",
             Kind::Table => "▦",
             Kind::Schema => "📂",
@@ -1729,6 +1732,14 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
     if let Some(h) = value_hints(src, at, d, rels, lent, db.values, forced) {
         return h;
     }
+    // In a PL/pgSQL body (a $$ string): its own names.
+    if super::vars::in_body(src, at, d) {
+        return body_hints(src, at, d, rels, forced);
+    }
+    // In a PL/pgSQL body (a $$ string): its own names.
+    if super::vars::in_body(src, at, d) {
+        return body_hints(src, at, d, rels, forced);
+    }
     let toks = lex::lex(src, d);
     if toks.iter().any(|t| t.start < at && (at < t.end || (t.open || t.kind == Tk::LineComment) && at <= t.end) && matches!(t.kind, Tk::Str | Tk::LineComment | Tk::BlockComment | Tk::Quoted)) {
         return None;
@@ -1874,6 +1885,7 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
                 items.extend(rel.cols.iter().map(|(c, ty)| col(rel, c, ty, &r.alias)));
             }
         }
+        items.extend(var_items(src, at, d, rels));
         items.extend(SNIPPETS.iter().map(|(k, body, label)| Item { label: k.to_string(), insert: cased_snippet(body, case), kind: Kind::Snippet, detail: label.to_string() }));
         items.extend(super::keywords(d).into_iter().map(|k| Item { label: k.to_string(), insert: case.apply(k), kind: Kind::Keyword, detail: String::new() }));
         items.extend(super::functions(d).into_iter().map(|f| {
@@ -1926,6 +1938,31 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
     });
     scored.dedup_by(|a, b| a.1.label == b.1.label && a.1.kind == b.1.kind && a.1.detail == b.1.detail);
     let items: Vec<Item> = scored.into_iter().map(|(_, i)| i).take(60).collect();
+    (!items.is_empty()).then_some(Hints { range: start..at, items })
+}
+
+/// The names a procedure declared that are seen at `at`.
+fn var_items(src: &str, at: usize, d: Dialect, rels: &[Relation]) -> Vec<Item> {
+    super::vars::seen(src, at, d, rels, true).into_iter().map(|v| Item { detail: v.detail(), insert: v.name.clone(), label: v.name, kind: Kind::Var }).collect()
+}
+
+/// Hints in a PL/pgSQL body: its variables and its function's parameters.
+fn body_hints(src: &str, at: usize, d: Dialect, rels: &[Relation], forced: bool) -> Option<Hints> {
+    let start = src[..at].char_indices().rev().take_while(|(_, c)| c.is_alphanumeric() || *c == '_' || *c == '$').last().map_or(at, |(i, _)| i);
+    // (Not after a dot, nor in the body's strings and comments.)
+    if src[..start].ends_with('.') || (start == at && !forced) {
+        return None;
+    }
+    let body = lex::lex(src, d).into_iter().find(|t| t.kind == Tk::Str && t.start < at && at < t.end)?;
+    let tag_len = src[body.start + 1..].find('$').map_or(1, |i| i + 2);
+    let inner = body.start + tag_len..body.end;
+    let inside = lex::lex(&src[inner.clone()], d);
+    if inside.iter().any(|t| inner.start + t.start < at && at <= inner.start + t.end && matches!(t.kind, Tk::Str | Tk::LineComment | Tk::BlockComment)) {
+        return None;
+    }
+    let p = src[start..at].to_lowercase();
+    let mut items: Vec<Item> = var_items(src, at, d, rels).into_iter().filter(|i| i.label.to_lowercase().starts_with(&p) && i.label.to_lowercase() != p).collect();
+    items.extend(var_items(src, at, d, rels).into_iter().filter(|i| !i.label.to_lowercase().starts_with(&p) && i.label.to_lowercase().contains(&p)));
     (!items.is_empty()).then_some(Hints { range: start..at, items })
 }
 
@@ -2031,6 +2068,32 @@ mod tests {
     fn labels_at(src: &str, at: &str, lent: &[Relation]) -> Vec<(String, String)> {
         let at = src.find(at).unwrap() + at.len();
         hints(src, at, Dialect::Postgres, &rels(), lent, &[], NO_DB, Case::Upper, true, false).map(|h| h.items.into_iter().filter(|i| i.kind == Kind::Column || i.kind == Kind::Table).map(|i| (i.label, i.detail)).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn procedure_variables_in_hints() {
+        // PL/SQL: the routine's own and the package's, with their types.
+        let src = "create or replace package body p is\n  g_n pls_integer;\n  procedure a(p_id number) is\n    v_total number(10,2) := 0;\n  begin\n    v_\n  end a;\n  procedure b is\n    v_other date;\n  begin\n    null;\n  end b;\nend p;\n/\n";
+        let at = src.find("    v_\n").unwrap() + 6;
+        let h = hints(src, at, Dialect::Oracle, &[], &[], &[], NO_DB, Case::Upper, false, false).unwrap();
+        let vars: Vec<(&str, &str)> = h.items.iter().filter(|i| i.kind == Kind::Var).map(|i| (i.label.as_str(), i.detail.as_str())).collect();
+        assert_eq!(vars, vec![("v_total", "number(10,2) · переменная")], "{:?}", h.items);
+        let h = hints(src, at - 2, Dialect::Oracle, &[], &[], &[], NO_DB, Case::Upper, true, false).unwrap();
+        let vars: Vec<&str> = h.items.iter().filter(|i| i.kind == Kind::Var).map(|i| i.label.as_str()).collect();
+        assert!(vars.contains(&"g_n") && vars.contains(&"p_id") && !vars.contains(&"v_other"), "{vars:?}");
+        // PL/pgSQL: inside the $$ body.
+        let src = "create function f(p_id int) returns int language plpgsql as $$\ndeclare\n  v_sum numeric := 0;\nbegin\n  return v_s + p_\nend;\n$$;\n";
+        let at = src.find("v_s +").unwrap() + 3;
+        let h = hints(src, at, Dialect::Postgres, &[], &[], &[], NO_DB, Case::Upper, false, false).unwrap();
+        assert_eq!(h.items.iter().map(|i| (i.label.as_str(), i.kind)).collect::<Vec<_>>(), vec![("v_sum", Kind::Var)]);
+        let at = src.find("p_\n").unwrap() + 2;
+        let h = hints(src, at, Dialect::Postgres, &[], &[], &[], NO_DB, Case::Upper, false, false).unwrap();
+        assert_eq!(h.items[0].label, "p_id");
+        assert!(h.items[0].detail.starts_with("int · параметр"), "{}", h.items[0].detail);
+        // Not in the body's strings.
+        let src = "create function f(p_id int) returns text language plpgsql as $$ begin return 'p_'; end; $$;";
+        let at = src.find("p_'").unwrap() + 2;
+        assert!(hints(src, at, Dialect::Postgres, &[], &[], &[], NO_DB, Case::Upper, false, false).is_none());
     }
 
     fn items_at(src: &str, at: &str, routines: &[Routine], forced: bool) -> Vec<Item> {

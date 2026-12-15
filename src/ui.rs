@@ -1169,7 +1169,18 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         // Narrow: the buttons keep only their icons (names in the tips).
         // (The session's button takes its share, more with its name.)
         let room = ui.available_width() - if cur.as_ref().is_some_and(|c| !app.tab_seat(&tab, c).is_empty()) { 110.0 } else { 40.0 };
-        let compact = room < 1300.0;
+        // (And by what the names took last time, in this shape: the
+        // transaction's buttons and the notebook's change it.)
+        let shape = {
+            let nb = app.tab().is_notebook();
+            let tx = cur.as_ref().filter(|c| app.has_tx(c)).map(|c| {
+                let sid = app.current_seat().map(|s| s.1).unwrap_or_default();
+                app.live.get(c).and_then(|l| l.seats.get(&sid)).map_or(app.spec(c).is_none_or(|s| s.auto_commit), |s| s.auto)
+            });
+            egui::Id::new(("toolbar-named", nb, tx, cur.is_some(), crate::i18n::is_ru()))
+        };
+        let named_need: Option<f32> = ui.ctx().data(|d| d.get_temp(shape));
+        let compact = room < 1300.0 || named_need.is_some_and(|n| ui.available_width() < n);
         let tiny = room < 900.0;
         // Narrower still: auto-commit as a box alone.
         let micro = room < 700.0;
@@ -1347,6 +1358,20 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         let can_nb = app.can_notebook();
         let mut do_notebook = false;
         let mut do_outline = false;
+        // (With the names: how much they took, the right part's icons too.)
+        if !compact {
+            let used = ui.cursor().min.x - ui.max_rect().min.x;
+            ui.ctx().data_mut(|d| d.insert_temp(shape, used + 80.0));
+        }
+        // Their names only where there's room left for them (else they'd
+        // lie over the transaction's buttons).
+        let named = !compact && {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let sp = ui.spacing();
+            let one = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x + 16.0 + sp.icon_spacing + 2.0 * sp.button_padding.x + sp.item_spacing.x;
+            let need = one(t("Структура", "Structure")) + if can_nb { one(t("Блокнот", "Notebook")) } else { 0.0 };
+            ui.available_width() >= need + 12.0
+        };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if squeeze {
                 // The rest, in a menu.
@@ -1398,10 +1423,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 });
                 r.0.on_hover_text(if pending { t("Ещё: формат, копирование, транзакция (есть незафиксированные изменения), блокнот, структура", "More: format, copy, the transaction (uncommitted changes), notebook, structure") } else { t("Ещё: формат, копирование, блокнот, структура", "More: format, copy, notebook, structure") });
             } else {
-                if can_nb && ui.add(selectable(nb, "📓", (!compact).then(|| t("Блокнот", "Notebook")), ui.visuals().text_color())).on_hover_text(nb_tip).clicked() {
+                if can_nb && ui.add(selectable(nb, "📓", named.then(|| t("Блокнот", "Notebook")), ui.visuals().text_color())).on_hover_text(nb_tip).clicked() {
                     do_notebook = true;
                 }
-                if ui.add(selectable(outline_on, "☰", (!compact).then(|| t("Структура", "Structure")), ui.visuals().text_color())).on_hover_text(outline_tip).clicked() {
+                if ui.add(selectable(outline_on, "☰", named.then(|| t("Структура", "Structure")), ui.visuals().text_color())).on_hover_text(outline_tip).clicked() {
                     do_outline = true;
                 }
             }
