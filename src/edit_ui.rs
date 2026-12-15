@@ -223,6 +223,9 @@ pub fn start(v: &mut ResultView, at: Place, text: Option<String>, window: bool) 
     if !e.can(c, new) {
         return Err(e.why_not(c, new));
     }
+    if e.col(c).is_some_and(|x| edit::bytes_col(&x.ty)) {
+        return Err(t("Двоичные данные меняются в окне содержимого (двойной щелчок по ячейке)", "Bytes are changed in the contents' window (double click the cell)").into());
+    }
     if !new && edit::stand_in(&was) {
         return Err(t("Значение показано не целиком — здесь его не изменить", "The value isn't shown whole: it can't be changed here").into());
     }

@@ -230,8 +230,18 @@ pub struct Fit {
     pub notes: Vec<String>,
 }
 
+/// A column of bytes (changed through the contents' window; not Oracle's
+/// BFILE and LONG RAW).
+pub fn bytes_col(ty: &str) -> bool {
+    let x = ty.to_ascii_lowercase();
+    crate::blob::binary_type(ty) && !x.starts_with("bfile") && !x.starts_with("long raw")
+}
+
 /// Types shown not as they are (or that a text can't stand for).
 fn opaque(kind: Kind, ty: &str) -> bool {
+    if bytes_col(ty) && kind != Kind::ClickHouse {
+        return false;
+    }
     let x = ty.to_ascii_lowercase();
     match kind {
         Kind::Oracle => ["blob", "bfile", "long", "xmltype", "rowid", "urowid", "json", "vector", "sdo_geometry", "anydata"].iter().any(|w| x.starts_with(w)) || x.contains('.'),
@@ -285,6 +295,10 @@ pub fn stand_in(v: &str) -> bool {
 /// Columns that can be compared with the value shown.
 fn comparable(kind: Kind, ty: &str) -> bool {
     let x = ty.to_ascii_lowercase();
+    // (Bytes: too big to match a row by.)
+    if bytes_col(ty) && kind != Kind::Postgres {
+        return false;
+    }
     match kind {
         Kind::Postgres => !["json", "xml", "point", "box", "polygon", "lseg", "path", "circle", "line"].iter().any(|w| x == *w || x == format!("{w}[]")),
         Kind::Oracle => !opaque(kind, ty) && !x.contains("clob") && !x.starts_with("binary_float"),
@@ -660,8 +674,20 @@ pub fn literal(kind: Kind, ty: &str, v: Option<&str>) -> String {
         }
         Kind::MySql if low.starts_with("bit") && v.parse::<u64>().is_ok() => v.to_string(),
         // (Bytes shown as 0x…)
-        Kind::MySql if low.contains("binary") && v.strip_prefix("0x").is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit())) => v.to_string(),
+        Kind::MySql if (low.contains("binary") || low.contains("blob")) && v.strip_prefix("0x").is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit())) => v.to_string(),
+        Kind::Sqlite if low.contains("blob") && v.strip_prefix("0x").is_some_and(|h| h.len() % 2 == 0 && h.chars().all(|c| c.is_ascii_hexdigit())) => format!("X'{}'", &v[2..]),
         Kind::Oracle if low.starts_with("raw") => format!("HEXTORAW({})", quote(v)),
+        // (A literal holds 4000 characters: a bigger one is put together
+        // in a PL/SQL block around the statement, see `with_lobs`.)
+        Kind::Oracle if low == "blob" && v.len() % 2 == 0 && v.chars().all(|c| c.is_ascii_hexdigit()) => {
+            if v.is_empty() {
+                "EMPTY_BLOB()".into()
+            } else if v.len() <= 4000 {
+                format!("TO_BLOB(HEXTORAW('{v}'))")
+            } else {
+                format!("{LOB_MARK}{v}{LOB_END}")
+            }
+        }
         Kind::Oracle if low.contains("clob") => {
             // (A literal holds 4000 bytes.)
             let cs: Vec<char> = v.chars().collect();
@@ -670,6 +696,37 @@ pub fn literal(kind: Kind, ty: &str, v: Option<&str>) -> String {
         Kind::Oracle if low.starts_with('n') => format!("N{}", quote(v)),
         _ => quote(v),
     }
+}
+
+const LOB_MARK: &str = "ZQBLOB_";
+const LOB_END: &str = "_ZQ";
+
+/// Oracle: a statement with big BLOBs in it, in a PL/SQL block that puts
+/// them together from pieces first (unchanged when there are none).
+pub fn with_lobs(sql: &str) -> String {
+    if !sql.contains(LOB_MARK) {
+        return sql.to_string();
+    }
+    let mut decl = String::new();
+    let mut fill = String::new();
+    let mut body = String::new();
+    let mut rest = sql;
+    let mut n = 0;
+    while let Some(a) = rest.find(LOB_MARK) {
+        let Some(len) = rest[a + LOB_MARK.len()..].find(LOB_END) else { break };
+        let hex = &rest[a + LOB_MARK.len()..a + LOB_MARK.len() + len];
+        n += 1;
+        body.push_str(&rest[..a]);
+        body.push_str(&format!("zq_b{n}"));
+        decl.push_str(&format!("  zq_b{n} BLOB;\n"));
+        fill.push_str(&format!("  DBMS_LOB.CREATETEMPORARY(zq_b{n}, TRUE);\n"));
+        for piece in hex.as_bytes().chunks(32000) {
+            fill.push_str(&format!("  DBMS_LOB.APPEND(zq_b{n}, TO_BLOB(HEXTORAW('{}')));\n", std::str::from_utf8(piece).unwrap_or("")));
+        }
+        rest = &rest[a + LOB_MARK.len() + len + LOB_END.len()..];
+    }
+    body.push_str(rest);
+    format!("DECLARE\n{decl}BEGIN\n{fill}  {body};\nEND;")
 }
 
 fn low_bool(v: &str) -> Option<bool> {
@@ -786,6 +843,7 @@ impl Fit {
                 _ => format!("UPDATE {tn} SET {sets} WHERE {w}{returning}"),
             };
             let back = if itself { Back::Itself } else { Back::Select(format!("SELECT {list} FROM {tn} WHERE {}", self.at(&after))) };
+            let sql = if kind == Kind::Oracle { with_lobs(&sql) } else { sql };
             out.push((About::Changed(r), Op { sql, probe: probe(&w), back, insert: false }));
         }
         for (n, row) in d.filled() {
@@ -819,6 +877,8 @@ impl Fit {
                 Kind::MySql if key.len() == 1 && self.target.cols[key[0]].auto => Back::Select(select(format!("{} = LAST_INSERT_ID()", ident(kind, &self.target.cols[key[0]].name)))),
                 _ => Back::No,
             };
+            // (In a block the new row's ROWID isn't told.)
+            let (sql, back) = if kind == Kind::Oracle && sql.contains(LOB_MARK) { (with_lobs(&sql), Back::No) } else { (sql, back) };
             out.push((About::Added(n), Op { sql, probe: None, back, insert: true }));
         }
         out

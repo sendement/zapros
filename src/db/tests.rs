@@ -1968,3 +1968,63 @@ fn blobs_read_back_on_real_servers() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Bytes and long texts put in cells (the contents' window) written on
+/// each server, a big Oracle BLOB put together in a block.
+#[test]
+fn bytes_written_on_real_servers() {
+    use crate::edit::{self, New};
+    let small = b"\x89PNG\r\n\x1a\n\x00\xff".to_vec();
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let text = "{\"a\": 1}\n".repeat(900);
+    let dir = std::env::temp_dir().join(format!("zapros-bytes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lite = Spec { kind: Kind::Sqlite, database: dir.join("b.db").to_string_lossy().into_owned(), ..Default::default() };
+    let mut cases: Vec<(Spec, String)> = vec![(lite, String::new())];
+    for (v, k) in [("ZAPROS_TEST_PG", Kind::Postgres), ("ZAPROS_TEST_ORA", Kind::Oracle), ("ZAPROS_TEST_MY", Kind::MySql)] {
+        if let Some(c) = spec(v, k) {
+            cases.push(c);
+        }
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    for (sp, pw) in cases {
+        let kind = sp.kind;
+        let make = match kind {
+            Kind::Postgres => "create table zap_bytes (id int primary key, b bytea, c text)",
+            Kind::Oracle => "create table zap_bytes (id number primary key, b blob, c clob)",
+            Kind::MySql => "create table zap_bytes (id int primary key, b longblob, c longtext)",
+            _ => "create table zap_bytes (id integer primary key, b blob, c text)",
+        };
+        let mut s = open(&sp, &pw).unwrap();
+        s.set_auto(true);
+        s.run_limit("drop table zap_bytes", 0, &mut |_| {}).ok();
+        s.run_limit(make, 0, &mut |_| {}).unwrap();
+        s.run_limit("insert into zap_bytes (id, c) values (1, 'x')", 0, &mut |_| {}).unwrap();
+        s.run_limit("insert into zap_bytes (id, c) values (2, 'y')", 0, &mut |_| {}).unwrap();
+        let sql = "select id, b, c from zap_bytes order by id";
+        let plain = edit::plain(sql, kind.dialect()).unwrap();
+        let target = s.edit_target(plain.schema.as_deref(), &plain.table).unwrap();
+        let shown = rows(s.run_limit(sql, 100, &mut |_| {}).unwrap());
+        let fit = edit::fit(kind, &plain, &shown.cols, target).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let first = (plain.schema.clone(), plain.table.clone(), fit.target.schema.clone());
+        let mut e = edit::Edit::new(1, "c".into(), String::new());
+        e.fit = Some(fit);
+        assert!(e.can(1, false) && e.can(1, true), "{kind:?}: the bytes can be changed: {:?} {:?} {} {}", e.col(1), e.fit.as_ref().unwrap().notes, e.fit.as_ref().unwrap().update, e.fit.as_ref().unwrap().insert);
+        e.set_old(0, 1, &shown.rows[0][1], Some(crate::blob::cell_hex(kind, &small)));
+        e.set_old(0, 2, &shown.rows[0][2], Some(text.clone()));
+        e.set_old(1, 1, &shown.rows[1][1], Some(crate::blob::cell_hex(kind, &big)));
+        let k = e.add_row(3);
+        e.drafts.new[k][0] = New::Text("3".into());
+        e.drafts.new[k][1] = New::Text(crate::blob::cell_hex(kind, &big));
+        let ops: Vec<_> = e.fit.as_ref().unwrap().ops(&shown.rows, &e.drafts).into_iter().map(|o| o.1).collect();
+        apply_edit(&mut *s, &ops, &first, kind, true, &stop).unwrap_or_else(|(k, f)| panic!("{kind:?}: {} {:?}", f.message, k.map(|k| &ops[k].sql[..200.min(ops[k].sql.len())])));
+        let now = rows(s.run_limit(sql, 100, &mut |_| {}).unwrap());
+        let got = |r: usize| crate::blob::bytes(now.rows[r][1].as_deref().unwrap(), &now.cols[1].ty).unwrap().0;
+        assert_eq!(got(0), small, "{kind:?}");
+        assert_eq!(got(1), big, "{kind:?}");
+        assert_eq!(got(2), big, "{kind:?}");
+        assert_eq!(now.rows[0][2].as_deref(), Some(text.as_str()), "{kind:?}");
+        s.run_limit("drop table zap_bytes", 0, &mut |_| {}).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

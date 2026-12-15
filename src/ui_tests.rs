@@ -8347,10 +8347,24 @@ fn picks_keep_stripes_and_totals_show_on_top() {
     shot(&mut h, "picks-stripes");
     let sum = h.state().rt[&id].results[0].totals[&1].1.clone();
     assert!(!sum.is_empty());
-    h.get_by_label(&format!("Σ {sum}")).click();
-    for _ in 0..4 {
+    // (The keys on the table: it mustn't take its first cell then.)
+    h.state_mut().area = crate::nav::Area::Results;
+    if let Some(f) = h.ctx.memory(|m| m.focused()) {
+        h.ctx.memory_mut(|m| m.surrender_focus(f));
+    }
+    h.step();
+    // (A mouse's click: one through accesskit would focus the total.)
+    let p = h.get_by_label(&format!("Σ {sum}")).rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(p));
+    h.step();
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
         h.step();
     }
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().area, crate::nav::Area::Results);
     let v = &h.state().rt[&id].results[0];
     assert_eq!(v.total_sel, Some(1));
     assert!(v.sel.is_none() && v.cells.is_empty());
@@ -8434,7 +8448,7 @@ fn blob_contents_window() {
     assert!(h.query_by_label_contains("JSON ·").is_some());
     assert!(h.query_by_label("0x00FF").is_some(), "two bytes: as they are");
     shot(&mut h, "blob-cells");
-    crate::blob::ask(&ctx, "img_1".into(), cell.clone(), "BLOB".into());
+    crate::blob::ask(&ctx, crate::blob::Want { title: "img_1".into(), val: Some(cell.clone()), ty: "BLOB".into(), ..Default::default() });
     for _ in 0..10 {
         h.step();
     }
@@ -8442,6 +8456,21 @@ fn blob_contents_window() {
     assert_eq!((b.kind, b.dims, b.total), (crate::blob::Kind::Png, Some((40, 30)), png.len()));
     assert!(h.query_by_label_contains("40 × 30").is_some());
     shot(&mut h, "blob-picture");
+    // Its scale: 1:1, bigger, fitted again.
+    h.get_all_by_label("1:1").last().unwrap().click();
+    h.step();
+    h.get_by_label("+").click();
+    h.step();
+    assert_eq!(h.state().blob.as_ref().unwrap().zoom, Some(1.25));
+    h.get_by_label("+").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_label("150%").is_some());
+    shot(&mut h, "blob-zoom");
+    h.get_by_label("Вписать").click();
+    h.step();
+    assert_eq!(h.state().blob.as_ref().unwrap().zoom, None);
     // Saved where asked.
     let out = dir("blobs").join("out/pic.png");
     h.state_mut().blob.as_mut().unwrap().path = out.display().to_string();
@@ -8451,7 +8480,7 @@ fn blob_contents_window() {
     assert_eq!(std::fs::read(&out).unwrap(), png);
     // JSON: pretty.
     let json = h.state().rt[&id].results.last().unwrap().table.rows[2][1].clone().unwrap();
-    crate::blob::ask(&ctx, "img_3".into(), json, "BLOB".into());
+    crate::blob::ask(&ctx, crate::blob::Want { title: "img_3".into(), val: Some(json), ty: "BLOB".into(), ..Default::default() });
     for _ in 0..4 {
         h.step();
     }
@@ -8460,11 +8489,86 @@ fn blob_contents_window() {
     // Outside: no window, the file in the temporary folder.
     h.state_mut().blob = None;
     h.state_mut().settings.blob_outside = true;
-    crate::blob::ask(&ctx, "img_1".into(), cell, "BLOB".into());
+    crate::blob::ask(&ctx, crate::blob::Want { title: "img_1".into(), val: Some(cell), ty: "BLOB".into(), ..Default::default() });
     h.step();
     h.step();
     assert!(h.state().blob.is_none());
     let p = std::env::temp_dir().join("zapros-blobs/img_1.png");
     assert_eq!(std::fs::read(&p).unwrap(), png);
     let _ = std::fs::remove_file(p);
+}
+
+#[test]
+fn contents_window_changes_cells() {
+    let mut png = Vec::new();
+    let img = image::RgbaImage::from_fn(20, 10, |x, _| image::Rgba([(x * 12) as u8, 90, 200, 255]));
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let script = "create table docs (id integer primary key, body text, pic blob);\ninsert into docs (body) values ('{\"a\": 1,\n \"b\": [true, null]}');\nselect id, body, pic from docs;\n";
+    let (mut h, _g) = harness("contents-edit", script, false);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    settle(&mut h);
+    h.state_mut().tx("lite", crate::db::TxOp::Auto(true));
+    settle(&mut h);
+    focus_editor(&mut h, 0);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    let i = h.state().rt[&id].results.len() - 1;
+    let cell = |c: usize| Some(crate::blob::Cell { key: id.clone(), i, r: 0, c });
+    let body = h.state().rt[&id].results[i].table.rows[0][1].clone();
+    // Locked: the text shown coloured, not to be typed into.
+    crate::blob::ask(&ctx, crate::blob::Want { title: "body_1".into(), val: body.clone(), ty: "TEXT".into(), cell: cell(1), text: true });
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().blob.as_ref().unwrap().kind, crate::blob::Kind::Json);
+    assert!(h.query_by_label("Записать в ячейку").is_none());
+    shot(&mut h, "clob-view");
+    h.state_mut().blob = None;
+    h.state_mut().edit_act(&id, i, crate::edit_ui::Act::Lock);
+    settle(&mut h);
+    // Open: typed into, put in the cell.
+    crate::blob::ask(&ctx, crate::blob::Want { title: "body_1".into(), val: body, ty: "TEXT".into(), cell: cell(1), text: true });
+    for _ in 0..4 {
+        h.step();
+    }
+    h.state_mut().blob.as_mut().unwrap().text = Some("{\"a\": 2}".into());
+    h.step();
+    shot(&mut h, "clob-edit");
+    h.get_by_label("Записать в ячейку").click();
+    h.step();
+    h.step();
+    let e = h.state().rt[&id].results[i].edit.as_ref().unwrap();
+    assert_eq!(e.drafts.cells.get(&(0, 1)).cloned().flatten().as_deref(), Some("{\"a\": 2}"));
+    // A picture loaded from a file into the NULL bytes.
+    let base = std::env::temp_dir().join(format!("zapros-ui-{}-contents-edit", std::process::id()));
+    let file = base.join("pic.png");
+    std::fs::write(&file, &png).unwrap();
+    h.state_mut().blob = None;
+    crate::blob::ask(&ctx, crate::blob::Want { title: "pic_1".into(), val: None, ty: "BLOB".into(), cell: cell(2), text: false });
+    for _ in 0..4 {
+        h.step();
+    }
+    h.state_mut().blob.as_mut().unwrap().load = file.display().to_string();
+    h.step();
+    h.get_all_by_label("Загрузить").last().unwrap().click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.state().blob.as_ref().unwrap().kind, crate::blob::Kind::Png);
+    shot(&mut h, "blob-load");
+    h.get_by_label("Записать в ячейку").click();
+    h.step();
+    h.step();
+    h.state_mut().blob = None;
+    h.state_mut().edit_act(&id, i, crate::edit_ui::Act::Commit);
+    settle(&mut h);
+    let v = &h.state().rt[&id].results[i];
+    assert!(v.edit.as_ref().is_none_or(|e| e.error.is_none()), "{:?}", v.edit.as_ref().and_then(|e| e.error.clone()));
+    // In the database.
+    let conn = rusqlite::Connection::open(base.join("shop.db")).unwrap();
+    let (b, p): (String, Vec<u8>) = conn.query_row("select body, pic from docs where id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(b, "{\"a\": 2}");
+    assert_eq!(p, png);
 }

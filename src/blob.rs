@@ -87,6 +87,7 @@ pub enum Kind {
     Gzip,
     Json,
     Xml,
+    Sql,
     Text,
     Other,
 }
@@ -111,6 +112,7 @@ impl Kind {
             Kind::Gzip => "GZIP",
             Kind::Json => "JSON",
             Kind::Xml => "XML",
+            Kind::Sql => "SQL",
             Kind::Text => t("текст", "text"),
             Kind::Other => t("байты", "bytes"),
         }
@@ -131,6 +133,7 @@ impl Kind {
             Kind::Gzip => "gz",
             Kind::Json => "json",
             Kind::Xml => "xml",
+            Kind::Sql => "sql",
             Kind::Text => "txt",
             Kind::Other => "bin",
         }
@@ -219,7 +222,34 @@ pub fn label(val: &str, ty: &str) -> Option<String> {
     Some(format!("{} · {}", k.name(), size(total)))
 }
 
-/// The window's bytes and what's been done with them.
+/// Where the value goes back: a result's row and column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub key: String,
+    pub i: usize,
+    pub r: usize,
+    pub c: usize,
+}
+
+/// A cell's window asked for.
+#[derive(Clone, Default)]
+pub struct Want {
+    pub title: String,
+    pub val: Option<String>,
+    pub ty: String,
+    pub cell: Option<Cell>,
+    /// A text (CLOB…), not bytes.
+    pub text: bool,
+}
+
+/// What's put back in the cell.
+enum Put {
+    Text(String),
+    Bytes(Vec<u8>),
+    Null,
+}
+
+/// The window's bytes (or text) and what's been done with them.
 pub struct View {
     pub title: String,
     pub data: Arc<Vec<u8>>,
@@ -231,21 +261,85 @@ pub struct View {
     /// A picture's size in pixels.
     pub dims: Option<(u32, u32)>,
     pub id: u64,
+    pub cell: Option<Cell>,
+    /// A text cell's text (typed into when it can be changed), and as it
+    /// was given.
+    pub text: Option<String>,
+    was: String,
+    /// Bytes loaded from a file, not put in the cell yet.
+    pub loaded: bool,
+    /// A picture's scale (None: fitted to the window).
+    pub zoom: Option<f32>,
+    /// A file to load in place of the bytes.
+    pub load: String,
+    pub dialect: crate::sql::Dialect,
+}
+
+fn next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn dims_of(kind: Kind, data: &[u8]) -> Option<(u32, u32)> {
+    if kind.picture() && kind != Kind::Svg { image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()) } else { None }
+}
+
+/// A text's kind: JSON, XML, SQL or plain.
+pub fn text_kind(s: &str) -> Kind {
+    match kind(s.as_bytes()) {
+        Kind::Text | Kind::Other => {
+            let first = s.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
+            if matches!(first.as_str(), "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "ALTER" | "DROP" | "BEGIN" | "DECLARE" | "GRANT" | "TRUNCATE") { Kind::Sql } else { Kind::Text }
+        }
+        k => k,
+    }
 }
 
 impl View {
-    pub fn new(title: String, val: &str, ty: &str, dir: &std::path::Path) -> Option<Self> {
-        let (data, total) = bytes(val, ty)?;
-        let kind = kind(&data);
-        let dims = if kind.picture() && kind != Kind::Svg { image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()) } else { None };
-        let stem: String = title.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    pub fn new(w: Want, dir: &std::path::Path, dialect: crate::sql::Dialect) -> Option<Self> {
+        let (data, total, text) = if w.text {
+            let s = w.val.clone().unwrap_or_default();
+            let n = s.len();
+            (s.clone().into_bytes(), n, Some(s))
+        } else {
+            match w.val.as_deref() {
+                Some(v) => {
+                    let (d, n) = bytes(v, &w.ty)?;
+                    (d, n, None)
+                }
+                // (NULL: empty, for a file to be loaded into.)
+                None if w.cell.is_some() => (Vec::new(), 0, None),
+                None => return None,
+            }
+        };
+        let kind = match &text {
+            Some(s) => text_kind(s),
+            None if data.is_empty() => Kind::Other,
+            None => kind(&data),
+        };
+        let stem: String = w.title.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let path = dir.join(format!("{stem}.{}", kind.ext())).display().to_string();
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Some(View { title, data: Arc::new(data), total, kind, path, told: None, dims, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
+        let was = text.clone().unwrap_or_default();
+        Some(View { title: w.title, dims: dims_of(kind, &data), data: Arc::new(data), total, kind, path, told: None, id: next_id(), cell: w.cell, text, was, loaded: false, zoom: None, load: String::new(), dialect })
     }
 
     fn whole(&self) -> bool {
         self.data.len() >= self.total
+    }
+
+    /// New bytes in it (loaded from a file).
+    fn take_bytes(&mut self, ctx: &egui::Context, data: Vec<u8>) {
+        ctx.forget_image(&uri(self));
+        self.kind = if data.is_empty() { Kind::Other } else { kind(&data) };
+        self.dims = dims_of(self.kind, &data);
+        self.total = data.len();
+        self.data = Arc::new(data);
+        self.id = next_id();
+        self.zoom = None;
+        if let Some(stem) = std::path::Path::new(&self.path).file_stem().map(|s| s.to_string_lossy().into_owned()) {
+            let dir = std::path::Path::new(&self.path).parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            self.path = dir.join(format!("{stem}.{}", self.kind.ext())).display().to_string();
+        }
     }
 }
 
@@ -253,18 +347,57 @@ fn want_id() -> egui::Id {
     egui::Id::new("blob-want")
 }
 
-/// A cell asks for its window: (title, value, column's type).
-pub fn ask(ctx: &egui::Context, title: String, val: String, ty: String) {
-    ctx.data_mut(|d| d.insert_temp(want_id(), (title, val, ty)));
+/// A cell asks for its window.
+pub fn ask(ctx: &egui::Context, w: Want) {
+    ctx.data_mut(|d| d.insert_temp(want_id(), w));
+}
+
+/// Columns whose texts open in the window (a double click): long texts,
+/// documents.
+pub fn wide_text(ty: &str, val: Option<&str>) -> bool {
+    let t = ty.trim().to_ascii_lowercase();
+    let base = t.split(['(', ' ']).next().unwrap_or("");
+    matches!(base, "clob" | "nclob" | "longtext" | "mediumtext" | "json" | "jsonb" | "xml" | "xmltype") || t.starts_with("long") && !t.starts_with("long raw") || val.is_some_and(|v| v.contains('\n') || v.chars().count() > 300)
+}
+
+/// Whether the cell can be changed now (the table open for changes).
+fn can_put(app: &crate::app::App, cell: &Cell) -> bool {
+    app.rt.get(&cell.key).and_then(|r| r.results.get(cell.i)).and_then(|v| v.edit.as_ref()).is_some_and(|e| e.open() && e.can(cell.c, false) && !e.drafts.gone.contains(&cell.r))
+}
+
+/// Bytes as a cell of that server shows them.
+pub fn cell_hex(kind: crate::db::Kind, b: &[u8]) -> String {
+    match kind {
+        crate::db::Kind::Postgres => format!("\\x{}", hex(b).to_lowercase()),
+        crate::db::Kind::Oracle => hex(b),
+        _ => format!("0x{}", hex(b)),
+    }
+}
+
+/// Puts the value in the cell's changes.
+fn put(app: &mut crate::app::App, cell: &Cell, what: Put) -> Result<(), String> {
+    use crate::edit::Place;
+    let v = app.rt.get_mut(&cell.key).and_then(|r| r.results.get_mut(cell.i)).ok_or_else(|| t("Результата уже нет", "The result is gone").to_string())?;
+    let kind = v.edit.as_ref().and_then(|e| e.fit.as_ref()).map(|f| f.kind).ok_or_else(|| t("Таблица закрыта от изменений", "The table's locked against changes").to_string())?;
+    let at = Place::Old(cell.r, cell.c);
+    match what {
+        Put::Text(s) => crate::edit_ui::set_text(v, at, &s),
+        Put::Null => crate::edit_ui::set(v, at, None),
+        Put::Bytes(b) => crate::edit_ui::set(v, at, Some(cell_hex(kind, &b))),
+    }
+    Ok(())
 }
 
 /// The window, when a cell asked for it or it's open.
 pub fn window(app: &mut crate::app::App, ctx: &egui::Context) {
-    if let Some((title, val, ty)) = ctx.data_mut(|d| d.remove_temp::<(String, String, String)>(want_id())) {
+    if let Some(w) = ctx.data_mut(|d| d.remove_temp::<Want>(want_id())) {
         let dir = app.session.project.clone().or_else(dirs::download_dir).or_else(dirs::home_dir).unwrap_or_default();
-        match View::new(title, &val, &ty, &dir) {
-            // In its own program: saved to a temporary folder, opened there.
-            Some(v) if app.settings.blob_outside => match outside(&v) {
+        let dialect = w.cell.as_ref().and_then(|c| app.rt.get(&c.key)?.results.get(c.i)?.edit.as_ref()?.fit.as_ref().map(|f| f.kind.dialect())).unwrap_or_else(|| app.dialect_of(app.tab_conn(app.ws(), app.tab()).as_deref()));
+        let editable = w.cell.as_ref().is_some_and(|c| can_put(app, c));
+        match View::new(w, &dir, dialect) {
+            // In its own program: saved to a temporary folder, opened there
+            // (bytes only, nothing to change).
+            Some(v) if app.settings.blob_outside && v.text.is_none() && !editable && !v.data.is_empty() => match outside(&v) {
                 Ok(p) => app.toast(format!("{} {}", t("Открыто:", "Opened:"), p.display())),
                 Err(e) => app.toast(e),
             },
@@ -272,35 +405,52 @@ pub fn window(app: &mut crate::app::App, ctx: &egui::Context) {
             None => app.toast(t("В ячейке нет двоичных данных", "The cell holds no bytes")),
         }
     }
-    let Some(v) = app.blob.as_mut() else { return };
+    let Some(mut v) = app.blob.take() else { return };
+    let editable = v.cell.as_ref().is_some_and(|c| can_put(app, c));
     let mut open = true;
     let at = ctx.content_rect().center();
     let max = ctx.content_rect().size() * 0.85;
+    let mut out: Option<Put> = None;
+    let look = Look { settings: &app.settings, dark: ctx.global_style().visuals.dark_mode };
     egui::Window::new(format!("{} — {}", t("Содержимое", "Contents"), v.title))
-        .id(egui::Id::new(("blob-window", v.id)))
+        .id(egui::Id::new(("blob-window", v.title.clone())))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(at)
-        .default_size(egui::vec2(720.0_f32.min(max.x), 520.0_f32.min(max.y)))
+        .default_size(egui::vec2(760.0_f32.min(max.x), 540.0_f32.min(max.y)))
         .max_size(max)
-        .show(ctx, |ui| body(ui, v));
-    if !open {
-        if let Some(v) = app.blob.take() {
-            ctx.forget_image(&uri(&v));
+        .show(ctx, |ui| out = body(ui, &mut v, editable, &look));
+    if let (Some(what), Some(cell)) = (out, v.cell.clone()) {
+        let text = matches!(what, Put::Text(_));
+        v.told = Some(put(app, &cell, what).map(|_| t("Записано в ячейку — осталось зафиксировать изменения таблицы", "Put in the cell: the table's changes are left to commit").to_string()));
+        if text {
+            v.was = v.text.clone().unwrap_or_default();
         }
+        v.loaded = false;
     }
+    if open {
+        app.blob = Some(v);
+    } else {
+        ctx.forget_image(&uri(&v));
+    }
+}
+
+struct Look<'a> {
+    settings: &'a crate::config::Settings,
+    dark: bool,
 }
 
 fn uri(v: &View) -> String {
     format!("bytes://blob/{}.{}", v.id, v.kind.ext())
 }
 
-fn body(ui: &mut egui::Ui, v: &mut View) {
+fn body(ui: &mut egui::Ui, v: &mut View, editable: bool, look: &Look) -> Option<Put> {
     let weak = ui.visuals().weak_text_color();
+    let mut out = None;
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(v.kind.name()).strong());
+        ui.label(RichText::new(if v.data.is_empty() && v.text.is_none() { "NULL" } else { v.kind.name() }).strong());
         let mut facts = vec![size(v.total)];
         if let Some((w, h)) = v.dims {
             facts.push(format!("{w} × {h}"));
@@ -309,19 +459,65 @@ fn body(ui: &mut egui::Ui, v: &mut View) {
         if !v.whole() {
             ui.label(RichText::new(format!("{} {}", t("получено только", "only got"), size(v.data.len()))).color(Color32::from_rgb(230, 160, 40)));
         }
+        if editable {
+            ui.label(RichText::new(t("· можно менять", "· can be changed")).color(Color32::from_rgb(90, 180, 110)));
+        }
     });
     // Save, open.
     ui.horizontal(|ui| {
         ui.label(t("Файл", "File"));
         let w = (ui.available_width() - 260.0).max(160.0);
         ui.add(egui::TextEdit::singleline(&mut v.path).desired_width(w));
+        let data: Arc<Vec<u8>> = match &v.text {
+            Some(s) => Arc::new(s.clone().into_bytes()),
+            None => v.data.clone(),
+        };
         if ui.button(t("Сохранить", "Save")).clicked() {
-            v.told = Some(save(&v.path, &v.data).map(|_| format!("{} {}", t("Сохранено:", "Saved:"), v.path)));
+            v.told = Some(save(&v.path, &data).map(|_| format!("{} {}", t("Сохранено:", "Saved:"), v.path)));
         }
         if ui.button(t("Открыть в программе", "Open in its program")).on_hover_text(t("Сохраняет во временную папку и открывает программой по умолчанию", "Saves it to a temporary folder and opens it with the default program")).clicked() {
-            v.told = Some(outside(v).map(|p| format!("{} {}", t("Открыто:", "Opened:"), p.display())));
+            let file = std::env::temp_dir().join("zapros-blobs").join(std::path::Path::new(&v.path).file_name().unwrap_or_default());
+            v.told = Some(save(&file.display().to_string(), &data).map(|_| {
+                if !cfg!(test) {
+                    crate::ai_ui::open_path(&file);
+                }
+                format!("{} {}", t("Открыто:", "Opened:"), file.display())
+            }));
         }
     });
+    // Bytes from a file (typed, or dropped on the window).
+    if editable && v.text.is_none() {
+        ui.horizontal(|ui| {
+            ui.label(t("Загрузить", "Load"));
+            let w = (ui.available_width() - 330.0).max(160.0);
+            ui.add(egui::TextEdit::singleline(&mut v.load).hint_text(t("путь к файлу или перетащите его сюда", "a file's path, or drop it here")).desired_width(w));
+            let dropped = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty()));
+            if let Some(p) = &dropped {
+                v.load = p.display().to_string();
+            }
+            if ui.button(t("Загрузить", "Load")).clicked() || dropped.is_some() {
+                let p = crate::config::expand(v.load.trim());
+                match std::fs::metadata(&p) {
+                    Ok(m) if m.len() as usize > MAX => v.told = Some(Err(format!("{} {}", t("Файл больше предела", "The file is over the limit of"), size(MAX)))),
+                    _ => match std::fs::read(&p) {
+                        Ok(b) => {
+                            v.take_bytes(ui.ctx(), b);
+                            v.loaded = true;
+                            v.told = None;
+                        }
+                        Err(e) => v.told = Some(Err(format!("{}: {e}", p.display()))),
+                    },
+                }
+            }
+            if ui.add_enabled(v.loaded, egui::Button::new(RichText::new(t("Записать в ячейку", "Put in the cell")).strong())).clicked() {
+                out = Some(Put::Bytes(v.data.to_vec()));
+            }
+            if ui.button("NULL").on_hover_text(t("Сделать NULL", "Make it NULL")).clicked() {
+                out = Some(Put::Null);
+                v.take_bytes(ui.ctx(), Vec::new());
+            }
+        });
+    }
     match &v.told {
         Some(Ok(s)) => {
             ui.label(RichText::new(s).small().color(weak));
@@ -332,20 +528,18 @@ fn body(ui: &mut egui::Ui, v: &mut View) {
         None => {}
     }
     ui.separator();
+    if v.text.is_some() {
+        if let Some(p) = text_body(ui, v, editable, look) {
+            out = Some(p);
+        }
+        return out;
+    }
     if v.kind.picture() {
-        // As big as it is; a bigger one shrunk to the room.
-        let room = ui.available_size() - egui::vec2(8.0, 8.0);
-        let mut img = egui::Image::from_bytes(uri(v), egui::load::Bytes::Shared(Arc::from(v.data.as_slice())));
-        let shown = v.dims.map(|(w, h)| {
-            let s = egui::vec2(w as f32, h as f32) / ui.ctx().pixels_per_point();
-            s * (room.x / s.x).min(room.y / s.y).min(1.0)
-        });
-        img = match shown {
-            Some(s) => img.fit_to_exact_size(s),
-            None => img.max_size(room).maintain_aspect_ratio(true),
-        };
-        ui.vertical_centered(|ui| ui.add(img));
-        return;
+        picture(ui, v);
+        return out;
+    }
+    if v.data.is_empty() {
+        return out;
     }
     let text = match v.kind {
         Kind::Json => std::str::from_utf8(&v.data).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).and_then(|j| serde_json::to_string_pretty(&j).ok()),
@@ -363,8 +557,9 @@ fn body(ui: &mut egui::Ui, v: &mut View) {
                 s.truncate(cut);
                 s.push_str("\n…");
             }
+            let job = job(&s, v.kind, v.dialect, look);
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(s).monospace()).selectable(true));
+                ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
             });
         }
         None => {
@@ -380,6 +575,252 @@ fn body(ui: &mut egui::Ui, v: &mut View) {
             });
         }
     }
+    out
+}
+
+/// A picture: fitted to the window or at a scale of its own (the buttons,
+/// Ctrl + the wheel over it).
+fn picture(ui: &mut egui::Ui, v: &mut View) {
+    let ppp = ui.ctx().pixels_per_point();
+    let natural = v.dims.map(|(w, h)| egui::vec2(w as f32, h as f32) / ppp);
+    let room = ui.available_size() - egui::vec2(8.0, 40.0);
+    let fit = natural.map_or(1.0, |s| (room.x / s.x).min(room.y / s.y).min(1.0));
+    let scale = v.zoom.unwrap_or(fit);
+    ui.horizontal(|ui| {
+        if ui.selectable_label(v.zoom.is_none(), t("Вписать", "Fit")).on_hover_text(t("Целиком в окне (мелкие — как есть)", "Whole in the window (small ones as they are)")).clicked() {
+            v.zoom = None;
+        }
+        if ui.selectable_label(v.zoom == Some(1.0), "1:1").on_hover_text(t("Пиксель в пиксель", "Pixel for pixel")).clicked() {
+            v.zoom = Some(1.0);
+        }
+        if ui.button("−").on_hover_text(t("Мельче   Ctrl+колесо", "Smaller   Ctrl+wheel")).clicked() {
+            v.zoom = Some(step(scale, false));
+        }
+        if ui.button("+").on_hover_text(t("Крупнее   Ctrl+колесо", "Bigger   Ctrl+wheel")).clicked() {
+            v.zoom = Some(step(scale, true));
+        }
+        ui.label(RichText::new(format!("{:.0}%", scale * 100.0)).monospace());
+    });
+    let img = egui::Image::from_bytes(uri(v), egui::load::Bytes::Shared(Arc::from(v.data.as_slice())));
+    let img = match natural {
+        Some(s) => img.fit_to_exact_size(s * scale),
+        None => img.max_size(room * scale.max(0.05) / fit.max(0.05)).maintain_aspect_ratio(true),
+    };
+    let r = egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        ui.vertical_centered(|ui| ui.add(img));
+    });
+    // Ctrl + the wheel over it: the scale.
+    let over = ui.rect_contains_pointer(r.inner_rect);
+    let z = ui.input(|i| i.zoom_delta());
+    if over && z != 1.0 {
+        v.zoom = Some((scale * z).clamp(0.05, 32.0));
+    }
+}
+
+/// The next scale step up or down: 5 … 3200 %.
+fn step(now: f32, up: bool) -> f32 {
+    const STEPS: [f32; 16] = [0.05, 0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 8.0, 16.0, 32.0];
+    if up { STEPS.iter().copied().find(|&s| s > now * 1.01).unwrap_or(32.0) } else { STEPS.iter().rev().copied().find(|&s| s < now * 0.99).unwrap_or(0.05) }
+}
+
+/// A text cell: coloured by what it is (JSON, XML, SQL), typed into when
+/// the table's open for changes.
+fn text_body(ui: &mut egui::Ui, v: &mut View, editable: bool, look: &Look) -> Option<Put> {
+    let mut out = None;
+    let kind = v.kind;
+    let dialect = v.dialect;
+    ui.horizontal(|ui| {
+        let s = v.text.clone().unwrap_or_default();
+        if ui.button(t("Копировать текст", "Copy the text")).clicked() {
+            ui.ctx().copy_text(s.clone());
+        }
+        if kind == Kind::Json && ui.button(t("Форматировать JSON", "Lay out the JSON")).clicked() {
+            if let Some(p) = serde_json::from_str::<serde_json::Value>(&s).ok().and_then(|j| serde_json::to_string_pretty(&j).ok()) {
+                v.text = Some(p);
+            }
+        }
+        if editable {
+            let changed = v.text.as_deref() != Some(v.was.as_str());
+            if ui.add_enabled(changed, egui::Button::new(RichText::new(t("Записать в ячейку", "Put in the cell")).strong())).on_hover_text("Ctrl+Enter").clicked() || changed && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
+                out = Some(Put::Text(v.text.clone().unwrap_or_default()));
+            }
+            if ui.add_enabled(changed, egui::Button::new(t("Вернуть", "Undo changes"))).clicked() {
+                v.text = Some(v.was.clone());
+            }
+            if ui.button("NULL").on_hover_text(t("Сделать NULL", "Make it NULL")).clicked() {
+                out = Some(Put::Null);
+            }
+        }
+    });
+    let text = v.text.get_or_insert_with(String::new);
+    // (Kind by what's typed: a text may become JSON.)
+    let kind = if text.len() < 64 << 10 { text_kind(text) } else { kind };
+    v.kind = kind;
+    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        if editable {
+            let mut layouter = |ui: &egui::Ui, s: &dyn egui::TextBuffer, _w: f32| ui.fonts_mut(|f| f.layout_job(job(s.as_str(), kind, dialect, look)));
+            ui.add(egui::TextEdit::multiline(text).id_salt(("blob-text", v.title.as_str())).code_editor().desired_rows(16).desired_width(f32::INFINITY).layouter(&mut layouter));
+        } else {
+            ui.add(egui::Label::new(job(text, kind, dialect, look)).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
+        }
+    });
+    out
+}
+
+/// The text with colours of its kind (the editor's colours); too big a
+/// one plain.
+fn job(s: &str, kind: Kind, dialect: crate::sql::Dialect, look: &Look) -> egui::text::LayoutJob {
+    let size = look.settings.font_size * 0.92;
+    let pal = if look.dark { &look.settings.dark } else { &look.settings.light };
+    let c = |rgb: crate::config::Rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let font = egui::FontId::monospace(size);
+    let mut j = egui::text::LayoutJob::default();
+    let put = |j: &mut egui::text::LayoutJob, text: &str, col: Color32| j.append(text, 0.0, egui::TextFormat::simple(font.clone(), col));
+    if s.len() > 256 << 10 {
+        put(&mut j, s, c(pal.text));
+        return j;
+    }
+    match kind {
+        Kind::Sql => {
+            let cx = crate::editor::Ctx { dialect, settings: look.settings, dark: look.dark, issues: &[], server_err: None, rels: &[], lent: &[], routines: &[], db: crate::sql::complete::NO_DB, rows: 1, other: None, read_only: false, outer_wheel: false, under: None };
+            return crate::editor::layout(s, &cx, None, size, false);
+        }
+        Kind::Json => {
+            for (piece, what) in json_pieces(s) {
+                let col = match what {
+                    Piece::Key => c(pal.type_),
+                    Piece::Str => c(pal.string),
+                    Piece::Num => c(pal.number),
+                    Piece::Word => c(pal.keyword),
+                    Piece::Punct => c(pal.operator),
+                    Piece::Plain | Piece::Comment => c(pal.text),
+                };
+                put(&mut j, piece, col);
+            }
+        }
+        Kind::Xml | Kind::Svg => {
+            for (piece, what) in xml_pieces(s) {
+                let col = match what {
+                    Piece::Key => c(pal.keyword),
+                    Piece::Word => c(pal.type_),
+                    Piece::Str => c(pal.string),
+                    Piece::Comment => c(pal.comment),
+                    Piece::Punct => c(pal.operator),
+                    Piece::Num | Piece::Plain => c(pal.text),
+                };
+                put(&mut j, piece, col);
+            }
+        }
+        _ => put(&mut j, s, c(pal.text)),
+    }
+    j
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Piece {
+    Key,
+    Str,
+    Num,
+    Word,
+    Punct,
+    Comment,
+    Plain,
+}
+
+/// JSON cut into its pieces (a key is a string before ":").
+fn json_pieces(s: &str) -> Vec<(&str, Piece)> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let st = i;
+        let what = match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+                let rest = s[i..].trim_start();
+                if rest.starts_with(':') { Piece::Key } else { Piece::Str }
+            }
+            b'-' | b'0'..=b'9' => {
+                while i < b.len() && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    i += 1;
+                }
+                Piece::Num
+            }
+            b'a'..=b'z' => {
+                while i < b.len() && b[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                Piece::Word
+            }
+            b'{' | b'}' | b'[' | b']' | b':' | b',' => {
+                i += 1;
+                Piece::Punct
+            }
+            _ => {
+                i += 1;
+                while i < b.len() && !matches!(b[i], b'"' | b'-' | b'0'..=b'9' | b'a'..=b'z' | b'{' | b'}' | b'[' | b']' | b':' | b',') {
+                    i += 1;
+                }
+                Piece::Plain
+            }
+        };
+        // (On a letter's boundary: a string may end inside a cut text.)
+        while i < s.len() && !s.is_char_boundary(i) {
+            i += 1;
+        }
+        out.push((&s[st..i.min(s.len())], what));
+    }
+    out
+}
+
+/// XML cut into its pieces: tags' names, attributes, their values,
+/// comments, the text between.
+fn xml_pieces(s: &str) -> Vec<(&str, Piece)> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        if rest.starts_with("<!--") {
+            let e = rest.find("-->").map_or(rest.len(), |k| k + 3);
+            out.push((&rest[..e], Piece::Comment));
+            rest = &rest[e..];
+        } else if rest.starts_with('<') {
+            let e = rest.find('>').map_or(rest.len(), |k| k + 1);
+            let tag = &rest[..e];
+            // "<", the name, then attributes and values.
+            let name_end = tag[1..].find(|c: char| c.is_whitespace() || c == '>' || c == '/' && tag.len() > 2 && !tag.starts_with("</")).map_or(tag.len(), |k| k + 1);
+            let lead = if tag.starts_with("</") || tag.starts_with("<?") || tag.starts_with("<!") { 2 } else { 1 };
+            let name_end = name_end.max(lead);
+            out.push((&tag[..lead], Piece::Punct));
+            out.push((&tag[lead..name_end], Piece::Key));
+            let mut t = &tag[name_end..];
+            while !t.is_empty() {
+                let q = t.find(['"', '\'']);
+                match q {
+                    Some(k) => {
+                        out.push((&t[..k], Piece::Word));
+                        let quote = &t[k..k + 1];
+                        let e = t[k + 1..].find(quote).map_or(t.len(), |x| k + 2 + x);
+                        out.push((&t[k..e], Piece::Str));
+                        t = &t[e..];
+                    }
+                    None => {
+                        out.push((t, Piece::Word));
+                        t = "";
+                    }
+                }
+            }
+            rest = &rest[e..];
+        } else {
+            let e = rest.find('<').unwrap_or(rest.len());
+            out.push((&rest[..e], Piece::Plain));
+            rest = &rest[e..];
+        }
+    }
+    out
 }
 
 /// Lines of a hex dump: offset, 16 bytes, their letters (`max` lines).

@@ -740,7 +740,12 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   `PDF · 1.2 MB`, `JSON · 2 KB` (short ones stay hex); a double click, the cell's
   menu or the line over the table opens the contents: a picture as it is, text and
   JSON (laid out), anything else as a hex dump, with Save to a file and Open in its
-  program. Settings → General picks where they open: in a window here or in their own program.
+  program; pictures fit the window or go 1:1, bigger and smaller (the buttons, Ctrl + the wheel).
+  Settings → General picks where they open: in a window here or in their own program.
+  Long texts (CLOB, TEXT, JSON, XML, multi-line values) open in the same kind of window, coloured
+  as JSON, XML or SQL. With the table's lock off, both windows change the cell: a text is typed
+  there, bytes are loaded from a file (its path or dropped on the window), either can be made NULL;
+  then commit as usual (a big Oracle BLOB is put together piece by piece in a PL/SQL block).
   Sorting by several columns (the header's little square opens under the
   mouse into ▲ ▼ ✕; Shift adds a level, the menu too). Columns are picked
   by a click anywhere on their header (Ctrl / Shift for several, or a

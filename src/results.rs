@@ -838,7 +838,7 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
             if let Some(e) = v.edit.as_deref_mut() {
                 e.at_new = Some((0, c));
             }
-        } else if moved || v.sel.is_none() {
+        } else if moved || (v.sel.is_none() && v.total_sel.is_none()) {
             let to = (v.order[r], v.cols[c]);
             let m = if shift && v.sel.is_some() { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
             pick_cell(v, to, m);
@@ -879,7 +879,7 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
             ui.label(RichText::new(format!("{}:", v.table.cols[c].name)).small().strong());
             ui.label(RichText::new(l).small().monospace());
             if ui.button(t("Посмотреть", "Look")).on_hover_text(t("Содержимое: картинка, текст или байты; сохранить в файл, открыть в программе", "The contents: a picture, text or bytes; save to a file, open in its program")).clicked() {
-                crate::blob::ask(&ctx, format!("{}_{}", v.table.cols[c].name, r + 1), s, v.table.cols[c].ty.clone());
+                crate::blob::ask(&ctx, crate::blob::Want { title: format!("{}_{}", v.table.cols[c].name, r + 1), val: Some(s), ty: v.table.cols[c].ty.clone(), cell: Some(crate::blob::Cell { key: tab.to_string(), i, r, c }), text: false });
             }
         } else if let Some((r, c)) = cell {
             ui.label(RichText::new(format!("{}:", v.table.cols[c].name)).small().strong());
@@ -986,6 +986,8 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     let sort = v.sort.clone();
     let picked = v.picked.clone();
     let rows = &v.table.rows;
+    // A cell's contents' window: what it's asked with.
+    let want = |ri: usize, c: usize, val: Option<String>, text: bool| crate::blob::Want { title: format!("{}_{}", cols[c].name, ri + 1), val, ty: cols[c].ty.clone(), cell: Some(crate::blob::Cell { key: tab.to_string(), i, r: ri, c }), text };
     // Columns that may hold bytes: by their type, or (no type known) by
     // what's in them.
     let blob_col: Vec<bool> = cols.iter().enumerate().map(|(i, c)| crate::blob::binary_type(&c.ty) || c.ty.is_empty() && rows.iter().take(50).any(|r| r.get(i).and_then(|x| x.as_deref()).is_some_and(|x| x.starts_with("0x") || x.starts_with("\\x")))).collect();
@@ -1330,10 +1332,15 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                             click = Some(((ri, c), resp.ctx.input(|i| i.modifiers)));
                         }
                         if resp.double_clicked() && !resp.ctx.input(|i| i.modifiers.any()) {
-                            // Bytes: their contents' window, not typing.
-                            match rows[ri].get(c).cloned().flatten().filter(|x| blob_col[c] && crate::blob::bytes(x, &cols[c].ty).is_some()) {
-                                Some(x) => crate::blob::ask(&resp.ctx, format!("{}_{}", cols[c].name, ri + 1), x, cols[c].ty.clone()),
-                                None => todo.push(Do::Start(Place::Old(ri, c), None, false)),
+                            // Bytes and long texts: the contents' window, not typing.
+                            let val = edit.as_ref().and_then(|e| e.drafts.cells.get(&(ri, c))).cloned().unwrap_or_else(|| rows[ri].get(c).cloned().flatten());
+                            let can = edit.as_ref().is_some_and(|e| e.open() && e.can(c, false));
+                            if blob_col[c] && val.as_deref().map_or(can, |x| crate::blob::bytes(x, &cols[c].ty).is_some()) {
+                                crate::blob::ask(&resp.ctx, want(ri, c, val, false));
+                            } else if crate::blob::wide_text(&cols[c].ty, val.as_deref()) && (val.is_some() || can) {
+                                crate::blob::ask(&resp.ctx, want(ri, c, val, true));
+                            } else {
+                                todo.push(Do::Start(Place::Old(ri, c), None, false));
                             }
                         }
                         // A drag takes every cell from where it began.
@@ -1359,9 +1366,15 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                                 }
                                 ui.separator();
                             }
-                            if let Some(x) = val.as_ref().filter(|x| blob_col[c] && crate::blob::bytes(x, &cols[c].ty).is_some()) {
+                            let can = edit.as_ref().is_some_and(|e| e.open() && e.can(c, false));
+                            if blob_col[c] && val.as_deref().map_or(can, |x| crate::blob::bytes(x, &cols[c].ty).is_some()) {
                                 if ui.button(t("Посмотреть содержимое…", "Look at the contents…")).clicked() {
-                                    crate::blob::ask(ui.ctx(), format!("{}_{}", cols[c].name, ri + 1), x.clone(), cols[c].ty.clone());
+                                    crate::blob::ask(ui.ctx(), want(ri, c, val.clone(), false));
+                                    ui.close();
+                                }
+                            } else if val.is_some() || can {
+                                if ui.button(t("Открыть в окне…", "Open in a window…")).on_hover_text(t("Текст целиком, с подсветкой JSON, XML и SQL", "The whole text, JSON, XML and SQL coloured")).clicked() {
+                                    crate::blob::ask(ui.ctx(), want(ri, c, val.clone(), true));
                                     ui.close();
                                 }
                             }
@@ -1584,6 +1597,7 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
             if let (true, Some((_, val))) = (r.clicked(), &total) {
                 // Shown whole over the table, as a cell is (and copied).
                 copy = Some(val.clone());
+                keys.clicked = true;
                 v.sel = None;
                 v.cells.clear();
                 v.picked.clear();
