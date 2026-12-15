@@ -8572,3 +8572,41 @@ fn contents_window_changes_cells() {
     assert_eq!(b, "{\"a\": 2}");
     assert_eq!(p, png);
 }
+
+/// Many connections with many schemas: the filter's menu stays in the
+/// window and scrolls.
+#[test]
+fn schema_filter_menu_scrolls() {
+    let (mut h, _g) = harness("schemas-many", "select 1;\n", false);
+    for k in 0..12 {
+        let id = format!("db{k}");
+        let spec = crate::db::Spec { id: id.clone(), name: format!("База {k}"), kind: crate::db::Kind::Postgres, ..Default::default() };
+        h.state_mut().conns.list.push(spec);
+        let items = (0..15).map(|n| crate::db::Obj { name: format!("user_{k}_{n}"), kind: crate::db::ObjKind::Schema, note: String::new(), leaf: false }).collect();
+        h.state_mut().tree.insert((id, Vec::new()), crate::app::Node::Ready(items));
+    }
+    settle(&mut h);
+    h.get_by_label("Какие схемы / базы показывать").click();
+    settle(&mut h);
+    let screen = h.ctx.content_rect();
+    let first = h.get_by_label("user_0_0").rect();
+    assert!(first.max.y as f32 <= screen.bottom());
+    // As tall as the window lets it be; each connection's list too.
+    let tall = h.get_all_by_label("user_0_6").count() + h.get_all_by_label("user_0_5").count();
+    assert_eq!(tall, 2, "a connection's list shows several schemas");
+    // The last one out of sight at first, reached by the wheel.
+    let last = |h: &Harness<'static, App>| h.query_all_by_label("отметить все").map(|n| n.rect()).max_by(|a, b| a.min.y.total_cmp(&b.min.y)).filter(|_| h.query_by_label("user_11_0").is_some());
+    assert!(last(&h).is_none_or(|r| r.min.y as f32 > screen.bottom() - 30.0), "{:?}", last(&h));
+    let p = egui::pos2(first.min.x as f32 + 20.0, first.max.y as f32 + 10.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(p));
+    h.step();
+    for _ in 0..40 {
+        h.input_mut().events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -400.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move });
+        h.step();
+    }
+    settle(&mut h);
+    let r = last(&h).expect("the last connection reached");
+    assert!((r.max.y as f32) < screen.bottom(), "{r:?}");
+    assert!(h.query_all_by_label("снять все").count() > 0);
+    shot(&mut h, "schema-filter-scroll");
+}

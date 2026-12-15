@@ -581,8 +581,16 @@ fn schemas_button(app: &mut App, ui: &mut egui::Ui) {
     let r = ui.add(b.selected(any));
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
     let r = r.on_hover_text(tip);
+    // (Many connections, many schemas: the menu scrolls within the window.)
+    let room = (ui.ctx().content_rect().bottom() - r.rect.bottom() - 24.0).max(160.0);
     egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_min_width(260.0);
+        egui::ScrollArea::vertical().id_salt("schemas-all").max_height(room).min_scrolled_height(room).show(ui, |ui| schemas_menu(app, ui));
+    });
+}
+
+fn schemas_menu(app: &mut App, ui: &mut egui::Ui) {
+    {
         let mut changed = false;
         let specs = app.conns.list.clone();
         let mut none = true;
@@ -599,7 +607,7 @@ fn schemas_button(app: &mut App, ui: &mut egui::Ui) {
                 changed |= ui.radio_value(&mut f.only, false, t("скрывать отмеченные", "hide the ticked")).changed();
                 changed |= ui.radio_value(&mut f.only, true, t("только отмеченные", "only the ticked")).changed();
             });
-            egui::ScrollArea::vertical().id_salt(("schemas", &spec.id)).max_height(240.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("schemas", &spec.id)).max_height(240.0).min_scrolled_height(240.0).show(ui, |ui| {
                 for n in &names {
                     let mut on = f.names.contains(n);
                     if ui.checkbox(&mut on, n).changed() {
@@ -630,7 +638,7 @@ fn schemas_button(app: &mut App, ui: &mut egui::Ui) {
         if changed {
             app.touch();
         }
-    });
+    }
 }
 
 fn matches_filter(app: &App, o: &Obj) -> bool {
