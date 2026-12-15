@@ -36,11 +36,67 @@ fn cmp_vals(x: Option<&str>, y: Option<&str>, numeric: bool) -> std::cmp::Orderi
     }
 }
 
-/// Rows shown: filtered by text, sorted by the columns asked, in turn.
+/// A column's values ticked in its header's filter: only those shown, or
+/// those hidden.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColFilter {
+    pub only: bool,
+    pub vals: std::collections::BTreeSet<String>,
+    /// NULL ticked.
+    pub null: bool,
+}
+
+impl Default for ColFilter {
+    fn default() -> Self {
+        ColFilter { only: true, vals: Default::default(), null: false }
+    }
+}
+
+impl ColFilter {
+    pub fn active(&self) -> bool {
+        !self.vals.is_empty() || self.null
+    }
+
+    pub fn ticked(&self, v: Option<&str>) -> bool {
+        match v {
+            Some(s) => self.vals.contains(s),
+            None => self.null,
+        }
+    }
+
+    /// The row's value let through.
+    pub fn lets(&self, v: Option<&str>) -> bool {
+        !self.active() || self.ticked(v) == self.only
+    }
+}
+
+/// A column's values, each with how many rows hold it, in the column's
+/// order (NULL first).
+pub fn distinct(rows: &[Vec<Option<String>>], c: usize, numeric: bool) -> Vec<(Option<String>, usize)> {
+    let mut m: std::collections::HashMap<Option<&str>, usize> = std::collections::HashMap::new();
+    for r in rows {
+        *m.entry(r.get(c).and_then(|x| x.as_deref())).or_default() += 1;
+    }
+    let mut out: Vec<(Option<String>, usize)> = m.into_iter().map(|(k, n)| (k.map(str::to_string), n)).collect();
+    out.sort_by(|a, b| match (&a.0, &b.0) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, _) => std::cmp::Ordering::Less,
+        (_, None) => std::cmp::Ordering::Greater,
+        (x, y) => cmp_vals(x.as_deref(), y.as_deref(), numeric),
+    });
+    out
+}
+
+/// Rows shown: filtered by text and the columns' values, sorted by the
+/// columns asked, in turn.
 pub fn reorder(v: &mut ResultView) {
     let f = v.filter.to_lowercase();
     let rows = &v.table.rows;
-    let mut order: Vec<usize> = (0..rows.len()).filter(|&r| f.is_empty() || rows[r].iter().any(|c| c.as_deref().is_some_and(|s| s.to_lowercase().contains(&f)))).collect();
+    let cf: Vec<(usize, &ColFilter)> = v.col_filter.iter().filter(|(_, x)| x.active()).map(|(c, x)| (*c, x)).collect();
+    let mut order: Vec<usize> = (0..rows.len())
+        .filter(|&r| cf.iter().all(|(c, x)| x.lets(rows[r].get(*c).and_then(|v| v.as_deref()))))
+        .filter(|&r| f.is_empty() || rows[r].iter().any(|c| c.as_deref().is_some_and(|s| s.to_lowercase().contains(&f))))
+        .collect();
     if !v.sort.is_empty() {
         let keys: Vec<(usize, bool, bool)> = v.sort.iter().map(|&(c, asc)| (c, asc, v.table.cols.get(c).is_some_and(|c| c.numeric))).collect();
         order.sort_by(|&a, &b| {
@@ -382,6 +438,20 @@ pub fn panel_for(app: &mut App, ui: &mut egui::Ui, key: &str) {
             let fr = ui.add(egui::TextEdit::singleline(&mut v.filter).hint_text(t("фильтр…", "filter…")).desired_width(140.0));
             if fr.changed() {
                 reorder(v);
+            }
+            if !v.col_filter.is_empty() {
+                let names: Vec<&str> = v.col_filter.keys().filter_map(|&c| v.table.cols.get(c).map(|x| x.name.as_str())).collect();
+                let tip = format!("{}: {}", t("Отфильтрованы по значениям", "Filtered by their values"), names.join(", "));
+                let text = format!("{} ✕", v.col_filter.len());
+                let b = match crate::icons::image(crate::icons::Ic::Filter, 13.0, ui.visuals().hyperlink_color) {
+                    Some(img) => egui::Button::image_and_text(img, text),
+                    None => egui::Button::new(text),
+                };
+                let tip = format!("{tip}\n{}", t("Щелчок — снять фильтры колонок", "Click: clear the column filters"));
+                if ui.add(b).on_hover_text(tip).clicked() {
+                    v.col_filter.clear();
+                    reorder(v);
+                }
             }
             // The lock on the rows, with a new row and a row's end by it.
             if plan.is_none() {
@@ -984,6 +1054,8 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
     let cols = v.table.cols.clone();
     let order = v.order.clone();
     let sort = v.sort.clone();
+    let col_filter = v.col_filter.clone();
+    let mut filter_set: Option<(usize, ColFilter)> = None;
     let picked = v.picked.clone();
     let rows = &v.table.rows;
     // A cell's contents' window: what it's asked with.
@@ -1080,8 +1152,10 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                         let shut_w = ui.fonts_mut(|f| f.layout_no_wrap(shut.clone(), small_font.clone(), egui::Color32::WHITE).size().x + 8.0).max(side);
                         let w = if open { opts.len() as f32 * side + 2.0 } else { shut_w };
                         let pill = egui::Rect::from_min_size(egui::pos2(full.right() - w - 2.0, full.center().y - side / 2.0), egui::vec2(w, side)).round_ui();
+                        // The values' filter, left of it.
+                        let fbtn = egui::Rect::from_min_size(egui::pos2(pill.left() - side - 2.0, pill.top()), egui::vec2(side, side)).round_ui();
                         // The name, in what's left of it.
-                        let name_rect = egui::Rect::from_min_max(full.min, egui::pos2(pill.left() - 2.0, full.max.y));
+                        let name_rect = egui::Rect::from_min_max(full.min, egui::pos2(fbtn.left() - 2.0, full.max.y));
                         ui.scope_builder(egui::UiBuilder::new().max_rect(name_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
                             ui.add(egui::Label::new(RichText::new(&col.name).strong()).truncate().selectable(false));
                         });
@@ -1093,6 +1167,32 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
                         let edge_c = ui.visuals().widgets.noninteractive.bg_stroke.color;
                         let shift_held = ui.input(|i| i.modifiers.shift);
                         let tip_sort = t("Сортировка: ▲ / ▼ — по этой колонке, с Shift — добавить уровнем ниже, ✕ — убрать", "Sort: ▲ / ▼ by this column, with Shift: add as the next level, ✕: drop it");
+                        {
+                            let now = col_filter.get(&c).cloned().unwrap_or_default();
+                            let on = now.active();
+                            let fr = ui.interact(fbtn, ui.id().with(("col-filter", c)), egui::Sense::click());
+                            let tip = t("Фильтр по значениям колонки", "Filter by the column's values");
+                            fr.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{tip}: {}", col.name)));
+                            if on {
+                                p.rect_filled(fbtn, 3.0, head_sel);
+                            }
+                            if fr.hovered() {
+                                p.rect_filled(fbtn.shrink(1.0), 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                            }
+                            let tint = if on { ui.visuals().hyperlink_color } else if fr.hovered() { strong } else { weak };
+                            match crate::icons::image(crate::icons::Ic::Filter, 12.0, tint) {
+                                Some(img) => img.paint_at(ui, egui::Rect::from_center_size(fbtn.center(), egui::vec2(12.0, 12.0))),
+                                None => {
+                                    p.text(fbtn.center(), egui::Align2::CENTER_CENTER, "⛃", small_font.clone(), tint);
+                                }
+                            }
+                            let fr = fr.on_hover_text(tip);
+                            egui::Popup::menu(&fr).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                                if let Some(f) = values_filter(ui, rows, c, col, &now) {
+                                    filter_set = Some((c, f));
+                                }
+                            });
+                        }
                         if open {
                             p.rect(pill, 3.0, head_sel, egui::Stroke::new(1.0, edge_c), egui::StrokeKind::Inside);
                             for (n, (glyph, what)) in opts.iter().enumerate() {
@@ -1850,6 +1950,14 @@ fn table_in(ui: &mut egui::Ui, tab: &str, i: usize, v: &mut ResultView, mut keys
         v.filter = f;
         reorder(v);
     }
+    if let Some((c, f)) = filter_set {
+        if f.active() {
+            v.col_filter.insert(c, f);
+        } else {
+            v.col_filter.remove(&c);
+        }
+        reorder(v);
+    }
     v.edit = edit;
     // Typing's end: taken (or not), the focus moved on.
     let name = v.edit.as_ref().and_then(|e| e.typing.as_ref()).filter(|x| x.window).map(|x| match x.at {
@@ -2372,4 +2480,99 @@ fn corners(p: &egui::Painter, r: egui::Rect, radius: f32, bg: egui::Color32) {
         }
         p.add(egui::Shape::mesh(mesh));
     }
+}
+
+/// The header's values filter: the column's values ticked, only those or
+/// all but those. The filter changed, when it is.
+fn values_filter(ui: &mut egui::Ui, rows: &[Vec<Option<String>>], c: usize, col: &crate::db::Col, now: &ColFilter) -> Option<ColFilter> {
+    const SHOWN: usize = 1000;
+    let mut f = now.clone();
+    let mut changed = false;
+    // The values, worked out once per rows loaded.
+    let key = ui.id().with(("col-values", c, rows.len()));
+    let vals = match ui.data(|d| d.get_temp::<std::sync::Arc<Vec<(Option<String>, usize)>>>(key)) {
+        Some(v) => v,
+        None => {
+            let v = std::sync::Arc::new(distinct(rows, c, col.numeric));
+            ui.data_mut(|d| d.insert_temp(key, v.clone()));
+            v
+        }
+    };
+    let find_id = ui.id().with(("col-find", c));
+    let mut find: String = ui.data(|d| d.get_temp(find_id)).unwrap_or_default();
+    ui.set_min_width(300.0);
+    ui.set_max_width(300.0);
+    ui.label(RichText::new(&col.name).strong());
+    ui.horizontal(|ui| {
+        changed |= ui.radio_value(&mut f.only, true, t("только отмеченные", "only the ticked")).changed();
+        changed |= ui.radio_value(&mut f.only, false, t("скрыть отмеченные", "hide the ticked")).changed();
+    });
+    if ui.add(egui::TextEdit::singleline(&mut find).hint_text(t("найти значение…", "find a value…")).desired_width(f32::INFINITY)).changed() {
+        ui.data_mut(|d| d.insert_temp(find_id, find.clone()));
+    }
+    let low = find.to_lowercase();
+    let hit = |v: &Option<String>| low.is_empty() || v.as_deref().unwrap_or("null").to_lowercase().contains(&low);
+    let found: Vec<&(Option<String>, usize)> = vals.iter().filter(|(v, _)| hit(v)).collect();
+    ui.horizontal(|ui| {
+        if ui.small_button(t("отметить все", "tick all")).on_hover_text(t("Все найденные", "All those found")).clicked() {
+            for (v, _) in &found {
+                match v {
+                    Some(s) => {
+                        f.vals.insert(s.clone());
+                    }
+                    None => f.null = true,
+                }
+            }
+            changed = true;
+        }
+        if ui.small_button(t("снять все", "untick all")).clicked() {
+            f.vals.clear();
+            f.null = false;
+            changed = true;
+        }
+    });
+    ui.separator();
+    let weak = ui.visuals().weak_text_color();
+    egui::ScrollArea::vertical().id_salt(("col-values-list", c)).max_height(320.0).min_scrolled_height(320.0f32.min(found.len() as f32 * 22.0)).show(ui, |ui| {
+        for (v, n) in found.iter().take(SHOWN) {
+            let mut on = f.ticked(v.as_deref());
+            let text = match v {
+                Some(s) => {
+                    let one: String = s.chars().take(80).map(|ch| if ch == '\n' || ch == '\t' { ' ' } else { ch }).collect();
+                    let one = if s.chars().count() > 80 { format!("{one}…") } else { one };
+                    RichText::new(if one.is_empty() { t("(пустая строка)", "(empty text)").to_string() } else { one })
+                }
+                None => RichText::new("NULL").italics().color(weak),
+            };
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut on, text).changed() {
+                    match v {
+                        Some(s) if on => {
+                            f.vals.insert(s.clone());
+                        }
+                        Some(s) => {
+                            f.vals.remove(s);
+                        }
+                        None => f.null = on,
+                    }
+                    changed = true;
+                }
+                ui.label(RichText::new(n.to_string()).small().color(weak));
+            });
+        }
+        if found.len() > SHOWN {
+            ui.label(RichText::new(format!("{} {} — {}", t("и ещё", "and"), found.len() - SHOWN, t("уточните поиск", "narrow the search"))).small().color(weak));
+        }
+        if found.is_empty() {
+            ui.label(RichText::new(t("ничего не найдено", "nothing found")).small().color(weak));
+        }
+    });
+    ui.separator();
+    ui.label(RichText::new(t("Только по загруженным строкам", "Only the rows loaded")).small().color(weak));
+    if now.active() && ui.button(t("Сбросить фильтр", "Clear the filter")).clicked() {
+        f = ColFilter::default();
+        changed = true;
+        ui.close();
+    }
+    changed.then_some(f)
 }

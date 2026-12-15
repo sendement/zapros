@@ -1302,12 +1302,12 @@ fn wide_table_scrolls_sideways() {
     h.step();
     assert_eq!(h.state().rt[&id].results[0].sort, vec![(10usize, false)], "▼ in the opened square");
     // The header picks by a click anywhere on it, not just its name.
-    h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(725.0, 618.0)));
+    h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(712.0, 618.0)));
     for _ in 0..3 {
         h.step();
     }
     for pressed in [true, false] {
-        h.input_mut().events.push(egui::Event::PointerButton { pos: egui::pos2(725.0, 618.0), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.input_mut().events.push(egui::Event::PointerButton { pos: egui::pos2(712.0, 618.0), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
         h.step();
     }
     h.step();
@@ -8609,4 +8609,47 @@ fn schema_filter_menu_scrolls() {
     assert!((r.max.y as f32) < screen.bottom(), "{r:?}");
     assert!(h.query_all_by_label("снять все").count() > 0);
     shot(&mut h, "schema-filter-scroll");
+}
+
+/// A column's values filter: only those ticked, or all but those; the
+/// header's funnel lit while it's on.
+#[test]
+fn column_values_filter() {
+    let script = "select customer_id, note, total from orders where id <= 40 order by id;\n";
+    let (mut h, _g) = harness("col-filter", script, false);
+    focus_editor(&mut h, 0);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    let n = |h: &Harness<'static, App>| h.state().rt[&id].results[0].order.len();
+    assert_eq!(n(&h), 40);
+    h.get_by_label("Фильтр по значениям колонки: note").click();
+    settle(&mut h);
+    assert!(h.query_by_label("только отмеченные").is_some(), "the popup");
+    // NULL and "gift": 32 and 8.
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "gift").click();
+    settle(&mut h);
+    assert_eq!(n(&h), 8, "only gifts");
+    assert!(h.state().rt[&id].results[0].order.iter().all(|&r| h.state().rt[&id].results[0].table.rows[r][1].as_deref() == Some("gift")));
+    shot(&mut h, "col-filter-only");
+    h.get_by_label("скрыть отмеченные").click();
+    settle(&mut h);
+    assert_eq!(n(&h), 32, "gifts hidden");
+    // A second column: both apply.
+    h.get_by_label("Фильтр по значениям колонки: customer_id").click();
+    settle(&mut h);
+    assert!(h.query_by_label("только отмеченные").is_some());
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "2").click();
+    settle(&mut h);
+    assert_eq!(n(&h), 1, "only customer 2, its row without a gift");
+    shot(&mut h, "col-filter-two");
+    // Search narrows the list; clearing drops the filter.
+    h.get_by_label("Сбросить фильтр").click();
+    settle(&mut h);
+    assert_eq!(n(&h), 32);
+    assert_eq!(h.state().rt[&id].results[0].col_filter.len(), 1);
+    h.get_by_label("1 ✕").click();
+    settle(&mut h);
+    assert_eq!(n(&h), 40);
+    assert!(h.state().rt[&id].results[0].col_filter.is_empty());
 }

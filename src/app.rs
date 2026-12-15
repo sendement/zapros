@@ -151,6 +151,8 @@ pub struct ResultView {
     /// Its lock's off (or being taken off): the changes made so far.
     pub edit: Option<Box<crate::edit::Edit>>,
     pub filter: String,
+    /// Columns filtered by their values (the header's funnel).
+    pub col_filter: std::collections::BTreeMap<usize, crate::results::ColFilter>,
     /// Its cursor's still open on the server: (run, connection).
     pub cursor: Option<(u64, String)>,
     /// More rows asked for, not here yet (true: to the end).

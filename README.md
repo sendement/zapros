@@ -746,6 +746,10 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   as JSON, XML or SQL. With the table's lock off, both windows change the cell: a text is typed
   there, bytes are loaded from a file (its path or dropped on the window), either can be made NULL;
   then commit as usual (a big Oracle BLOB is put together piece by piece in a PL/SQL block).
+  Each header has a funnel by its sort square: the column's values (with how many rows hold
+  each, NULL too, a search over them) to tick — only the ticked shown, or the ticked hidden;
+  several columns' filters apply together, over the rows loaded, a button over the table
+  clears them all.
   Sorting by several columns (the header's little square opens under the
   mouse into ▲ ▼ ✕; Shift adds a level, the menu too). Columns are picked
   by a click anywhere on their header (Ctrl / Shift for several, or a
