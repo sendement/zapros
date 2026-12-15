@@ -79,7 +79,10 @@ jobs:
           codesign --force --deep --sign - "$app"
           ln -s /Applications dist/Applications
           rm -rf $set
-          hdiutil create -volname "zapros $v" -srcfolder dist -ov -format UDZO "zapros-$v-macos.dmg"
+          # (hdiutil's own guess at the image's size falls short: "No space
+          # left on device" inside it. The app's size and room to spare.)
+          mb=$(( $(du -sm dist | cut -f1) + 40 ))
+          hdiutil create -volname "zapros $v" -srcfolder dist -size ${mb}m -fs HFS+ -ov -format UDZO "zapros-$v-macos.dmg"
           echo "PKG=zapros-$v-macos.dmg" >> $GITHUB_ENV
       - uses: actions/upload-artifact@v4
         with:

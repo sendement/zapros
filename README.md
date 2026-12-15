@@ -39,6 +39,14 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 
 ## Features
 
+- **Text in the wrong encoding found and read back.** "РџСЂРёРІРµС‚" where
+  «Привет» was meant (a UTF-8 file loaded as Windows-1251 — say a package
+  compiled by a client with the wrong NLS_LANG), "ÐŸÑ€Ð¸Ð²ÐµÑ‚" (UTF-8 as
+  Latin-1), "Ïðèâåò" (Windows-1251 as Latin-1), CP866, garbled twice: the
+  checker underlines it, quick actions (Ctrl+.) read back the stretch at
+  the caret or the whole text, More → Fix the encoding does every part of
+  the tab. Letters already lost (�) are pointed at: those only come back
+  from the source.
 - **13 languages** (Settings → General → Language, or the system's):
   Russian, English, Ukrainian, German, Spanish, French, Polish, Kazakh,
   Uzbek (in the new Latin alphabet: ó, ǵ, ş, ç), Hindi, Chinese, Japanese
