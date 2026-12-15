@@ -185,8 +185,11 @@ pub enum ThemePref {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// None: by the system's language.
+    /// Before the languages: Russian or English (read when `language`
+    /// isn't set).
     pub russian: Option<bool>,
+    /// The interface's language (its code); None: the system's.
+    pub language: Option<String>,
     pub theme: ThemePref,
     pub ui_scale: f32,
     pub font_size: f32,
@@ -317,10 +320,18 @@ impl Default for Fonts {
     }
 }
 
+impl Settings {
+    /// The language asked for: its code, None for the system's.
+    pub fn lang(&self) -> Option<String> {
+        self.language.clone().or_else(|| self.russian.map(|ru| if ru { "ru" } else { "en" }.to_string()))
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             russian: None,
+            language: None,
             theme: ThemePref::System,
             keys: Default::default(),
             ui_scale: 1.0,

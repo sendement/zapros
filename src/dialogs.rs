@@ -1526,13 +1526,22 @@ fn settings(app: &mut App, ctx: &egui::Context) {
             0 => {
                 ui.horizontal(|ui| {
                     ui.label(t("Язык", "Language"));
-                    let mut ru = s.russian;
-                    ui.radio_value(&mut ru, None, t("как в системе", "system"));
-                    ui.radio_value(&mut ru, Some(true), "Русский");
-                    ui.radio_value(&mut ru, Some(false), "English");
-                    if ru != s.russian {
-                        s.russian = ru;
-                        crate::i18n::set_ru(ru.unwrap_or_else(crate::i18n::system_is_ru));
+                    let was = s.lang();
+                    let mut now = was.clone();
+                    let name = |c: &Option<String>| match c {
+                        Some(c) => crate::i18n::LANGUAGES.iter().find(|l| l.0 == c).map_or(c.clone(), |l| l.1.to_string()),
+                        None => t("как в системе", "system").to_string(),
+                    };
+                    egui::ComboBox::from_id_salt("language").selected_text(name(&now)).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut now, None, t("как в системе", "system"));
+                        for l in crate::i18n::LANGUAGES {
+                            ui.selectable_value(&mut now, Some(l.0.to_string()), l.1);
+                        }
+                    });
+                    if now != was {
+                        s.language = now.clone();
+                        s.russian = None;
+                        crate::i18n::set(now.as_deref());
                     }
                 });
                 ui.horizontal(|ui| {

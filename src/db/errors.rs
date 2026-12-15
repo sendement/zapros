@@ -137,7 +137,7 @@ fn bare(ru: &str, en: &str) -> String {
 }
 
 fn t_owned(ru: &str, en: &str) -> String {
-    if crate::i18n::is_ru() { ru.to_string() } else { en.to_string() }
+    crate::i18n::t_any(ru, en).to_string()
 }
 
 // ---------------------------------------------------------------- PostgreSQL

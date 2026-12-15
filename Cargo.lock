@@ -6323,7 +6323,7 @@ dependencies = [
 
 [[package]]
 name = "zapros"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "base64 0.22.1",
  "calamine",

@@ -52,7 +52,21 @@ fn fc_match(pattern: &str) -> Option<(Vec<u8>, u32)> {
     let name = name.replace("\\-", "-").replace("\\:", ":");
     // (Symbols: the system's font of them.)
     let symbols = if cfg!(windows) { "Segoe UI Symbol" } else { "Apple Symbols" };
+    // (Scripts: the system's font of them.)
+    let script = |lang: &str| -> Option<&'static str> {
+        Some(match (cfg!(windows), lang) {
+            (true, "ja") => "Yu Gothic UI",
+            (true, "ko") => "Malgun Gothic",
+            (true, "hi") => "Nirmala UI",
+            (true, _) => "Microsoft YaHei UI",
+            (false, "ja") => "Hiragino Sans",
+            (false, "ko") => "Apple SD Gothic Neo",
+            (false, "hi") => "Kohinoor Devanagari",
+            (false, _) => "PingFang SC",
+        })
+    };
     let family = match name.as_str() {
+        n if n.starts_with("sans-serif:lang=") => Family::Name(script(n["sans-serif:lang=".len()..].split(':').next().unwrap_or(""))?),
         "sans-serif" => Family::SansSerif,
         "monospace" => Family::Monospace,
         n if n.starts_with(":charset=") => Family::Name(symbols),
@@ -182,7 +196,16 @@ pub fn install(ctx: &egui::Context, f: &Fonts) -> Vec<String> {
     // a font with the shapes the interface draws (▦ ▸ ● ⋈ ↵ ✓…), so
     // nothing comes out as an empty square whatever font is picked.
     let mut tail: Vec<String> = Vec::new();
-    for (key, pat) in [("sys-sans", "sans-serif".to_string()), ("sys-mono", "monospace".to_string()), ("sys-shapes", ":charset=25a6 25b8 25cf 22c8 21b5 2713 2715 23f1".to_string())] {
+    // Chinese, Japanese, Korean (the one of the language in use: their
+    // shapes differ) and Devanagari, for the interface and the data.
+    // (By the letters they must have: a language alone may bring a font
+    // without them, where the system's sans is set firmly.)
+    let cjk = match crate::i18n::current() {
+        "ja" => "sans-serif:lang=ja:charset=3042 30a2 6f22",
+        "ko" => "sans-serif:lang=ko:charset=d55c ae00",
+        _ => "sans-serif:lang=zh-cn:charset=4e2d 6587 5b57",
+    };
+    for (key, pat) in [("sys-sans", "sans-serif".to_string()), ("sys-mono", "monospace".to_string()), ("sys-shapes", ":charset=25a6 25b8 25cf 22c8 21b5 2713 2715 23f1".to_string()), ("sys-cjk", cjk.to_string()), ("sys-deva", "sans-serif:lang=hi:charset=0939 093f 0928".to_string())] {
         if add(&mut defs, key, &pat) {
             tail.push(key.to_string());
         }

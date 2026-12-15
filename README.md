@@ -39,6 +39,11 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 
 ## Features
 
+- **13 languages** (Settings → General → Language, or the system's):
+  Russian, English, Ukrainian, German, Spanish, French, Polish, Kazakh,
+  Uzbek (in the new Latin alphabet: ó, ǵ, ş, ç), Hindi, Chinese, Japanese
+  and Korean. Fonts for Chinese, Japanese, Korean and Devanagari are taken
+  from the system. The SQL help pages stay in English.
 - **An AI to talk about the code** (Ctrl+Shift+I, Settings → AI): a local
   model through Ollama, or a service (any OpenAI-compatible API, Anthropic).
   A panel at the right; Ctrl+Shift+I in the editor (or its menu) puts the

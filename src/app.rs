@@ -444,6 +444,9 @@ pub struct App {
     applied: Option<(ThemePref, u32, String)>,
     /// The fonts as last put in.
     fonts_applied: Option<config::Fonts>,
+    /// The language the fonts were put in for (Chinese, Japanese and
+    /// Korean take their own font's shapes).
+    fonts_lang: &'static str,
     /// The window's frame as last set (the desktop's title bar or not).
     decorations: Option<bool>,
     /// Ctrl+F's bar; the tree's search by name.
@@ -500,7 +503,7 @@ impl App {
         if settings.light.schema == dark.schema {
             settings.light.schema = light.schema;
         }
-        crate::i18n::set_ru(settings.russian.unwrap_or_else(crate::i18n::system_is_ru));
+        crate::i18n::set(settings.lang().as_deref());
         egui_extras::install_image_loaders(&cc.egui_ctx);
         // Before the first frame: what it draws asks for these families
         // (fonts set during a frame come only with the next one).
@@ -527,6 +530,7 @@ impl App {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut app = Self {
             fonts_applied,
+            fonts_lang: crate::i18n::current(),
             decorations: None,
             find: Default::default(),
             help: None,
@@ -2522,7 +2526,8 @@ impl App {
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
         // Fonts changed (or none yet): put in, sizes with them.
-        if self.fonts_applied.as_ref() != Some(&self.settings.fonts) {
+        if self.fonts_applied.as_ref() != Some(&self.settings.fonts) || self.fonts_lang != crate::i18n::current() {
+            self.fonts_lang = crate::i18n::current();
             let f = self.settings.fonts.clone();
             let bad = crate::fonts::install(ctx, &f);
             if !bad.is_empty() {

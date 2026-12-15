@@ -323,6 +323,11 @@ fn russian(app: &App) -> bool {
     crate::i18n::is_ru()
 }
 
+/// The interface's language when it's neither Russian nor English.
+fn other_lang() -> Option<&'static str> {
+    (!matches!(crate::i18n::current(), "ru" | "en")).then(crate::i18n::english_name)
+}
+
 /// Asked what code does (then answered by its meaning, not line by line).
 fn explaining(app: &App) -> bool {
     let last = app.ai.history.iter().rev().find(|m| m.role == Role::User).map(|m| m.text.to_lowercase()).unwrap_or_default();
@@ -334,7 +339,7 @@ fn remind(app: &App) -> String {
     let mut s = if ru {
         "Отвечай на русском языке, даже если код, имена и ответы инструментов на английском; имена таблиц, колонок и код оставляй как есть.".to_string()
     } else {
-        "Answer in English.".to_string()
+        other_lang().map_or_else(|| "Answer in English.".to_string(), |l| format!("Answer in the language of the user's message ({l} if unsure); keep table and column names and code as they are."))
     };
     if explaining(app) {
         s.push(' ');
@@ -366,7 +371,7 @@ The current tab: {tid} \"{title}\" on {conn_s}.\n\
 Connections: {conns}.\n\
 Your notes:\n{notes}\n{index}\
 Documents are written to {docs}.",
-        lang = if ru { "Russian" } else { "English" },
+        lang = if ru { "Russian".to_string() } else { other_lang().map_or_else(|| "English".to_string(), |l| format!("the user's language ({l} by default)")) },
         run = if app.settings.ai_run { "allowed (run_sql, in a session of your own; say what you'll run and why before changing data)" } else { "not allowed (the user hasn't turned it on): write the code, the user runs it" },
         tid = tab.id,
         title = tab.title,

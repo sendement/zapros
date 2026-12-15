@@ -8653,3 +8653,28 @@ fn column_values_filter() {
     assert_eq!(n(&h), 40);
     assert!(h.state().rt[&id].results[0].col_filter.is_empty());
 }
+
+/// Each language draws: its fonts hold every letter of its table, and a
+/// shot of the window with settings open (ZAPROS_SHOT_DIR).
+#[test]
+fn other_languages_draw() {
+    let (mut h, _g) = harness("langs", SCRIPT, false);
+    for (code, own, _, table) in &crate::i18n::LANGUAGES[2..] {
+        crate::i18n::set(Some(code));
+        {
+            let st = h.state_mut();
+            st.settings.language = Some((*code).into());
+            st.settings.russian = None;
+            st.settings_open = true;
+        }
+        for _ in 0..4 {
+            h.step();
+        }
+        let ctx = h.ctx.clone();
+        let id = egui::FontId::proportional(14.0);
+        let missing: std::collections::BTreeSet<char> = ctx.fonts_mut(|f| table.iter().flat_map(|(en, v)| v.chars().filter(move |c| !en.contains(*c))).chain(own.chars()).filter(|c| !c.is_whitespace() && !f.has_glyph(&id, *c)).collect());
+        assert!(missing.is_empty(), "{code}: no glyphs for {missing:?}");
+        shot(&mut h, &format!("lang_{code}"));
+    }
+    crate::i18n::set_ru(true);
+}
