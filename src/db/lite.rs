@@ -51,7 +51,14 @@ fn text(v: ValueRef) -> Option<String> {
         ValueRef::Integer(i) => Some(i.to_string()),
         ValueRef::Real(f) => Some(fmt_float(f)),
         ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
-        ValueRef::Blob(b) => Some(format!("<{} bytes>", b.len())),
+        ValueRef::Blob(b) => {
+            // As hex (whole up to a limit: the contents' window reads it).
+            let mut s = "0x".to_string() + &crate::blob::hex(&b[..b.len().min(crate::blob::MAX)]);
+            if b.len() > crate::blob::MAX {
+                s += &format!("… ({} bytes)", b.len());
+            }
+            Some(s)
+        }
     }
 }
 

@@ -1569,6 +1569,11 @@ fn settings(app: &mut App, ctx: &egui::Context) {
                     ui.label(t("Напоминать об истечении пароля за (дней, 0 — никогда)", "Tell of a password running out ahead by (days, 0: never)"));
                     num(ui, &mut s.password_days, 0..=365);
                 });
+                ui.horizontal(|ui| {
+                    ui.label(t("Содержимое BLOB (картинки, файлы) открывать", "Open a BLOB's contents (pictures, files)"));
+                    ui.radio_value(&mut s.blob_outside, false, t("в окне zapros", "in a zapros window"));
+                    ui.radio_value(&mut s.blob_outside, true, t("во внешней программе", "in their own program"));
+                });
                 ui.checkbox(&mut s.continue_on_error, t("Продолжать скрипт после ошибки", "Go on with the script after an error"));
                 ui.checkbox(&mut s.confirm_unsafe, t("Спрашивать перед UPDATE / DELETE без WHERE", "Ask before UPDATE / DELETE without WHERE"));
             }

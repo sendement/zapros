@@ -199,6 +199,8 @@ pub struct Settings {
     pub blank_line_splits: bool,
     /// Go on after a failed statement when running a script.
     pub continue_on_error: bool,
+    /// A BLOB's contents open in their own program (else in a window here).
+    pub blob_outside: bool,
     pub check: bool,
     /// Warn about tables and columns the database doesn't have.
     pub check_names: bool,
@@ -328,6 +330,7 @@ impl Default for Settings {
             password_days: 14,
             blank_line_splits: true,
             continue_on_error: false,
+            blob_outside: false,
             check: true,
             check_names: true,
             hints: true,

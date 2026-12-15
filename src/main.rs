@@ -7,6 +7,7 @@ mod ai;
 mod ai_ui;
 mod app;
 mod spot;
+mod blob;
 mod block;
 mod board;
 mod board_ui;

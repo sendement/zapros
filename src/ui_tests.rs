@@ -8408,3 +8408,63 @@ fn variable_card_in_a_procedure() {
     hover(&mut h, "p_id;", "card-parameter");
     h.get_by_label_contains("параметр IN");
 }
+
+#[test]
+fn blob_contents_window() {
+    // A picture in a BLOB.
+    let mut png = Vec::new();
+    let img = image::RgbaImage::from_fn(40, 30, |x, y| image::Rgba([(x * 6) as u8, (y * 8) as u8, 160, 255]));
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let script = format!("create table pics (id integer primary key, img blob);\ninsert into pics (img) values (X'{}'), (X'00FF'), (X'{}');\nselect id, img from pics order by id;\n", crate::blob::hex(&png), crate::blob::hex("{\"a\": [1, 2]}".as_bytes()));
+    let (mut h, _g) = harness("blobs", &script, false);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    settle(&mut h);
+    h.state_mut().tx("lite", crate::db::TxOp::Auto(true));
+    settle(&mut h);
+    focus_editor(&mut h, 0);
+    key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    settle(&mut h);
+    let id = h.state().tab().id.clone();
+    let v = h.state().rt[&id].results.last().unwrap();
+    let cell = v.table.rows[0][1].clone().unwrap();
+    assert!(cell.starts_with("0x89504E47"), "{}", &cell[..20]);
+    // The cell tells what it is; a short one stays hex.
+    assert!(h.query_by_label_contains("PNG ·").is_some(), "the picture's label");
+    assert!(h.query_by_label_contains("JSON ·").is_some());
+    assert!(h.query_by_label("0x00FF").is_some(), "two bytes: as they are");
+    shot(&mut h, "blob-cells");
+    crate::blob::ask(&ctx, "img_1".into(), cell.clone(), "BLOB".into());
+    for _ in 0..10 {
+        h.step();
+    }
+    let b = h.state().blob.as_ref().expect("the window");
+    assert_eq!((b.kind, b.dims, b.total), (crate::blob::Kind::Png, Some((40, 30)), png.len()));
+    assert!(h.query_by_label_contains("40 × 30").is_some());
+    shot(&mut h, "blob-picture");
+    // Saved where asked.
+    let out = dir("blobs").join("out/pic.png");
+    h.state_mut().blob.as_mut().unwrap().path = out.display().to_string();
+    h.get_by_label("Сохранить").click();
+    h.step();
+    h.step();
+    assert_eq!(std::fs::read(&out).unwrap(), png);
+    // JSON: pretty.
+    let json = h.state().rt[&id].results.last().unwrap().table.rows[2][1].clone().unwrap();
+    crate::blob::ask(&ctx, "img_3".into(), json, "BLOB".into());
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().blob.as_ref().unwrap().kind, crate::blob::Kind::Json);
+    shot(&mut h, "blob-json");
+    // Outside: no window, the file in the temporary folder.
+    h.state_mut().blob = None;
+    h.state_mut().settings.blob_outside = true;
+    crate::blob::ask(&ctx, "img_1".into(), cell, "BLOB".into());
+    h.step();
+    h.step();
+    assert!(h.state().blob.is_none());
+    let p = std::env::temp_dir().join("zapros-blobs/img_1.png");
+    assert_eq!(std::fs::read(&p).unwrap(), png);
+    let _ = std::fs::remove_file(p);
+}

@@ -159,8 +159,9 @@ fn binary_text(b: &[u8], ty: &str) -> String {
             return s.to_string();
         }
     }
-    const MAX: usize = 256;
-    let mut s: String = "0x".to_string() + &b.iter().take(MAX).map(|x| format!("{x:02X}")).collect::<String>();
+    // (Whole up to a limit: the contents' window reads them.)
+    const MAX: usize = crate::blob::MAX;
+    let mut s: String = "0x".to_string() + &crate::blob::hex(&b[..b.len().min(MAX)]);
     if b.len() > MAX {
         s += &format!("… ({} bytes)", b.len());
     }

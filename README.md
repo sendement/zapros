@@ -736,6 +736,11 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   right-click menu has Σ Totals → sum / min / max / average / count, the
   value shows in the table's own last row, pinned at the bottom as the
   header is at the top (a click shows it whole over the table, as a cell's value, and copies it; right click there for another or to remove it), worked out again only when the rows change.
+  BLOBs (bytea, BLOB, RAW, BINARY…) show what they are in the cell — `PNG · 34 KB`,
+  `PDF · 1.2 MB`, `JSON · 2 KB` (short ones stay hex); a double click, the cell's
+  menu or the line over the table opens the contents: a picture as it is, text and
+  JSON (laid out), anything else as a hex dump, with Save to a file and Open in its
+  program. Settings → General picks where they open: in a window here or in their own program.
   Sorting by several columns (the header's little square opens under the
   mouse into ▲ ▼ ✕; Shift adds a level, the menu too). Columns are picked
   by a click anywhere on their header (Ctrl / Shift for several, or a

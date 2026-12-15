@@ -1936,3 +1936,35 @@ fn passwords_run_out_and_change() {
         run(&admin, &pw, &["drop user zap_pw cascade", "drop profile zap_pw cascade"]);
     }
 }
+
+/// Bytes from every database: the value a cell gets reads back as them.
+#[test]
+fn blobs_read_back_on_real_servers() {
+    let want = b"\x89PNG\r\n\x1a\n\x00\xff".to_vec();
+    let hex = crate::blob::hex(&want);
+    let dir = std::env::temp_dir().join(format!("zapros-blob-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lite = Spec { kind: Kind::Sqlite, database: dir.join("b.db").to_string_lossy().into_owned(), ..Default::default() };
+    let mut cases: Vec<(Spec, String)> = vec![(lite, String::new())];
+    for (v, k) in [("ZAPROS_TEST_PG", Kind::Postgres), ("ZAPROS_TEST_ORA", Kind::Oracle), ("ZAPROS_TEST_MY", Kind::MySql)] {
+        if let Some(c) = spec(v, k) {
+            cases.push(c);
+        }
+    }
+    for (sp, pw) in cases {
+        let kind = sp.kind;
+        let sql = match kind {
+            Kind::Postgres => format!("select '\\x{hex}'::bytea as b"),
+            Kind::Oracle => format!("select to_blob(hextoraw('{hex}')) b from dual"),
+            Kind::MySql => format!("select cast(X'{hex}' as binary) b"),
+            _ => format!("select X'{hex}' b"),
+        };
+        let mut s = open(&sp, &pw).unwrap();
+        let t = rows(s.run_limit(&sql, 0, &mut |_| {}).unwrap());
+        let val = t.rows[0][0].clone().unwrap();
+        let got = crate::blob::bytes(&val, &t.cols[0].ty).unwrap_or_else(|| panic!("{kind:?}: {val} ({})", t.cols[0].ty));
+        assert_eq!(got, (want.clone(), want.len()), "{kind:?}");
+        assert_eq!(crate::blob::kind(&got.0), crate::blob::Kind::Png, "{kind:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

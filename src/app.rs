@@ -433,6 +433,8 @@ pub struct App {
     /// run it has let through.
     pub drift_at: (String, bool),
     pub drift_sure: bool,
+    /// A BLOB's contents being looked at.
+    pub blob: Option<crate::blob::View>,
     last_save: Instant,
     /// The session shared with the other windows of zapros.
     pub sync: crate::sync::Sync,
@@ -587,6 +589,7 @@ impl App {
             dirty: false,
             drift_at: Default::default(),
             drift_sure: false,
+            blob: None,
             last_save: Instant::now(),
             sync,
             results_max: false,
@@ -2825,6 +2828,7 @@ impl eframe::App for App {
         crate::nav::palette(self, &ctx);
         crate::nav::goto_line(self, &ctx);
         crate::results::export_window(self, &ctx);
+        crate::blob::window(self, &ctx);
         crate::import_ui::show(self, &ctx);
         if let Some((m, at)) = &self.toast {
             if at.elapsed() > Duration::from_secs(5) {
