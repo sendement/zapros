@@ -127,6 +127,10 @@ pub fn check(src: &str, d: Dialect, known: Option<&Known>) -> Vec<Issue> {
             i.range.start <= b && a <= i.range.end
         }));
     }
+    // Text read in the wrong encoding.
+    for g in super::garble::find(src) {
+        out.push(Issue { range: g.range.clone(), sev: Sev::Warning, msg: super::garble::says(&g) });
+    }
     out.sort_by_key(|i| (i.range.start, std::cmp::Reverse(i.sev)));
     out.dedup_by(|a, b| a.range == b.range);
     out

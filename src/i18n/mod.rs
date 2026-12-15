@@ -213,7 +213,8 @@ mod tests {
     fn uzbek_in_the_new_alphabet() {
         let uz = LANGUAGES.iter().find(|l| l.0 == "uz").unwrap();
         assert_eq!(uz.1, "Ózbekça");
-        for (en, tr) in uz.3.iter() {
+        // (Beside the tooltip that shows garbled text for an example.)
+        for (en, tr) in uz.3.iter().filter(|(en, _)| !en.contains("РџСЂРёРІРµС‚")) {
             assert!(!tr.contains("o'") && !tr.contains("g'") && !tr.contains('ʻ'), "old letters: {en:?} → {tr:?}");
             assert!(!tr.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c)), "Cyrillic: {en:?} → {tr:?}");
         }

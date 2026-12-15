@@ -8678,3 +8678,33 @@ fn other_languages_draw() {
     }
     crate::i18n::set_ru(true);
 }
+
+/// Text in the wrong encoding: counted for the More menu, read back in
+/// both parts of a split package.
+#[test]
+fn encoding_read_back() {
+    let (mut h, _g) = harness("garble", "select 'РџСЂРёРІРµС‚' as x from dual;\n-- РєРѕРјРјРµРЅС‚Р°СЂРёР№\n", false);
+    settle(&mut h);
+    {
+        let st = h.state_mut();
+        st.tab_mut().other = Some("-- Ïðèâåò, ìèð\n".into());
+    }
+    assert_eq!(h.state().garbled(), 3);
+    // The quick actions at it (Ctrl+.): read back here, or all.
+    focus_editor(&mut h, 10);
+    key(&mut h, egui::Key::Period, egui::Modifiers::COMMAND);
+    for _ in 0..3 {
+        h.step();
+    }
+    let id = h.state().tab().id.clone();
+    let offered: Vec<String> = h.state().rt[&id].ed.quick.as_ref().map(|m| m.fixes.iter().map(|f| f.title.clone()).collect()).unwrap_or_default();
+    assert!(offered.len() >= 2 && offered[0].contains("Привет"), "{offered:?}");
+    shot(&mut h, "garble_quick");
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    h.state_mut().fix_encoding();
+    h.step();
+    let tab = h.state().tab().clone();
+    assert_eq!(tab.text, "select 'Привет' as x from dual;\n-- комментарий\n");
+    assert_eq!(tab.other.as_deref(), Some("-- Привет, мир\n"));
+    assert_eq!(h.state().garbled(), 0);
+}

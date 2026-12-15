@@ -9,6 +9,7 @@ pub mod complete;
 pub mod cross;
 pub mod embed;
 pub mod fmt;
+pub mod garble;
 pub mod grow;
 pub mod help;
 pub mod hover;

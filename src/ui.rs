@@ -1195,6 +1195,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         // What they ask, done after (from a button or the menu alike).
         let mut do_plan = false;
         let mut do_format = false;
+        let mut do_fix_encoding = false;
         let mut do_copy = false;
         let mut do_finish: Option<(String, String, bool)> = None;
         let lbl = |icon: &str, name: &str| if compact { icon.to_string() } else { format!("{icon} {name}") };
@@ -1397,6 +1398,11 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                         do_copy = true;
                         ui.close();
                     }
+                    let garbled = app.garbled();
+                    if garbled > 0 && ui.button(format!("🔤 {} ({garbled})", t("Восстановить кодировку", "Fix the encoding"))).on_hover_text(t("Текст, прочитанный не в той кодировке («РџСЂРёРІРµС‚» вместо «Привет»), — обратно в буквы", "Text read in the wrong encoding (\"РџСЂРёРІРµС‚\" for \"Привет\") back into its letters")).clicked() {
+                        do_fix_encoding = true;
+                        ui.close();
+                    }
                     if let Some((c, sid, idle, pending)) = &tx_menu {
                         ui.separator();
                         let commit = if *pending { format!("✔ {} ●", t("Зафиксировать", "Commit")) } else { format!("✔ {}", t("Зафиксировать", "Commit")) };
@@ -1439,6 +1445,9 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         }
         if do_format {
             if nb { app.format_all_cells() } else { app.format() }
+        }
+        if do_fix_encoding {
+            app.fix_encoding();
         }
         if do_copy {
             let tab = app.tab().clone();

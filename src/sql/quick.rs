@@ -262,6 +262,31 @@ impl Text<'_> {
 
 /// What can be done at the caret (or with the pick) `sel` of the text.
 pub fn fixes(src: &str, sel: Range<usize>, d: Dialect, rels: &[Relation], lent: &[Relation], keys: &[Constraint], blank_lines: bool) -> Vec<Fix> {
+    let mut out = encoding(src, &sel);
+    out.extend(query_fixes(src, sel, d, rels, lent, keys, blank_lines));
+    out
+}
+
+/// Text read in the wrong encoding: the stretch at the caret read back,
+/// and all of them.
+fn encoding(src: &str, sel: &Range<usize>) -> Vec<Fix> {
+    let found: Vec<_> = super::garble::find(src).into_iter().filter(|g| g.fixed.is_some()).collect();
+    let mut out = Vec::new();
+    let here = found.iter().find(|g| g.range.start <= sel.end && sel.start <= g.range.end);
+    if let Some(g) = here {
+        let f = g.fixed.clone().unwrap();
+        let short: String = if f.chars().count() > 40 { f.chars().take(40).chain(['…']).collect() } else { f.clone() };
+        out.push(Fix { title: format!("{}: «{short}»", t("Восстановить текст", "Read the text back")), edits: vec![(g.range.clone(), f)], pick: None, lit: true });
+    }
+    if found.len() > 1 || here.is_none() && !found.is_empty() {
+        let edits = found.iter().map(|g| (g.range.clone(), g.fixed.clone().unwrap())).collect();
+        out.push(Fix { title: format!("{} ({})", t("Восстановить кодировку во всём тексте", "Fix the encoding in all the text"), found.len()), edits, pick: Some((0, 0..0)), lit: here.is_some() });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_fixes(src: &str, sel: Range<usize>, d: Dialect, rels: &[Relation], lent: &[Relation], keys: &[Constraint], blank_lines: bool) -> Vec<Fix> {
     let mut out = Vec::new();
     let Some(stmt) = super::statement_at(src, sel.start, d, blank_lines) else { return out };
     if sel.end > stmt.end + 1 {

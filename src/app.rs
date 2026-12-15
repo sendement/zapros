@@ -1957,6 +1957,54 @@ impl App {
         self.touch();
     }
 
+    /// Stretches of the tab read in the wrong encoding that can be read
+    /// back (both parts of a split package, every cell of a notebook).
+    pub fn garbled(&self) -> usize {
+        let tab = self.tab();
+        let n = |s: &str| sql::garble::find(s).iter().filter(|g| g.fixed.is_some()).count();
+        match tab.notebook.as_ref().filter(|nb| nb.on) {
+            Some(nb) => nb.cells.iter().map(|c| n(&c.text)).sum(),
+            None => n(&tab.text) + tab.other.as_deref().map_or(0, n),
+        }
+    }
+
+    /// Reads back all the tab's text in the wrong encoding.
+    pub fn fix_encoding(&mut self) {
+        if self.refuse_locked() {
+            return;
+        }
+        if self.tab_held_elsewhere() {
+            self.toast(t("Эту вкладку сейчас правят в другом окне", "This tab is being edited in another window"));
+            return;
+        }
+        let mut n = 0;
+        let tab = self.tab_mut();
+        let mut fix = |s: &mut String| {
+            let (f, k) = sql::garble::fix_all(s);
+            if k > 0 {
+                *s = f;
+                n += k;
+            }
+        };
+        match tab.notebook.as_mut().filter(|nb| nb.on) {
+            Some(nb) => nb.cells.iter_mut().for_each(|c| fix(&mut c.text)),
+            None => {
+                fix(&mut tab.text);
+                if let Some(o) = tab.other.as_mut() {
+                    fix(o);
+                }
+            }
+        }
+        if n == 0 {
+            self.toast(t("Текста в неверной кодировке не найдено", "No text in the wrong encoding found"));
+            return;
+        }
+        let tab = self.tab_mut();
+        tab.modified = tab.path.is_some();
+        self.touch();
+        self.toast(format!("{}: {n}", t("Восстановлено мест", "Places read back")));
+    }
+
     pub fn format(&mut self) {
         if self.refuse_locked() {
             return;
