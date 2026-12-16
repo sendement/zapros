@@ -1334,7 +1334,7 @@ fn quick_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &mut String,
             let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
             for (k, f) in m.fixes.iter().enumerate() {
                 let sel = k == m.sel;
-                let r = ui.add(egui::Button::selectable(sel, &f.title).frame_when_inactive(sel));
+                let r = ui.add(egui::Button::selectable(sel, &f.title).frame_when_inactive(sel).truncate());
                 if r.hovered() && moved {
                     m.sel = k;
                 }
@@ -4018,9 +4018,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
 fn hint_row(ui: &mut egui::Ui, sel: bool, label: &str, detail: &str, right: Option<f32>) -> bool {
     let under = ui.painter().add(egui::Shape::Noop);
     let row = ui.horizontal(|ui| {
-        let r = ui.add(egui::Button::selectable(sel, egui::RichText::new(label).monospace()).frame_when_inactive(sel));
+        // (Long names or details cut to the list's width, whole on hover:
+        // else one long row stretched the list across the screen.)
+        let r = ui.add(egui::Button::selectable(sel, egui::RichText::new(label).monospace()).frame_when_inactive(sel).truncate());
         if !detail.is_empty() {
-            ui.label(egui::RichText::new(detail).weak().small());
+            ui.add(egui::Label::new(egui::RichText::new(detail).weak().small()).truncate());
         }
         r
     });
@@ -4037,6 +4039,9 @@ fn hint_row(ui: &mut egui::Ui, sel: bool, label: &str, detail: &str, right: Opti
 }
 
 /// The selection (bytes), if any; else None.
+#[cfg(test)]
+impl EditorState { pub fn popup_rect_dbg(&self) -> Option<egui::Rect> { self.popup_rect } }
+
 pub fn selection(st: &EditorState) -> Option<Range<usize>> {
     st.cursor.filter(|(a, b)| a != b).map(|(a, b)| a.min(b)..a.max(b))
 }

@@ -8708,3 +8708,69 @@ fn encoding_read_back() {
     assert_eq!(tab.other.as_deref(), Some("-- Привет, мир\n"));
     assert_eq!(h.state().garbled(), 0);
 }
+
+/// A hint with a long name or detail is cut to the list's width (it
+/// stretched the list across the screen), and the list keeps the row
+/// picked in sight all the way down and back up.
+#[test]
+fn long_hints_keep_the_list_narrow() {
+    let (mut h, _g) = harness("hints-wide", "select o.\n  from orders o", false);
+    settle(&mut h);
+    focus_editor(&mut h, 9);
+    key(&mut h, egui::Key::Space, egui::Modifiers::COMMAND);
+    for _ in 0..3 {
+        h.step();
+    }
+    let id = h.state().tab().id.clone();
+    {
+        let pop = h.state_mut().rt.get_mut(&id).unwrap().ed.popup.as_mut().unwrap();
+        pop.hints.items = (0..40)
+            .map(|k| crate::sql::complete::Item {
+                label: if k == 25 { format!("c{k:02}_{}", "very_long_value_".repeat(6)) } else { format!("c{k:02}_") },
+                insert: format!("c{k:02}_"),
+                kind: crate::sql::complete::Kind::Column,
+                detail: if k == 20 { "a long detail ".repeat(30) } else { "number · orders".into() },
+            })
+            .collect();
+        pop.sel = 0;
+    }
+    h.step();
+    let mut frames = Vec::new();
+    for down in [true; 39].into_iter().chain([false; 39]) {
+        key(&mut h, if down { egui::Key::ArrowDown } else { egui::Key::ArrowUp }, egui::Modifiers::NONE);
+        h.step();
+        h.step();
+        let st = &h.state().rt[&id].ed;
+        let (sel, list) = (st.popup.as_ref().unwrap().sel, st.popup_rect_dbg().unwrap());
+        assert!(list.width() < 560.0, "row {sel}: the list {list:?}");
+        let row = h.get_by_label_contains(&format!("c{sel:02}_")).rect();
+        assert!(list.contains_rect(row.shrink2(egui::vec2(0.0, 2.0))) || list.top() <= row.top() && row.bottom() <= list.bottom(), "row {sel} out of sight: {row:?} in {list:?}");
+        frames.push(list.left());
+        if sel == 25 {
+            shot(&mut h, "hints-long");
+        }
+    }
+    assert!(frames.windows(2).all(|w| w[0] == w[1]), "the list stays put: {frames:?}");
+    // The wheel scrolls the list away from the row picked (it was pulled
+    // back to it each frame).
+    let list = h.state().rt[&id].ed.popup_rect_dbg().unwrap();
+    h.input_mut().events.push(egui::Event::PointerMoved(list.center()));
+    h.step();
+    for _ in 0..12 {
+        h.input_mut().events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -60.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move });
+        h.step();
+    }
+    for _ in 0..10 {
+        h.step();
+    }
+    let first = h.get_by_label_contains("c00_").rect();
+    assert!(first.bottom() < list.top() + 4.0, "scrolled down: the first row at {first:?}, the list {list:?}");
+    assert_eq!(h.state().rt[&id].ed.popup.as_ref().unwrap().sel, 0);
+    // A key brings the row picked back in sight.
+    key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    for _ in 0..10 {
+        h.step();
+    }
+    let row = h.get_by_label_contains("c01_").rect();
+    assert!(list.top() <= row.top() && row.bottom() <= list.bottom(), "row 1 in sight: {row:?} in {list:?}");
+}
