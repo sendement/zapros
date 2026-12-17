@@ -8300,6 +8300,55 @@ fn drift_on_the_servers() {
     }
 }
 
+/// The encoding's command at hand at any width: a button where there's
+/// room, in the "⋯" menu when narrow; none once there's nothing to fix.
+#[test]
+fn encoding_button_at_any_width() {
+    let (mut h, _g) = harness("garble-bar", "select 'РџСЂРёРІРµС‚' as x;\n", false);
+    let ctx = h.ctx.clone();
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    settle(&mut h);
+    h.state_mut().tx("lite", crate::db::TxOp::Auto(false));
+    settle(&mut h);
+    let mut seen = 0;
+    for w in (700u16..=1900).step_by(40) {
+        h.set_size(egui::vec2(w as f32, 800.0));
+        for _ in 0..4 {
+            h.step();
+        }
+        if [860, 1100, 1500, 1900].contains(&w) {
+            shot(&mut h, &format!("garble-bar-{w}"));
+        }
+        if h.query_by_label("⋯").is_some() {
+            h.get_by_label("⋯").click();
+            h.step();
+            h.step();
+            assert!(h.query_by_label_contains("Восстановить кодировку (1)").is_some(), "{w}: in the menu");
+            key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+            h.step();
+            continue;
+        }
+        let b = h.get_by_label("Восстановить кодировку (1)").rect();
+        let back = h.query_by_label_contains("Откатить").map(|n| n.rect());
+        let right = ["Структура", "Блокнот"].iter().flat_map(|l| h.query_all_by_label_contains(l).map(|n| n.rect()).collect::<Vec<_>>()).filter(|r| (r.center().y - b.center().y).abs() < 4.0).map(|r| r.min.x).fold(w as f32 - 76.0, f32::min);
+        assert!(b.max.x < right && back.is_none_or(|k| b.max.x < k.min.x && k.max.x < right), "{w}: {b:?} {back:?} {right}");
+        seen += 1;
+    }
+    assert!(seen > 10, "mostly a button: {seen}");
+    h.get_by_label("Восстановить кодировку (1)").click();
+    h.step();
+    assert_eq!(h.state().tab().text, "select 'Привет' as x;\n");
+    // (Counted anew once the text's been still.)
+    for _ in 0..100 {
+        h.step();
+        if h.query_by_label("Восстановить кодировку (1)").is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(h.query_by_label("Восстановить кодировку (1)").is_none());
+}
+
 #[test]
 fn toolbar_fits_its_width() {
     let (mut h, _g) = harness("toolbar-fit", "select 1;\n", false);
@@ -8679,7 +8728,7 @@ fn other_languages_draw() {
     crate::i18n::set_ru(true);
 }
 
-/// Text in the wrong encoding: counted for the More menu, read back in
+/// Text in the wrong encoding: counted for the toolbar, read back in
 /// both parts of a split package.
 #[test]
 fn encoding_read_back() {
@@ -8856,9 +8905,37 @@ fn lost_letters_back_from_the_database() {
     h.state_mut().open_source_next("ora", path, crate::db::ObjKind::Package, "zz_lost_ui".into());
     wait(&mut h, "the code", &|a| a.tab().origin.is_some());
     assert_eq!(h.state().lost_letters(), 2, "{:?}", h.state().tab());
+    // At hand on the toolbar too.
+    let was = h.ctx.content_rect().size();
+    h.set_size(egui::vec2(1900.0, 900.0));
+    // (Counted once the text's been still.)
+    for _ in 0..200 {
+        h.step();
+        if h.query_by_label("Проверить байты в базе (2)").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    shot(&mut h, "lost-bar");
+    assert!(h.query_by_label("Проверить байты в базе (2)").is_some(), "the button");
+    h.set_size(was);
+    h.step();
     // Locked: not touched.
     h.state_mut().check_bytes();
     h.state_mut().tab_mut().lock = Some(false);
+    // In the quick actions (Ctrl+.).
+    let here = h.state().tab().text.find('�').or(h.state().tab().text.find("пїЅ")).unwrap_or(0);
+    let here = h.state().tab().text[..here].chars().count();
+    focus_editor(&mut h, here);
+    key(&mut h, egui::Key::Period, egui::Modifiers::COMMAND);
+    h.step();
+    h.step();
+    shot(&mut h, "lost-quick");
+    let id = h.state().tab().id.clone();
+    let offered: Vec<String> = h.state().rt[&id].ed.quick.as_ref().map(|m| m.fixes.iter().map(|f| f.title.clone()).collect()).unwrap_or_default();
+    assert_eq!(offered, ["Проверить байты в базе (1)"]);
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    h.step();
     let before = h.state().tab().text.clone();
     h.state_mut().run(&ctx, true, false);
     h.step();
@@ -8875,7 +8952,36 @@ fn lost_letters_back_from_the_database() {
     key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
     h.step();
     let undone = h.state().tab().text.clone();
+    // Lost again by that: the quick action brings them back as well (by
+    // the key, then by a click).
+    let mut back = Vec::new();
+    for click in [false, true] {
+        for _ in 0..40 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        focus_editor(&mut h, 3);
+        key(&mut h, egui::Key::Period, egui::Modifiers::COMMAND);
+        h.step();
+        h.step();
+        if click {
+            // (The menu's, not the toolbar's above.)
+            h.query_all_by_label("Проверить байты в базе (1)").max_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
+        } else {
+            key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        }
+        for _ in 0..400 {
+            h.step();
+            if h.state().tab().text != before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        back.push(h.state().tab().text.clone());
+        h.state_mut().tab_mut().text = before.clone();
+    }
     run(&mut h, "drop package zz_lost_ui");
+    assert!(back.iter().all(|b| *b != before && !b.contains('�')), "{back:?}");
     assert!(all.contains("-- Заказы") && all.contains("'Привет, мир'"), "{all}");
     assert_eq!(undone, before, "Ctrl+Z");
 }

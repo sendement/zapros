@@ -346,6 +346,17 @@ pub struct PasswordAsk {
     pub then: Option<(String, Vec<Stmt>)>,
 }
 
+/// What's read in the wrong encoding and lost in the tab shown, as counted
+/// last (see `marks_seen`).
+#[derive(Default)]
+pub struct Marks {
+    tab: String,
+    counted: Option<egui::Id>,
+    /// A text not counted yet, since when.
+    seen: Option<(egui::Id, Instant)>,
+    n: (usize, usize),
+}
+
 /// A run that would write "�" into the database, asked about first.
 pub struct LostAsk {
     pub tab: String,
@@ -440,6 +451,7 @@ pub struct App {
     /// Runs waiting for their parameters' values (the first one asked).
     pub param_ask: Vec<crate::dialogs::ParamAsk>,
     pub lost_ask: Vec<LostAsk>,
+    marks: Marks,
     /// Parameters' values as last given (by ":name" / "&name", lower case).
     pub param_values: HashMap<String, (String, sql::params::As)>,
     /// The columns a `*` stands for (Ctrl+click on it), while shown.
@@ -607,6 +619,7 @@ impl App {
             star: None,
             param_ask: Vec::new(),
             lost_ask: Vec::new(),
+            marks: Marks::default(),
             key_capture: false,
             param_values: HashMap::new(),
             dirty: false,
@@ -2018,9 +2031,36 @@ impl App {
         sql::garble::lost_count(&tab.text) + tab.other.as_deref().map_or(0, sql::garble::lost_count)
     }
 
+    /// `garbled()` and `lost_letters()` for the toolbar, drawn each frame:
+    /// counted anew only once the text's been still for a moment.
+    pub fn marks_seen(&mut self) -> (usize, usize) {
+        let tab = self.tab();
+        let key = egui::Id::new((&tab.id, &tab.text, &tab.other, tab.is_notebook(), tab.origin.is_some(), tab.notebook.as_ref().map(|nb| nb.cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>())));
+        let same_tab = self.marks.tab == tab.id;
+        if self.marks.counted == Some(key) {
+            return self.marks.n;
+        }
+        if !same_tab {
+            self.marks = Marks { tab: tab.id.clone(), ..Default::default() };
+        } else if self.marks.seen.is_none_or(|(k, _)| k != key) {
+            self.marks.seen = Some((key, Instant::now()));
+        }
+        let still = std::time::Duration::from_millis(300);
+        if let Some(since) = self.marks.seen.map(|s| s.1.elapsed()).filter(|d| *d < still) {
+            self.ctx.request_repaint_after(still - since);
+            return self.marks.n;
+        }
+        self.marks.n = (self.garbled(), self.lost_letters());
+        self.marks.counted = Some(key);
+        self.marks.n
+    }
+
     /// Asks the database for the bytes of the tab's object.
     pub fn check_bytes(&mut self) {
         if self.refuse_locked() {
+            return;
+        }
+        if self.tab_held_elsewhere() {
             return;
         }
         let tab = self.tab();
@@ -2988,6 +3028,7 @@ impl eframe::App for App {
                 Action::Help { entry, at } => self.help = Some((entry, at)),
                 Action::Compare(text) => crate::diff_ui::open_with(self, text),
                 Action::Part(at) => self.go_place(true, at),
+                Action::CheckBytes => self.check_bytes(),
                 Action::Star { cols, range, editor, qualify, at } => {
                     let d = self.dialect_of(self.tab_conn(self.ws(), self.tab()).as_deref());
                     self.star = Some(crate::dialogs::StarWin { on: vec![true; cols.len()], cols, range, editor, qualify, at, d });

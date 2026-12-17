@@ -443,7 +443,7 @@ fn query_menu(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 Action::Cancel => app.cancel(),
                 Action::Commit => app.commit_current(true),
                 Action::Rollback => app.commit_current(false),
-                Action::Save | Action::Open { .. } | Action::Help { .. } | Action::Star { .. } | Action::Compare(_) | Action::Part(_) => {}
+                Action::Save | Action::Open { .. } | Action::Help { .. } | Action::Star { .. } | Action::Compare(_) | Action::Part(_) | Action::CheckBytes => {}
             }
         }
     };
@@ -1169,6 +1169,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         // Narrow: the buttons keep only their icons (names in the tips).
         // (The session's button takes its share, more with its name.)
         let room = ui.available_width() - if cur.as_ref().is_some_and(|c| !app.tab_seat(&tab, c).is_empty()) { 110.0 } else { 40.0 };
+        // (What's read in the wrong encoding or lost here: buttons of their own
+        // where there's anything, in the "⋯" menu when narrow.)
+        let (garbled, lost) = app.marks_seen();
+        let room = room - 56.0 * ((garbled > 0) as u8 + (lost > 0) as u8) as f32;
         // (And by what the names took last time, in this shape: the
         // transaction's buttons and the notebook's change it.)
         let shape = {
@@ -1177,7 +1181,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 let sid = app.current_seat().map(|s| s.1).unwrap_or_default();
                 app.live.get(c).and_then(|l| l.seats.get(&sid)).map_or(app.spec(c).is_none_or(|s| s.auto_commit), |s| s.auto)
             });
-            egui::Id::new(("toolbar-named", nb, tx, cur.is_some(), crate::i18n::is_ru()))
+            egui::Id::new(("toolbar-named", nb, tx, cur.is_some(), crate::i18n::is_ru(), garbled > 0, lost > 0))
         };
         let named_need: Option<f32> = ui.ctx().data(|d| d.get_temp(shape));
         let compact = room < 1300.0 || named_need.is_some_and(|n| ui.available_width() < n);
@@ -1196,7 +1200,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         let mut do_plan = false;
         let mut do_format = false;
         let mut do_fix_encoding = false;
-    let mut do_check_bytes = false;
+        let mut do_check_bytes = false;
         let mut do_copy = false;
         let mut do_finish: Option<(String, String, bool)> = None;
         let lbl = |icon: &str, name: &str| if compact { icon.to_string() } else { format!("{icon} {name}") };
@@ -1296,12 +1300,28 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         }
         let fmt_tip = if nb { t("Форматировать все SQL-блоки (Markdown не трогается)", "Format every SQL cell (Markdown stays)") } else { t("Форматировать", "Format") };
         let copy_tip = if nb { t("Скопировать весь блокнот как SQL", "Copy the whole notebook as SQL") } else { t("Скопировать скрипт (или выделенное)", "Copy the script (or what's picked)") };
+        let fix_name = t("Восстановить кодировку", "Fix the encoding");
+        let fix_enc_tip = t("Текст, прочитанный не в той кодировке («РџСЂРёРІРµС‚» вместо «Привет»), — обратно в буквы", "Text read in the wrong encoding (\"РџСЂРёРІРµС‚\" for \"Привет\") back into its letters");
+        let bytes_name = t("Проверить байты в базе", "Check the bytes in the database");
+        let bytes_tip = crate::sql::garble::bytes_tip();
         if !squeeze {
             if ui.add(tinted(lbl("✨", t("Формат", "Format")), VIOLET)).on_hover_text(tip(fmt_tip, &crate::keys::label(&app.settings.keys, crate::keys::Cmd::Format))).clicked() {
                 do_format = true;
             }
             if ui.add(tinted(lbl("🗐", t("Копировать", "Copy")), BLUE)).on_hover_text(copy_tip).clicked() {
                 do_copy = true;
+            }
+            let warm = Color32::from_rgb(230, 160, 40);
+            let counted = |ui: &mut egui::Ui, icon: &str, name: &str, n: usize, what: &str| {
+                let r = ui.add(tinted(if compact { format!("{icon} {n}") } else { format!("{icon} {name} ({n})") }, warm));
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{name} ({n})")));
+                r.on_hover_text(format!("{name}\n{what}")).clicked()
+            };
+            if garbled > 0 && counted(ui, "🔤", fix_name, garbled, fix_enc_tip) {
+                do_fix_encoding = true;
+            }
+            if lost > 0 && counted(ui, "🔎", bytes_name, lost, bytes_tip) {
+                do_check_bytes = true;
             }
         }
         let mut tx_menu: Option<(String, String, bool, bool)> = None;
@@ -1399,13 +1419,11 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                         do_copy = true;
                         ui.close();
                     }
-                    let garbled = app.garbled();
-                    if garbled > 0 && ui.button(format!("🔤 {} ({garbled})", t("Восстановить кодировку", "Fix the encoding"))).on_hover_text(t("Текст, прочитанный не в той кодировке («РџСЂРёРІРµС‚» вместо «Привет»), — обратно в буквы", "Text read in the wrong encoding (\"РџСЂРёРІРµС‚\" for \"Привет\") back into its letters")).clicked() {
+                    if garbled > 0 && ui.button(format!("🔤 {fix_name} ({garbled})")).on_hover_text(fix_enc_tip).clicked() {
                         do_fix_encoding = true;
                         ui.close();
                     }
-                    let lost = app.lost_letters();
-                    if lost > 0 && ui.button(format!("🔎 {} ({lost})", t("Проверить байты в базе", "Check the bytes in the database"))).on_hover_text(t("Вместо букв пришли «�», но в базе они могут быть целы: прочитать байты объекта и вернуть буквы", "\"�\" came for letters, but the database may have them whole: read the object's bytes and put the letters back")).clicked() {
+                    if lost > 0 && ui.button(format!("🔎 {bytes_name} ({lost})")).on_hover_text(bytes_tip).clicked() {
                         do_check_bytes = true;
                         ui.close();
                     }
@@ -1727,6 +1745,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         let dialect = app.dialect_of(conn.as_deref());
         let dark = ui.visuals().dark_mode;
         let crate::app::Hints { rels, routines, parts, keys, values, about } = app.hints_of(conn.as_deref());
+        let bytes = app.marks_seen().1 > 0;
         // Being typed in another window: shown as it goes, not changed here.
         let held = app.sync.held_elsewhere(&tab_id);
         if held && held_bar(ui) {
@@ -1744,7 +1763,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         let locked = tab.lock == Some(true);
         let issues = std::mem::take(&mut rt.issues);
         let server_err = rt.server_err.clone();
-        let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &issues, server_err: server_err.as_ref(), rels: &rels, lent: &[], routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about }, rows: 30, other: tab.other.as_deref(), read_only: held || locked, outer_wheel: false, under: None };
+        let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &issues, server_err: server_err.as_ref(), rels: &rels, lent: &[], routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about, bytes }, rows: 30, other: tab.other.as_deref(), read_only: held || locked, outer_wheel: false, under: None };
         // The code on a rounded ground, as a notebook cell's.
         let v = ui.visuals();
         let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.045 } else { 0.035 });

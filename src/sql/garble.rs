@@ -320,10 +320,15 @@ pub fn says(g: &Garble) -> String {
         Some(f) => {
             let short: String = if f.chars().count() > 60 { f.chars().take(60).chain(['…']).collect() } else { f.clone() };
             let how = t("{} прочитан как {}", "{} read as {}").replacen("{}", g.how.0, 1).replacen("{}", g.how.1, 1);
-            format!("{} ({how}): «{short}». {}", t("Текст в неверной кодировке", "Text in the wrong encoding"), t("Вернуть: быстрые действия (Ctrl+.) или «Ещё» → «Восстановить кодировку»", "To read it back: quick actions (Ctrl+.) or More → Fix the encoding"))
+            format!("{} ({how}): «{short}». {}", t("Текст в неверной кодировке", "Text in the wrong encoding"), t("Вернуть: быстрые действия (Ctrl+.)", "To read it back: quick actions (Ctrl+.)"))
         }
-        None => t("Буквы потеряны при смене кодировки (�). Объект Oracle: «Ещё» → «Проверить байты в базе», иначе нужен целый исходник", "Letters lost in an encoding change (�). An Oracle object: More → Check the bytes in the database, else a whole source is needed").to_string(),
+        None => t("Буквы потеряны при смене кодировки (�). Объект Oracle: быстрые действия (Ctrl+.) → «Проверить байты в базе», иначе нужен целый исходник", "Letters lost in an encoding change (�). An Oracle object: quick actions (Ctrl+.) → Check the bytes in the database, else a whole source is needed").to_string(),
     }
+}
+
+/// What looking at the object's bytes is for.
+pub fn bytes_tip() -> &'static str {
+    crate::i18n::t("Вместо букв пришли «�», но в базе они могут быть целы: прочитать байты объекта и вернуть буквы", "\"�\" came for letters, but the database may have them whole: read the object's bytes and put the letters back")
 }
 
 /// The text with every stretch that can be read back read back.

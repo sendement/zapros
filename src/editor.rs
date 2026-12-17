@@ -45,6 +45,9 @@ pub enum Action {
     /// Ctrl+click on a package's function (or its menu): its place in the
     /// other part.
     Part(Range<usize>),
+    /// Look at the bytes the tab's object has in the database (letters lost
+    /// on the way here may be whole there).
+    CheckBytes,
 }
 
 /// Text put in place of `range` in an editor's text on its next frame
@@ -457,20 +460,33 @@ fn resize_pick(g: &mut Grown, text: &str, (p, s): (usize, usize), larger: bool, 
     Some(g.now)
 }
 
+/// The quick actions at `sel`, looking at the bytes the object has in the
+/// database among them.
+fn fixes_at(text: &str, sel: Range<usize>, cx: &Ctx) -> Vec<crate::sql::quick::Fix> {
+    let mut all: Vec<_> = if cx.db.bytes { vec![crate::sql::quick::bytes(text, &sel)] } else { Vec::new() };
+    all.extend(crate::sql::quick::fixes(text, sel, cx.dialect, cx.rels, cx.lent, cx.db.keys, cx.settings.blank_line_splits));
+    all
+}
+
 fn open_quick(st: &mut EditorState, text: &str, a: usize, b: usize, cx: &Ctx) {
-    let fixes = crate::sql::quick::fixes(text, a..b, cx.dialect, cx.rels, cx.lent, cx.db.keys, cx.settings.blank_line_splits);
+    let fixes = fixes_at(text, a..b, cx);
     st.popup = None;
     st.sig = None;
     st.quick = Some(QuickMenu { fixes, sel: 0, of: text_hash(text), at: b });
 }
 
 /// A quick action done, undone in one step.
-fn do_fix(ctx: &egui::Context, id: egui::Id, text: &mut String, fix: &crate::sql::quick::Fix) {
+fn do_fix(ctx: &egui::Context, id: egui::Id, text: &mut String, fix: &crate::sql::quick::Fix, out: &mut Out) {
+    if fix.edits.is_empty() {
+        out.actions.push(Action::CheckBytes);
+        return;
+    }
     undo_point(ctx, id, text, None);
     let (new, at) = fix.apply(text);
     *text = new;
     set_cursor(ctx, id, text, at.end, at.start);
     undo_point(ctx, id, text, Some((at.start, at.end)));
+    out.changed = true;
 }
 
 fn start_rename(st: &mut EditorState, text: &str, at: usize, cx: &Ctx) -> bool {
@@ -1289,7 +1305,7 @@ fn quick_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &mut String,
         let wait = std::time::Duration::from_millis(400);
         if l.2.is_none() {
             if l.1.elapsed() >= wait {
-                l.2 = Some(crate::sql::quick::fixes(text, p.min(s)..p.max(s), cx.dialect, cx.rels, cx.lent, cx.db.keys, cx.settings.blank_line_splits).iter().any(|f| f.lit));
+                l.2 = Some(fixes_at(text, p.min(s)..p.max(s), cx).iter().any(|f| f.lit));
             } else {
                 ctx.request_repaint_after(wait - l.1.elapsed());
             }
@@ -1343,7 +1359,10 @@ fn quick_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &mut String,
                 }
             }
             // What it puts in.
-            if let Some(f) = m.fixes.get(m.sel) {
+            if m.fixes.get(m.sel).is_some_and(|f| f.edits.is_empty()) {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(crate::sql::garble::bytes_tip()).weak());
+            } else if let Some(f) = m.fixes.get(m.sel) {
                 ui.add_space(4.0);
                 let longest = f.edits.iter().map(|e| e.1.trim_matches('\n')).max_by_key(|s| s.len()).unwrap_or("");
                 let mut lines: Vec<String> = longest.lines().take(8).map(|l| if l.chars().count() > 70 { l.chars().take(69).chain(['…']).collect() } else { l.to_string() }).collect();
@@ -1356,8 +1375,7 @@ fn quick_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &mut String,
         });
     });
     if let Some(f) = done.and_then(|k| st.quick.take().and_then(|m| m.fixes.into_iter().nth(k))) {
-        do_fix(ctx, id, text, &f);
-        out.changed = true;
+        do_fix(ctx, id, text, &f, out);
         ctx.memory_mut(|m| m.request_focus(id));
     } else if ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() {
         st.quick = None;
@@ -2769,8 +2787,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             set_cursor(&ctx, id, text, x, y);
         }
         if let Some(f) = fix {
-            do_fix(&ctx, id, text, &f);
-            out.changed = true;
+            do_fix(&ctx, id, text, &f, &mut out);
         }
         // To the AI's chat: the pick (none: the panel opened, or closed).
         match to_ai {

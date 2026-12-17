@@ -14,7 +14,8 @@ use crate::i18n::t;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fix {
     pub title: String,
-    /// Replacements in the text, apart from each other.
+    /// Replacements in the text, apart from each other. (None: the bytes
+    /// the object has in the database are looked at instead.)
     pub edits: Vec<(Range<usize>, String)>,
     /// Picked once it's done: this word of the edit put in (its number,
     /// the range in it).
@@ -265,6 +266,18 @@ pub fn fixes(src: &str, sel: Range<usize>, d: Dialect, rels: &[Relation], lent: 
     let mut out = encoding(src, &sel);
     out.extend(query_fixes(src, sel, d, rels, lent, keys, blank_lines));
     out
+}
+
+/// Letters lost ("�"): the object's bytes in the database looked at.
+pub fn bytes(src: &str, sel: &Range<usize>) -> Fix {
+    let lost: Vec<_> = super::garble::find(src).into_iter().filter(|g| g.fixed.is_none()).collect();
+    let here = lost.iter().any(|g| g.range.start <= sel.end && sel.start <= g.range.end);
+    // (In the other part of a package maybe: offered all the same.)
+    let title = match lost.len() {
+        0 => t("Проверить байты в базе", "Check the bytes in the database").to_string(),
+        n => format!("{} ({n})", t("Проверить байты в базе", "Check the bytes in the database")),
+    };
+    Fix { title, edits: Vec::new(), pick: None, lit: here }
 }
 
 /// Text read in the wrong encoding: the stretch at the caret read back,

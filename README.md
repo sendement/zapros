@@ -44,11 +44,11 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   compiled by a client with the wrong NLS_LANG), "ÐŸÑ€Ð¸Ð²ÐµÑ‚" (UTF-8 as
   Latin-1), "Ïðèâåò" (Windows-1251 as Latin-1), CP866, garbled twice: the
   checker underlines it, quick actions (Ctrl+.) read back the stretch at
-  the caret or the whole text, More → Fix the encoding does every part of
+  the caret or the whole text, the toolbar's button does every part of
   the tab. Letters already lost ("�", also shown as "пїЅ") are pointed at,
   and a run that would write them into the database asks first. Oracle may
-  still keep the letters of a package that comes with "�": More → Check the
-  bytes in the database puts them back.
+  still keep the letters of a package that comes with "�": Check the bytes
+  in the database (the toolbar, Ctrl+.) puts them back.
 - **13 languages** (Settings → General → Language, or the system's):
   Russian, English, Ukrainian, German, Spanish, French, Polish, Kazakh,
   Uzbek (in the new Latin alphabet: ó, ǵ, ş, ç), Hindi, Chinese, Japanese

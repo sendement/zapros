@@ -155,9 +155,12 @@ pub struct Db<'a> {
     pub keys: &'a [crate::db::Constraint],
     pub values: &'a Values,
     pub about: &'a Abouts,
+    /// Letters are lost in the tab's object, and its bytes in the database
+    /// can be looked at.
+    pub bytes: bool,
 }
 
-pub static NO_DB: Db<'static> = Db { parts: &NO_PARTS, keys: &[], values: &NO_VALUES, about: &NO_ABOUTS };
+pub static NO_DB: Db<'static> = Db { parts: &NO_PARTS, keys: &[], values: &NO_VALUES, about: &NO_ABOUTS, bytes: false };
 
 /// Column types whose values aren't worth hinting (big, binary, dates
 /// written many ways).
