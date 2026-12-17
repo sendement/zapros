@@ -38,6 +38,7 @@ pub fn all(app: &mut App, ctx: &egui::Context) {
     password(app, ctx);
     crate::pw::window(app, ctx);
     confirm(app, ctx);
+    lost_ask(app, ctx);
     tx_ask(app, ctx);
     crate::edit_ui::ask(app, ctx);
     quit_ask(app, ctx);
@@ -649,6 +650,54 @@ fn confirm(app: &mut App, ctx: &egui::Context) {
         }
         Some(false) => {}
         None => app.confirm = Some(c),
+    }
+}
+
+/// "�" about to be written into the database in place of letters.
+fn lost_ask(app: &mut App, ctx: &egui::Context) {
+    use crate::app::LostRun;
+    if app.lost_ask.is_empty() {
+        return;
+    }
+    let ask = app.lost_ask.remove(0);
+    let bytes = app.tab().id == ask.tab && app.lost_letters() > 0;
+    enum Do {
+        Run,
+        Bytes,
+        Cancel,
+    }
+    let mut done = None;
+    egui::Modal::new(egui::Id::new("lost-ask")).show(ctx, |ui| {
+        ui.set_width(520.0);
+        ui.heading(t("Вместо букв — «�»", "\"�\" in place of letters"));
+        egui::Frame::NONE.fill(ui.visuals().code_bg_color).corner_radius(4).inner_margin(6).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for l in ask.lines.iter().take(5) {
+                ui.add(egui::Label::new(RichText::new(l).monospace().small()).truncate());
+            }
+        });
+        ui.label(t("Текст испорчен сменой кодировки и в таком виде запишется в базу. Целый текст, если он там ещё есть, пропадёт.", "The text was spoilt by an encoding change and will be written into the database like this. The whole text, if it's still there, will be gone."));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if bytes && ui.button(RichText::new(t("Проверить байты в базе", "Check the bytes in the database")).strong()).clicked() {
+                done = Some(Do::Bytes);
+            }
+            if ui.button(t("Всё равно выполнить", "Run anyway")).clicked() {
+                done = Some(Do::Run);
+            }
+            if ui.button(t("Отмена", "Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                done = Some(Do::Cancel);
+            }
+        });
+    });
+    match done {
+        Some(Do::Run) => match ask.what {
+            LostRun::Stmts(stmts) => app.dispatch_seen(ctx, ask.tab, stmts, &ask.conn),
+            LostRun::Script(prog, scope, also) => app.dispatch_script_seen(ctx, ask.tab, *prog, scope, also, &ask.conn),
+        },
+        Some(Do::Bytes) => app.check_bytes(),
+        Some(Do::Cancel) => {}
+        None => app.lost_ask.insert(0, ask),
     }
 }
 

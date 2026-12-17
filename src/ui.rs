@@ -1196,6 +1196,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         let mut do_plan = false;
         let mut do_format = false;
         let mut do_fix_encoding = false;
+    let mut do_check_bytes = false;
         let mut do_copy = false;
         let mut do_finish: Option<(String, String, bool)> = None;
         let lbl = |icon: &str, name: &str| if compact { icon.to_string() } else { format!("{icon} {name}") };
@@ -1403,6 +1404,11 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                         do_fix_encoding = true;
                         ui.close();
                     }
+                    let lost = app.lost_letters();
+                    if lost > 0 && ui.button(format!("🔎 {} ({lost})", t("Проверить байты в базе", "Check the bytes in the database"))).on_hover_text(t("Вместо букв пришли «�», но в базе они могут быть целы: прочитать байты объекта и вернуть буквы", "\"�\" came for letters, but the database may have them whole: read the object's bytes and put the letters back")).clicked() {
+                        do_check_bytes = true;
+                        ui.close();
+                    }
                     if let Some((c, sid, idle, pending)) = &tx_menu {
                         ui.separator();
                         let commit = if *pending { format!("✔ {} ●", t("Зафиксировать", "Commit")) } else { format!("✔ {}", t("Зафиксировать", "Commit")) };
@@ -1448,6 +1454,9 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         }
         if do_fix_encoding {
             app.fix_encoding();
+        }
+        if do_check_bytes {
+            app.check_bytes();
         }
         if do_copy {
             let tab = app.tab().clone();

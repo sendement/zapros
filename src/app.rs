@@ -346,6 +346,21 @@ pub struct PasswordAsk {
     pub then: Option<(String, Vec<Stmt>)>,
 }
 
+/// A run that would write "�" into the database, asked about first.
+pub struct LostAsk {
+    pub tab: String,
+    pub conn: String,
+    /// Lines that have them.
+    pub lines: Vec<String>,
+    pub what: LostRun,
+}
+
+pub enum LostRun {
+    Stmts(Vec<Stmt>),
+    /// The script, whose variables it shares, the names given elsewhere.
+    Script(Box<crate::script::Program>, Option<String>, Vec<String>),
+}
+
 pub struct Confirm {
     pub text: String,
     pub tab: String,
@@ -424,6 +439,7 @@ pub struct App {
     pub key_capture: bool,
     /// Runs waiting for their parameters' values (the first one asked).
     pub param_ask: Vec<crate::dialogs::ParamAsk>,
+    pub lost_ask: Vec<LostAsk>,
     /// Parameters' values as last given (by ":name" / "&name", lower case).
     pub param_values: HashMap<String, (String, sql::params::As)>,
     /// The columns a `*` stands for (Ctrl+click on it), while shown.
@@ -590,6 +606,7 @@ impl App {
             import: None,
             star: None,
             param_ask: Vec::new(),
+            lost_ask: Vec::new(),
             key_capture: false,
             param_values: HashMap::new(),
             dirty: false,
@@ -1707,6 +1724,17 @@ impl App {
     /// to are asked for first. `scope`: whose variables it shares (a
     /// notebook's cells).
     pub fn dispatch_script(&mut self, ctx: &egui::Context, key: String, prog: crate::script::Program, scope: Option<String>, also: Vec<String>, conn: &str) {
+        let mut prog = prog;
+        let lines: Vec<String> = prog.sql_mut().into_iter().filter_map(|s| sql::garble::writes_lost(&s.sql)).collect();
+        if !lines.is_empty() {
+            self.lost_ask.push(LostAsk { tab: key, conn: conn.to_string(), lines, what: LostRun::Script(Box::new(prog), scope, also) });
+            return;
+        }
+        self.dispatch_script_seen(ctx, key, prog, scope, also, conn);
+    }
+
+    /// As `dispatch_script`, "�" in it agreed to.
+    pub fn dispatch_script_seen(&mut self, ctx: &egui::Context, key: String, prog: crate::script::Program, scope: Option<String>, also: Vec<String>, conn: &str) {
         let d = self.dialect_of(Some(conn));
         let mut given = prog.names();
         given.extend(also);
@@ -1752,6 +1780,16 @@ impl App {
     /// Runs statements; with `:name` / `&name` in them, asks for their
     /// values first.
     pub fn dispatch(&mut self, ctx: &egui::Context, tab_id: String, stmts: Vec<Stmt>, conn: &str) {
+        let lines: Vec<String> = stmts.iter().filter_map(|s| sql::garble::writes_lost(&s.sql)).collect();
+        if !lines.is_empty() {
+            self.lost_ask.push(LostAsk { tab: tab_id, conn: conn.to_string(), lines, what: LostRun::Stmts(stmts) });
+            return;
+        }
+        self.dispatch_seen(ctx, tab_id, stmts, conn);
+    }
+
+    /// As `dispatch`, "�" in it agreed to.
+    pub fn dispatch_seen(&mut self, ctx: &egui::Context, tab_id: String, stmts: Vec<Stmt>, conn: &str) {
         let d = self.dialect_of(Some(conn));
         let params = sql::params::names(stmts.iter().map(|s| s.sql.as_str()), d);
         if !params.is_empty() {
@@ -1968,6 +2006,79 @@ impl App {
         }
     }
 
+    /// Stretches of letters lost ("�") in the tab, where the bytes its object
+    /// has in the database can be looked at (Oracle's PL/SQL).
+    pub fn lost_letters(&self) -> usize {
+        use crate::db::ObjKind::*;
+        let tab = self.tab();
+        let Some(o) = tab.origin.as_ref().filter(|o| matches!(o.kind, Function | Procedure | Package | Type | Trigger)) else { return 0 };
+        if tab.is_notebook() || self.dialect_of(Some(&o.conn)) != Dialect::Oracle {
+            return 0;
+        }
+        sql::garble::lost_count(&tab.text) + tab.other.as_deref().map_or(0, sql::garble::lost_count)
+    }
+
+    /// Asks the database for the bytes of the tab's object.
+    pub fn check_bytes(&mut self) {
+        if self.refuse_locked() {
+            return;
+        }
+        let tab = self.tab();
+        let (id, Some(o)) = (tab.id.clone(), tab.origin.clone()) else { return };
+        let ctx = self.ctx.clone();
+        if self.ensure_live(&ctx, &o.conn, None)
+            && let Some(l) = self.live.get(&o.conn)
+        {
+            l.meta.send(crate::db::Req::Bytes { tab: id, path: o.path });
+        }
+    }
+
+    /// The bytes came: letters whole there put in place of "�" here.
+    fn bytes_came(&mut self, id: &str, text: Result<[String; 2], String>) {
+        let whole = match text {
+            Ok(w) => w,
+            Err(e) => {
+                self.toast(format!("{}: {e}", t("Не удалось прочитать байты", "Couldn't read the bytes")));
+                return;
+            }
+        };
+        let Some(tab) = self.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).find(|x| x.id == id) else { return };
+        if tab.lock == Some(true) {
+            return;
+        }
+        let mut n = 0;
+        let mut left = 0;
+        let ctx = self.ctx.clone();
+        let mut fix = |s: &mut String, whole: &str, body: bool| {
+            let (f, k) = sql::garble::fill(s, whole);
+            if k > 0 {
+                editor::replacing(&ctx, id, body, s);
+                *s = f;
+                n += k;
+            }
+            left += sql::garble::lost_count(s);
+        };
+        match tab.other.as_mut() {
+            Some(o) => {
+                let body = tab.on_body;
+                fix(&mut tab.text, &whole[body as usize], body);
+                fix(o, &whole[!body as usize], !body);
+            }
+            None => fix(&mut tab.text, &whole.concat(), tab.on_body),
+        }
+        if n > 0 {
+            tab.modified = tab.path.is_some();
+            self.touch();
+        }
+        let there = whole.iter().any(|w| sql::garble::lost(w));
+        let rest = if there { t("Буквы потеряны и в базе: нужен целый исходник", "The letters are lost in the database too: a whole source is needed") } else { t("Эти строки в базе не нашлись: сверьте текст с базой", "These lines weren't found in the database: compare the text with it") };
+        self.toast(match (n, left) {
+            (0, _) => rest.to_string(),
+            (_, 0) => format!("{}: {n}. {}", t("Восстановлено мест", "Places read back"), t("Выполните скрипт, чтобы исправить объект в базе", "Run the script to mend the object in the database")),
+            _ => format!("{}: {n}, {}: {left}. {rest}", t("Восстановлено мест", "Places read back"), t("осталось потерянных", "still lost")),
+        });
+    }
+
     /// Reads back all the tab's text in the wrong encoding.
     pub fn fix_encoding(&mut self) {
         if self.refuse_locked() {
@@ -1978,20 +2089,26 @@ impl App {
             return;
         }
         let mut n = 0;
+        let ctx = self.ctx.clone();
         let tab = self.tab_mut();
-        let mut fix = |s: &mut String| {
+        let (id, body) = (tab.id.clone(), tab.on_body);
+        // (`part`: whose undo takes it back; a cell's isn't kept.)
+        let mut fix = |s: &mut String, part: Option<bool>| {
             let (f, k) = sql::garble::fix_all(s);
             if k > 0 {
+                if let Some(b) = part {
+                    editor::replacing(&ctx, &id, b, s);
+                }
                 *s = f;
                 n += k;
             }
         };
         match tab.notebook.as_mut().filter(|nb| nb.on) {
-            Some(nb) => nb.cells.iter_mut().for_each(|c| fix(&mut c.text)),
+            Some(nb) => nb.cells.iter_mut().for_each(|c| fix(&mut c.text, None)),
             None => {
-                fix(&mut tab.text);
+                fix(&mut tab.text, Some(body));
                 if let Some(o) = tab.other.as_mut() {
-                    fix(o);
+                    fix(o, Some(!body));
                 }
             }
         }
@@ -2474,6 +2591,7 @@ impl App {
                         }
                     }
                 }
+                What::Bytes { tab, text } => self.bytes_came(&tab, text),
                 What::Checked { tab, path, stamp, text } => crate::drift::checked(self, ctx, &tab, &path, stamp, text),
                 What::Source { path, kind, open_as, into: None, text } => match text {
                     Ok(s) => {

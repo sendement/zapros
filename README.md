@@ -45,8 +45,10 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   Latin-1), "Ïðèâåò" (Windows-1251 as Latin-1), CP866, garbled twice: the
   checker underlines it, quick actions (Ctrl+.) read back the stretch at
   the caret or the whole text, More → Fix the encoding does every part of
-  the tab. Letters already lost (�) are pointed at: those only come back
-  from the source.
+  the tab. Letters already lost ("�", also shown as "пїЅ") are pointed at,
+  and a run that would write them into the database asks first. Oracle may
+  still keep the letters of a package that comes with "�": More → Check the
+  bytes in the database puts them back.
 - **13 languages** (Settings → General → Language, or the system's):
   Russian, English, Ukrainian, German, Spanish, French, Polish, Kazakh,
   Uzbek (in the new Latin alphabet: ó, ǵ, ş, ç), Hindi, Chinese, Japanese

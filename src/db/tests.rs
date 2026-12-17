@@ -1070,10 +1070,14 @@ fn stop_is_for_one_run() {
     // Ended by force: what waited goes on in the new one (bar what was stopped).
     w.send(Req::Run { run: 4, stmts: stmt(slow), limit: 500, go_on: false });
     wait_for(&rx, |w| matches!(w, What::Started { run: 4, .. }).then_some(()));
-    w.send(Req::Run { run: 5, stmts: stmt("select 5"), limit: 500, go_on: false });
     w.send(Req::Run { run: 6, stmts: stmt("select 6"), limit: 500, go_on: false });
+    w.send(Req::Run { run: 5, stmts: stmt("select 5"), limit: 500, go_on: false });
     assert!(!w.cancel_run(5));
+    // (Well into its statement, so that it does stop.)
+    std::thread::sleep(Duration::from_millis(300));
     w.abandon();
+    // (The old one, let go by then, must leave the queue alone.)
+    std::thread::sleep(Duration::from_millis(300));
     let fresh = Worker::spawn(sp, String::new(), tx, egui::Context::default());
     fresh.take_over(&w);
     let six = wait_for(&rx, |w| match w {
@@ -2027,4 +2031,33 @@ fn bytes_written_on_real_servers() {
         s.run_limit("drop table zap_bytes", 0, &mut |_| {}).unwrap();
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A procedure compiled from a Windows-1251 file by a client set to UTF-8:
+/// its source comes with "�", its bytes have the letters.
+#[cfg(feature = "oracle")]
+#[test]
+fn oracle_letters_by_the_bytes() {
+    use crate::sql::garble;
+    let Some((sp, pw)) = spec("ZAPROS_TEST_ORA", Kind::Oracle) else { return };
+    let mut s = open(&sp, &pw).unwrap();
+    let long = "Длинный комментарий ".repeat(100);
+    let code = format!("create or replace package body zz_lost is\n  -- Расчёт суммы заказа\n  procedure p is\n    v varchar2(100) := 'Привет, мир №5';\n  begin\n    null; -- Итог\n    -- {long}.\n  end;\nend;");
+    let hex: Vec<String> = encoding_rs::WINDOWS_1251.encode(&code).0.iter().map(|b| format!("{b:02x}")).collect();
+    s.run_limit("create or replace package zz_lost is procedure p; end;", 10, &mut |_| {}).unwrap();
+    let made = s.run_limit(&format!("begin execute immediate utl_raw.cast_to_varchar2(hextoraw('{}')); end;", hex.concat()), 10, &mut |_| {});
+    let path: Vec<String> = [sp.user.to_uppercase(), "packages".into(), "ZZ_LOST".into()].into();
+    let (shown, whole) = (s.source(&path, ObjKind::Package), s.source_bytes(&path));
+    s.run_limit("drop package zz_lost", 10, &mut |_| {}).unwrap();
+    made.unwrap();
+    let (shown, whole) = (shown.unwrap(), whole.unwrap());
+    assert!(garble::lost(&shown) && !shown.contains("Привет"), "{shown}");
+    assert!(whole[0].contains("procedure p;") && whole[1].contains(&long), "{whole:?}");
+    assert!(shown.contains("';\n  begin") && shown.lines().count() == 3 + code.lines().count(), "the code by them whole: {shown}");
+    let (fixed, n) = garble::fill(&shown, &whole.concat());
+    assert!(n >= 5 && !garble::lost(&fixed), "{n}: {fixed}");
+    for l in code.lines().skip(1) {
+        assert!(fixed.contains(l), "{l}\n{fixed}");
+    }
+    assert!(s.source_bytes(&[sp.user.to_uppercase(), "packages".into(), "ZZ_NONE".into()]).is_err());
 }

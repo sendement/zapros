@@ -8707,6 +8707,10 @@ fn encoding_read_back() {
     assert_eq!(tab.text, "select 'Привет' as x from dual;\n-- комментарий\n");
     assert_eq!(tab.other.as_deref(), Some("-- Привет, мир\n"));
     assert_eq!(h.state().garbled(), 0);
+    focus_editor(&mut h, 3);
+    key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+    h.step();
+    assert_eq!(h.state().garbled(), 2, "undone in one step: {}", h.state().tab().text);
 }
 
 /// A hint with a long name or detail is cut to the list's width (it
@@ -8773,4 +8777,105 @@ fn long_hints_keep_the_list_narrow() {
     }
     let row = h.get_by_label_contains("c01_").rect();
     assert!(list.top() <= row.top() && row.bottom() <= list.bottom(), "row 1 in sight: {row:?} in {list:?}");
+}
+
+/// "�" isn't written into a database unasked, however it's shown; a query
+/// with it just runs.
+#[test]
+fn lost_letters_asked_before_a_run() {
+    let (mut h, _g) = harness("lost-run", "create view zz_v as select 'пїЅпїЅпїЅ' as x;", false);
+    settle(&mut h);
+    let ctx = h.ctx.clone();
+    let there = |h: &Harness<'static, App>| {
+        let db = h.state().spec("lite").unwrap().database.clone();
+        rusqlite::Connection::open(db).unwrap().query_row("select count(*) from sqlite_master where name = 'zz_v'", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    h.state_mut().run(&ctx, true, false);
+    h.step();
+    h.step();
+    assert_eq!(h.state().lost_ask.len(), 1);
+    shot(&mut h, "lost-ask");
+    assert!(h.query_by_label("Проверить байты в базе").is_none(), "not an Oracle object");
+    h.get_by_label("Отмена").click();
+    h.step();
+    h.step();
+    assert!(h.state().lost_ask.is_empty());
+    assert_eq!(there(&h), 0, "cancelled");
+    h.state_mut().run(&ctx, true, false);
+    h.step();
+    h.step();
+    h.get_by_label("Всё равно выполнить").click();
+    settle(&mut h);
+    assert!(h.state().lost_ask.is_empty());
+    h.state_mut().tab_mut().text = "select '\u{FFFD}' as x;".into();
+    settle(&mut h);
+    h.state_mut().run(&ctx, true, false);
+    settle(&mut h);
+    assert!(h.state().lost_ask.is_empty(), "a query: not asked");
+    let id = h.state().tab().id.clone();
+    assert_eq!(h.state().rt[&id].results.len(), 1);
+}
+
+/// A package opened from Oracle with "�" for letters its bytes have: asked
+/// about before a run, the letters put back from there in both parts.
+#[cfg(feature = "oracle")]
+#[test]
+fn lost_letters_back_from_the_database() {
+    let Ok(v) = std::env::var("ZAPROS_TEST_ORA") else { return };
+    let p: Vec<String> = v.split(':').map(String::from).collect();
+    let hex = |s: &str| encoding_rs::WINDOWS_1251.encode(s).0.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let (mut h, _g) = harness("lost-ora", "", false);
+    settle(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().conns.list.push(Spec { id: "ora".into(), name: "ora".into(), kind: Kind::Oracle, host: p[0].clone(), port: p[1].parse().unwrap(), database: p[2].clone(), user: p[3].clone(), save_password: true, ..Default::default() });
+    crate::secrets::set("ora", &p[4]).unwrap();
+    let user = p[3].to_uppercase();
+    let make = format!(
+        "begin execute immediate utl_raw.cast_to_varchar2(hextoraw('{}')); execute immediate utl_raw.cast_to_varchar2(hextoraw('{}')); end;",
+        hex("create or replace package zz_lost_ui is\n  -- Заказы\n  procedure p;\nend;"),
+        hex("create or replace package body zz_lost_ui is\n  procedure p is\n  begin\n    dbms_output.put_line('Привет, мир');\n  end;\nend;")
+    );
+    let wait = |h: &mut Harness<'static, App>, what: &str, f: &dyn Fn(&App) -> bool| {
+        for _ in 0..2000 {
+            std::thread::sleep(Duration::from_millis(5));
+            h.step();
+            if f(h.state()) {
+                return;
+            }
+        }
+        panic!("{what}: never");
+    };
+    let run = |h: &mut Harness<'static, App>, sql: &str| {
+        h.state_mut().new_tab(Some("run".into()), sql.into(), Some("ora".into()));
+        let id = h.state().tab().id.clone();
+        h.state_mut().dispatch(&ctx, id.clone(), vec![crate::db::Stmt { sql: sql.into(), at: 0 }], "ora");
+        wait(h, sql, &|a| a.rt.get(&id).is_some_and(|r| r.run.is_none() && !r.log.is_empty()));
+    };
+    run(&mut h, &make);
+    let path = vec![user, "packages".to_string(), "ZZ_LOST_UI".to_string()];
+    h.state_mut().open_source_next("ora", path, crate::db::ObjKind::Package, "zz_lost_ui".into());
+    wait(&mut h, "the code", &|a| a.tab().origin.is_some());
+    assert_eq!(h.state().lost_letters(), 2, "{:?}", h.state().tab());
+    // Locked: not touched.
+    h.state_mut().check_bytes();
+    h.state_mut().tab_mut().lock = Some(false);
+    let before = h.state().tab().text.clone();
+    h.state_mut().run(&ctx, true, false);
+    h.step();
+    h.step();
+    assert_eq!(h.state().lost_ask.len(), 1);
+    shot(&mut h, "lost-ask-ora");
+    h.get_by_label("Проверить байты в базе").click();
+    wait(&mut h, "the letters", &|a| a.lost_letters() == 0);
+    let tab = h.state().tab().clone();
+    let all = tab.text.clone() + tab.other.as_deref().unwrap_or_default();
+    shot(&mut h, "lost-back");
+    // Undone as any edit.
+    focus_editor(&mut h, 3);
+    key(&mut h, egui::Key::Z, egui::Modifiers::COMMAND);
+    h.step();
+    let undone = h.state().tab().text.clone();
+    run(&mut h, "drop package zz_lost_ui");
+    assert!(all.contains("-- Заказы") && all.contains("'Привет, мир'"), "{all}");
+    assert_eq!(undone, before, "Ctrl+Z");
 }

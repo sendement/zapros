@@ -449,6 +449,12 @@ pub trait Session: Send {
     fn children(&mut self, path: &[String]) -> Res<Vec<Obj>>;
     /// An object's source (CREATE …).
     fn source(&mut self, path: &[String], kind: ObjKind) -> Res<String>;
+
+    /// A PL/SQL object's source read from the bytes kept, each line in the
+    /// encoding it's really in: the specification (or all), the body.
+    fn source_bytes(&mut self, _path: &[String]) -> Res<[String; 2]> {
+        Err(Failure::new("Oracle only"))
+    }
     /// The source looked at again in the background: not waiting long for
     /// another session's lock.
     fn source_quick(&mut self, path: &[String], kind: ObjKind) -> Res<String> {
@@ -700,6 +706,9 @@ pub enum Req {
     /// Has a tab's object changed? (`stamp`: as last seen; `open`: worth
     /// connecting for.)
     Check { tab: String, path: Vec<String>, kind: ObjKind, stamp: Option<String>, open: bool },
+    /// A tab's object by the bytes the database keeps (letters lost on the
+    /// way here may be whole there).
+    Bytes { tab: String, path: Vec<String> },
     /// For a designer (`key`: whose).
     Describe { key: String, path: Vec<String>, kind: ObjKind },
     /// Where a name in the code leads (Ctrl+click).
@@ -789,6 +798,8 @@ pub enum What {
     /// A tab's object looked at again: its stamp, its source (None: the
     /// stamp's the same).
     Checked { tab: String, path: Vec<String>, stamp: Option<String>, text: Option<Result<String, String>> },
+    /// The specification (or all there is), the body.
+    Bytes { tab: String, text: Result<[String; 2], String> },
     Described { key: String, def: Result<crate::design::ObjDef, String> },
     Located { name: String, found: Result<Option<(Vec<String>, ObjKind)>, String> },
     Searched { q: String, code: bool, found: Result<Vec<Found>, String> },
@@ -1209,6 +1220,11 @@ fn work(spec: Spec, password: Arc<crate::pw::Pass>, rx: Receiver<Req>, events: S
     // A request that came while a cursor was open: next.
     let mut stash: Option<Req> = None;
     loop {
+        // (Given up on: what waits is for the one in its place, not to be
+        // taken off the queue and lost.)
+        if gone.load(Ordering::Relaxed) {
+            break;
+        }
         let Some(req) = stash.take().or_else(|| rx.recv().ok()) else { break };
         if gone.load(Ordering::Relaxed) {
             break;
@@ -1455,6 +1471,13 @@ fn work(spec: Spec, password: Arc<crate::pw::Pass>, rx: Receiver<Req>, events: S
             Req::Source { path, kind, open_as, into } => {
                 let text = if ensure(&mut session) { session.as_mut().unwrap().source(&path, kind) } else { Err(Failure::new("no connection")) };
                 tell(What::Source { path, kind, open_as, into, text: text.map_err(|f| f.message) });
+            }
+            Req::Bytes { tab, path } => {
+                let text = if ensure(&mut session) { session.as_mut().unwrap().source_bytes(&path) } else { Err(Failure::new("no connection")) };
+                if text.as_ref().is_err_and(|f| f.lost) {
+                    session = None;
+                }
+                tell(What::Bytes { tab, text: text.map_err(|f| f.message) });
             }
             Req::Check { tab, path, kind, stamp, open } => {
                 // (In the background: a connection isn't made for it.)

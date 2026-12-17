@@ -449,6 +449,15 @@ impl Session for Ora {
                 Err(_) => return Err(e),
             },
         };
+        // Letters lost: the source kept isn't in the database's encoding.
+        // Put through a CLOB, "�" took quotes, spaces and line ends by it
+        // too; ALL_SOURCE gives the code whole.
+        if crate::sql::garble::lost(&text)
+            && matches!(kind, ObjKind::Function | ObjKind::Procedure | ObjKind::Package | ObjKind::Trigger | ObjKind::Type)
+            && let Ok(Some(t)) = self.source_by_hand(schema, name, kind)
+        {
+            text = t;
+        }
         // Two PL/SQL units (a spec and its body): a "/" between them, for
         // running them as a script; none at the end (the last one runs to
         // the text's end).
@@ -459,6 +468,37 @@ impl Session for Ora {
             }
         }
         Ok(strip_slash(&text) + "\n")
+    }
+
+    fn source_bytes(&mut self, path: &[String]) -> Res<[String; 2]> {
+        let (Some(schema), Some(name)) = (path.first(), path.last()) else { return Err(Failure::new("nothing to show")) };
+        let charset = self.rows("SELECT value FROM nls_database_parameters WHERE parameter = 'NLS_CHARACTERSET'", &[])?.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or_default();
+        // (DUMP: the bytes as they are. Read as text they'd come changed,
+        // and SUBSTRB puts spaces for a letter cut in two. 1200 of them take
+        // 3600 characters of the 4000 there may be.)
+        let rows = self.rows(
+            "SELECT type, DUMP(text, 16, 1, 1200),
+                    CASE WHEN LENGTHB(text) > 1200 THEN DUMP(text, 16, 1201, 1200) END,
+                    CASE WHEN LENGTHB(text) > 2400 THEN DUMP(text, 16, 2401, 1200) END,
+                    CASE WHEN LENGTHB(text) > 3600 THEN DUMP(text, 16, 3601, 1200) END
+               FROM all_source WHERE owner = :1 AND name = :2 ORDER BY type, line",
+            &[schema, name],
+        )?;
+        if rows.is_empty() {
+            return Err(Failure::new(format!("ALL_SOURCE: {schema}.{name}?")));
+        }
+        let mut out = [String::new(), String::new()];
+        let lines: Vec<(bool, Vec<u8>)> = rows.iter().map(|r| (r[0].ends_with(" BODY"), r[1..].iter().filter_map(|d| d.split_once(": ")).flat_map(|(_, b)| b.split(',').filter_map(|x| u8::from_str_radix(x.trim(), 16).ok())).collect())).collect();
+        let page = crate::sql::garble::code_page(lines.iter().map(|(_, b)| b.as_slice()));
+        for (body, bytes) in &lines {
+            let Some(line) = crate::sql::garble::from_bytes(bytes, &charset, page) else {
+                return Err(Failure::new(format!("NLS_CHARACTERSET = {charset}")));
+            };
+            let part = &mut out[*body as usize];
+            part.push_str(line.trim_end_matches('\n'));
+            part.push('\n');
+        }
+        Ok(out)
     }
 
     fn find_objects(&mut self, q: &str) -> Res<Vec<Found>> {
