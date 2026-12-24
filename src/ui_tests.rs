@@ -9149,3 +9149,57 @@ fn snippets_own_kept_and_offered() {
     let saved: crate::config::Settings = crate::config::load(&std::path::PathBuf::from(std::env::var("ZAPROS_CONFIG").unwrap()).join("settings.json"));
     assert_eq!(saved.snippets.own, own);
 }
+
+/// Snippets in a notebook's cell: the list, the fields by Tab (it stays in
+/// the cell), one from the hints; the other cell untouched.
+#[test]
+fn snippets_in_a_notebook_cell() {
+    use egui::{Key, Modifiers as M};
+    let (mut h, _g) = harness("snip-nb", "-- %%\nselect 1;\n-- %%\n\n", false);
+    h.state_mut().toggle_notebook();
+    for _ in 0..2 {
+        h.step();
+    }
+    let tab = h.state().tab().id.clone();
+    let cells: Vec<String> = h.state().tab().notebook.as_ref().unwrap().cells.iter().map(|c| c.id.clone()).collect();
+    let text = |h: &Harness<'static, App>, k: usize| h.state().tab().notebook.as_ref().unwrap().cells[k].text.clone();
+    let last = cells.len() - 1;
+    assert!(last >= 1, "{cells:?}");
+    focus_editor_key(&mut h, &App::cell_key(&tab, &cells[last]));
+    key(&mut h, Key::J, M::COMMAND);
+    type_text(&mut h, "selw");
+    shot(&mut h, "snip-nb-list");
+    key(&mut h, Key::Enter, M::NONE);
+    type_text(&mut h, "orders");
+    key(&mut h, Key::Tab, M::NONE);
+    type_text(&mut h, "id = 5");
+    key(&mut h, Key::Tab, M::SHIFT);
+    type_text(&mut h, "items");
+    shot(&mut h, "snip-nb-fields");
+    key(&mut h, Key::Tab, M::NONE);
+    key(&mut h, Key::Tab, M::NONE);
+    type_text(&mut h, "id");
+    key(&mut h, Key::Tab, M::NONE);
+    type_text(&mut h, ";");
+    assert_eq!(text(&h, last).trim_end(), "SELECT id\n  FROM items\n WHERE id = 5;");
+    // A hint chosen by the arrows is what Tab takes, the field stays.
+    let ck = App::cell_key(&tab, &cells[last]);
+    key(&mut h, Key::A, M::COMMAND);
+    key(&mut h, Key::Backspace, M::NONE);
+    key(&mut h, Key::J, M::COMMAND);
+    type_text(&mut h, "selw");
+    key(&mut h, Key::Enter, M::NONE);
+    key(&mut h, Key::Tab, M::NONE);
+    type_text(&mut h, "co");
+    assert!(h.state().rt[&ck].ed.popup.is_some(), "hints in a field");
+    key(&mut h, Key::ArrowDown, M::NONE);
+    let hint = {
+        let p = h.state().rt[&ck].ed.popup.as_ref().unwrap();
+        assert!(p.moved);
+        p.hints.items[p.sel - p.typed_first as usize].insert.clone()
+    };
+    key(&mut h, Key::Tab, M::NONE);
+    assert!(!text(&h, last).contains("WHERE co\n") && text(&h, last).to_lowercase().contains(&hint.to_lowercase()[..3]), "{hint}: {}", text(&h, last));
+    assert!(h.state().rt[&ck].ed.snip.as_ref().is_some_and(|r| r.at == 1), "still in the field");
+    assert_eq!(text(&h, 0).trim(), "select 1;");
+}

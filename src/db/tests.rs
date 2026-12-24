@@ -2061,3 +2061,144 @@ fn oracle_letters_by_the_bytes() {
     }
     assert!(s.source_bytes(&[sp.user.to_uppercase(), "packages".into(), "ZZ_NONE".into()]).is_err());
 }
+
+/// Every built-in snippet, its fields filled, runs on its server: split
+/// into statements as the editor does it.
+#[test]
+fn built_in_snippets_run_on_real_servers() {
+    use crate::snippets::{lay, Vars, BUILTINS};
+    use crate::sql::Dialect::{self, *};
+    // (id, the pick, the fields in order with $0 last ("-": as it came),
+    //  code round it: "{}" is the snippet)
+    type Case = (&'static str, &'static str, &'static [&'static str], &'static str);
+    const COMMON: &[Case] = &[
+        ("ins", "", &["zsn_t", "id, col", "1, 5"], "{}"),
+        ("sel", "", &["zsn_t", "-", "-"], "{}"),
+        ("selc", "", &["zsn_t", "-"], "{}"),
+        ("selw", "", &["zsn_t", "-", "-", "-"], "{}"),
+        ("case", "", &["id = 1", "2", "3", "-"], "select {} from zsn_t"),
+        ("cte", "select id from zsn_t", &["-", "-", "-"], "{}"),
+        ("lj", "", &["zsn_t", "x", "id", "c.id"], "select c.id from zsn_t c\n{}"),
+        ("grp", "", &["zsn_t", "col", "-"], "{}"),
+        ("dup", "", &["zsn_t", "col", "-"], "{}"),
+        ("upd", "", &["zsn_t", "val", "7", "id = 1"], "{}"),
+        ("del", "", &["zsn_t", "id = 99", "-"], "{}"),
+    ];
+    let run = |kind: Kind, d: Dialect, own: &[Case], make: &[&str], away: &[&str], after: &dyn Fn(&mut dyn Session) -> Vec<String>, sp: &Spec, pw: &str| {
+        let mut s = open(sp, pw).unwrap();
+        for q in away {
+            s.run_limit(q, 0, &mut |_| {}).ok();
+        }
+        let mut bad = Vec::new();
+        for q in make {
+            if let Err(e) = s.run_limit(q, 0, &mut |_| {}) {
+                bad.push(format!("{q}: {e:?}"));
+            }
+        }
+        let mut seen = Vec::new();
+        for (id, pick, vals, round) in COMMON.iter().chain(own) {
+            let b = BUILTINS.iter().find(|b| b.id == *id).unwrap_or_else(|| panic!("no {id}"));
+            if !b.fits(d) {
+                continue;
+            }
+            seen.push(b.id);
+            let l = lay(b.body, &Vars { selection: pick, user: "u", indent: "", case: None });
+            let mut text = l.text.clone();
+            let mut places: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+            for (k, stop) in l.stops.iter().enumerate() {
+                let v = vals.get(k).copied().unwrap_or("-");
+                if v != "-" {
+                    places.extend(stop.iter().map(|r| (r.clone(), v)));
+                }
+            }
+            places.sort_by_key(|(r, _)| std::cmp::Reverse((r.start, r.end)));
+            for (r, v) in places {
+                text.replace_range(r, v);
+            }
+            let text = round.replace("{}", &text);
+            for r in crate::sql::split(&text, d, false) {
+                if let Err(e) = s.run_limit(&text[r.clone()], 100, &mut |_| {}) {
+                    bad.push(format!("{id}: {e:?}\n{}", &text[r]));
+                    break;
+                }
+            }
+        }
+        bad.extend(after(&mut *s));
+        for q in away {
+            s.run_limit(q, 0, &mut |_| {}).ok();
+        }
+        let missed: Vec<_> = BUILTINS.iter().filter(|b| b.fits(d) && !seen.contains(&b.id)).map(|b| b.id).collect();
+        eprintln!("{kind:?}: {} snippets run", seen.len());
+        assert!(missed.is_empty(), "{kind:?}, not tried: {missed:?}");
+        assert!(bad.is_empty(), "{kind:?}:\n{}", bad.join("\n\n"));
+    };
+    let nothing = |_: &mut dyn Session| Vec::new();
+    let mut wrong = Vec::new();
+    let mut tried = |what: &str, f: &dyn Fn()| {
+        if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            wrong.push(format!("{what}: {}", e.downcast_ref::<String>().cloned().unwrap_or_default()));
+        }
+    };
+
+    let dir = std::env::temp_dir().join(format!("zapros-snip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lite = Spec { kind: Kind::Sqlite, database: dir.join("s.db").to_string_lossy().into_owned(), ..Default::default() };
+    tried("sqlite", &|| {
+        run(Kind::Sqlite, Sqlite, &[("lite-upsert", "", &["zsn_t", "id", "col", "1, 6"], "{}"), ("lite-cols", "", &["zsn_t"], "{}")], &["create table zsn_t (id integer primary key, col int, val int)"], &[], &nothing, &lite, "")
+    });
+    std::fs::remove_dir_all(&dir).ok();
+
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_PG", Kind::Postgres) {
+        let own: &[Case] = &[
+            ("pg-do", "perform 1;", &[], "{}"),
+            ("pg-func", "", &["zsn_f", "-", "-", "-"], "{}"),
+            ("pg-proc", "", &["zsn_p", "-", "-"], "{}"),
+            ("pg-upsert", "", &["zsn_t", "id", "col", "1, 6"], "{}"),
+            ("pg-forr", "", &["r", "zsn_t", "-", "perform r.id;"], "do $$ declare r record; begin\n{}\nend $$;"),
+            ("pg-ret", "", &["zsn_t", "id, col", "id", "2, 5"], "{}"),
+            ("pg-notice", "1", &[], "do $$ begin\n{}\nend $$;"),
+        ];
+        let away = ["drop function if exists zsn_f(integer)", "drop procedure if exists zsn_p(integer)", "drop table if exists zsn_t"];
+        tried("postgres", &|| run(Kind::Postgres, Postgres, own, &["create table zsn_t (id int primary key, col int, val int)"], &away, &nothing, &sp, &pw));
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_MY", Kind::MySql) {
+        let own: &[Case] = &[
+            ("my-upsert", "", &["zsn_t", "id", "col", "1, 6"], "{}"),
+            ("my-proc", "", &["zsn_p", "-", "-"], "{}"),
+            ("my-func", "", &["zsn_f", "-", "-", "p_id + 1"], "{}"),
+            ("my-trg", "", &["zsn_g", "-", "zsn_t", "SET NEW.val = 1;"], "{}"),
+        ];
+        let away = ["drop procedure if exists zsn_p", "drop function if exists zsn_f", "drop table if exists zsn_t"];
+        tried("mysql", &|| run(Kind::MySql, MySql, own, &["create table zsn_t (id int primary key, col int, val int)"], &away, &nothing, &sp, &pw));
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_CH", Kind::ClickHouse) {
+        let own: &[Case] = &[
+            ("ch-upd", "", &["zsn_t", "val", "7", "id = 1"], "{}"),
+            ("ch-mt", "", &["zsn_a", "-", "col Int32"], "{}"),
+            ("ch-rmt", "", &["zsn_b", "-", "-", "col Int32"], "{}"),
+            ("ch-mv", "", &["zsn_v", "zsn_a", "zsn_t", "id, col", "-"], "{}"),
+            ("ch-parts", "", &["zsn_t", "-"], "{}"),
+        ];
+        let away = ["drop table if exists zsn_v", "drop table if exists zsn_a", "drop table if exists zsn_b", "drop table if exists zsn_t"];
+        tried("clickhouse", &|| run(Kind::ClickHouse, ClickHouse, own, &["create table zsn_t (id UInt64, col Int32, val Int32) engine = MergeTree order by id"], &away, &nothing, &sp, &pw));
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_ORA", Kind::Oracle) {
+        let own: &[Case] = &[
+            ("ora-blk", "NULL;", &[], "{}"),
+            ("ora-decl", "v_n := 1;", &[], "{}"),
+            ("ora-forc", "", &["r", "zsn_t", "-", "NULL;"], "BEGIN\n{}\nEND;\n/"),
+            ("ora-merge", "", &["zsn_t", "zsn_s", "id", "col", "-"], "{}"),
+            ("ora-proc", "", &["zsn_p", "-", "-"], "{}"),
+            ("ora-func", "", &["zsn_f", "-", "-", "-"], "{}"),
+            ("ora-pkg", "", &["zsn_k", "-", "-"], "{}"),
+            ("ora-trg", "", &["zsn_g", "-", "zsn_t", "-"], "{}"),
+            ("ora-put", "'x'", &[], "BEGIN\n{}\nEND;\n/"),
+            ("ora-top", "", &["zsn_t", "-", "-", "-"], "{}"),
+        ];
+        let away = ["drop package zsn_k", "drop function zsn_f", "drop procedure zsn_p", "drop table zsn_t purge", "drop table zsn_s purge"];
+        // (Oracle makes a broken one too, and keeps its errors aside.)
+        let errors = |s: &mut dyn Session| rows(s.run_limit("select name || ' ' || line || ': ' || text from user_errors where name like 'ZSN%'", 100, &mut |_| {}).unwrap()).rows.iter().map(|r| r[0].clone().unwrap_or_default()).collect::<Vec<_>>();
+        tried("oracle", &|| run(Kind::Oracle, Oracle, own, &["create table zsn_t (id number primary key, col number, val number)", "create table zsn_s (id number primary key, col number)"], &away, &errors, &sp, &pw));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}

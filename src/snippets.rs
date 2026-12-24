@@ -55,7 +55,8 @@ impl Builtin {
     }
 
     pub fn fits(&self, d: Dialect) -> bool {
-        self.dialects.is_empty() || self.dialects.contains(&d)
+        // (One for all databases gives way to the database's own of the word.)
+        if self.dialects.is_empty() { !BUILTINS.iter().any(|b| b.key == self.key && b.dialects.contains(&d)) } else { self.dialects.contains(&d) }
     }
 }
 
@@ -103,7 +104,8 @@ pub const BUILTINS: &[Builtin] = &[
     b!("my-proc", "proc", "CREATE PROCEDURE ${1:p_name}(IN ${2:p_id} INT)\nBEGIN\n  $0\nEND;", "процедура", "a procedure", &[MY]),
     b!("my-func", "func", "CREATE FUNCTION ${1:f_name}(${2:p_id} INT)\nRETURNS ${3:INT}\nDETERMINISTIC\nBEGIN\n  RETURN $0;\nEND;", "функция", "a function", &[MY]),
     b!("my-trg", "trg", "CREATE TRIGGER ${1:trg_name}\n  BEFORE ${2:INSERT} ON ${3:t}\n  FOR EACH ROW\nBEGIN\n  $0\nEND;", "триггер на строку", "a row trigger", &[MY]),
-    // ClickHouse.
+    // ClickHouse. (A plain UPDATE is refused by most of its tables.)
+    b!("ch-upd", "upd", "ALTER TABLE ${1:t}\n  UPDATE ${2:col} = ${3:value}\n   WHERE $0;", "ALTER TABLE … UPDATE … WHERE", "ALTER TABLE … UPDATE … WHERE", &[CH]),
     b!("ch-mt", "mt", "CREATE TABLE ${1:t}\n(\n    ${2:id} UInt64,\n    $0\n)\nENGINE = MergeTree\nORDER BY $2;", "таблица MergeTree", "a MergeTree table", &[CH]),
     b!("ch-rmt", "rmt", "CREATE TABLE ${1:t}\n(\n    ${2:id} UInt64,\n    ${3:version} UInt64,\n    $0\n)\nENGINE = ReplacingMergeTree($3)\nORDER BY $2;", "таблица ReplacingMergeTree", "a ReplacingMergeTree table", &[CH]),
     b!("ch-mv", "mv", "CREATE MATERIALIZED VIEW ${1:mv_name}\nTO ${2:target}\nAS SELECT ${4:*}\n  FROM ${3:source}$0;", "материализованное представление", "a materialized view", &[CH]),

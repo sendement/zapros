@@ -65,6 +65,8 @@ pub struct Popup {
     pub sel: usize,
     pub forced: bool,
     pub typed_first: bool,
+    /// The row was chosen by the arrows.
+    pub moved: bool,
 }
 
 impl Popup {
@@ -2697,11 +2699,15 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     if !focused && !st.block_drag {
         st.many = None;
     }
-    // A snippet's fields: Tab to the next, Shift+Tab back (a hint's list
-    // open takes Tab first).
-    if focused && st.snip.is_some() && st.popup.is_none() && st.snip_list.is_none() {
+    // A snippet's fields: Tab to the next, Shift+Tab back. A hint takes Tab
+    // only when chosen by the arrows (Enter takes it always): what's typed
+    // in a field isn't to turn into the first hint on the way out.
+    if focused && st.snip.is_some() && !st.popup.as_ref().is_some_and(|p| p.moved) && st.snip_list.is_none() {
         let (back, next) = ctx.input_mut(|i| (i.consume_key(Modifiers::SHIFT, Key::Tab), i.consume_key(Modifiers::NONE, Key::Tab)));
         let at = st.snip.as_ref().map_or(0, |r| r.at);
+        if next || back {
+            st.popup = None;
+        }
         if next {
             go_stop(&ctx, id, text, st, at + 1);
         } else if back {
@@ -2891,6 +2897,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             }
             if let Some(pop) = st.popup.as_mut() {
                 let n = pop.rows();
+                let was = pop.sel;
                 if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                     pop.sel = (pop.sel + 1) % n;
                 }
@@ -2903,6 +2910,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                 if i.consume_key(Modifiers::NONE, Key::PageUp) {
                     pop.sel = pop.sel.saturating_sub(8);
                 }
+                pop.moved |= pop.sel != was;
                 let as_typed = pop.item(pop.sel).is_none();
                 if i.consume_key(Modifiers::NONE, Key::Escape) {
                     st.popup = None;
@@ -4109,8 +4117,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                     // The same hint stays picked as the list changes (with
                     // the word as typed first: that, unless a hint was).
                     let was = st.popup.as_ref().and_then(|p| p.item(p.sel).and_then(|k| p.hints.items.get(k)));
-                    let keep = was.and_then(|it| h.items.iter().position(|x| x == it)).map_or(0, |k| k + typed_first as usize);
-                    st.popup = Some(Popup { hints: h, sel: keep, forced, typed_first });
+                    let kept = was.and_then(|it| h.items.iter().position(|x| x == it));
+                    let keep = kept.map_or(0, |k| k + typed_first as usize);
+                    let moved = kept.is_some() && st.popup.as_ref().is_some_and(|p| p.moved);
+                    st.popup = Some(Popup { hints: h, sel: keep, forced, typed_first, moved });
                 }
                 None => st.popup = None,
             }
@@ -4355,7 +4365,11 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
         out.changed = false;
     }
-    if st.snip.is_some() {
+    if let Some(run) = &st.snip {
+        if run.seen != *text {
+            // (The fields' frames are drawn before they follow the typing.)
+            ctx.request_repaint();
+        }
         let caret = egui::text_edit::TextEditState::load(&ctx, id).and_then(|s| s.cursor.char_range()).map(|r| (byte_of(text, r.primary.index.0), byte_of(text, r.secondary.index.0)));
         follow_snippet(st, text, caret, ctx.memory(|m| m.has_focus(id)) || st.snip_list.is_some());
     }
