@@ -24,7 +24,8 @@ pub struct ConnEdit {
 /// The settings' AI page.
 pub const AI_PAGE: usize = 8;
 /// The settings' pages.
-pub const SETTINGS_PAGES: usize = 9;
+pub const SETTINGS_PAGES: usize = 10;
+pub const SNIPPETS_PAGE: usize = 9;
 
 impl ConnEdit {
     pub fn new(spec: Option<Spec>) -> Self {
@@ -43,6 +44,7 @@ pub fn all(app: &mut App, ctx: &egui::Context) {
     crate::edit_ui::ask(app, ctx);
     quit_ask(app, ctx);
     settings(app, ctx);
+    crate::snippets_ui::edit_window(app, ctx);
     workspace(app, ctx);
     small(app, ctx);
     help(app, ctx);
@@ -1519,7 +1521,10 @@ fn settings(app: &mut App, ctx: &egui::Context) {
         t("Драйверы", "Drivers"),
         t("Горячие клавиши", "Shortcuts"),
         t("ИИ", "AI"),
+        t("Сниппеты", "Snippets"),
     ];
+    let mut snip_open: Option<crate::snippets_ui::SnipEdit> = None;
+    let snip_dir = app.session.project.clone().or_else(dirs::home_dir).unwrap_or_default();
     let mut capture: Option<(crate::keys::Cmd, Option<usize>)> = ctx.data(|d| d.get_temp(egui::Id::new("key-capture"))).flatten();
     // (In the middle, where it stays.)
     egui::Window::new(t("Настройки", "Settings"))
@@ -1572,6 +1577,7 @@ fn settings(app: &mut App, ctx: &egui::Context) {
             6 => drivers_ui(ui, s),
             7 => keys_ui(ui, s, &mut capture),
             AI_PAGE => crate::ai_ui::settings_page(ui, s),
+            SNIPPETS_PAGE => snip_open = crate::snippets_ui::page(ui, s, &snip_dir),
             0 => {
                 ui.horizontal(|ui| {
                     ui.label(t("Язык", "Language"));
@@ -1780,7 +1786,8 @@ fn settings(app: &mut App, ctx: &egui::Context) {
     });
         });
     // (Esc while a key's being set only stops that.)
-    if crate::nav::esc(ctx) && !app.key_capture {
+    // (A snippet's window over it takes Esc for itself.)
+    if crate::nav::esc(ctx) && !app.key_capture && app.snip_edit.is_none() {
         open = false;
     }
     if !open {
@@ -1791,6 +1798,9 @@ fn settings(app: &mut App, ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(id, page));
     if app.settings != before {
         app.save_settings();
+    }
+    if snip_open.is_some() {
+        app.snip_edit = snip_open;
     }
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("drivers-restart"))).is_some() {
         app.save_settings();

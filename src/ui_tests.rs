@@ -8985,3 +8985,167 @@ fn lost_letters_back_from_the_database() {
     assert!(all.contains("-- Заказы") && all.contains("'Привет, мир'"), "{all}");
     assert_eq!(undone, before, "Ctrl+Z");
 }
+
+/// The editor's text and its own caret (bytes: anchor, head).
+fn text_and_pick(h: &Harness<'static, App>) -> (String, (usize, usize)) {
+    let st = h.state();
+    let id = crate::editor::tab_editor(&st.tab().id, st.tab().on_body);
+    let text = st.tab().text.clone();
+    let b = |ci: usize| text.char_indices().nth(ci).map_or(text.len(), |(b, _)| b);
+    let r = egui::text_edit::TextEditState::load(&h.ctx, id).and_then(|s| s.cursor.char_range()).map_or((0, 0), |r| (b(r.secondary.index.0), b(r.primary.index.0)));
+    (text, r)
+}
+
+fn picked(h: &Harness<'static, App>) -> String {
+    let (t, (a, b)) = text_and_pick(h);
+    t[a.min(b)..a.max(b)].to_string()
+}
+
+/// Snippets: picked from Ctrl+J's list, Tab through the fields (Shift+Tab
+/// back), the same field typed in all its places, the pick wrapped; from the
+/// hints as well, undone at once.
+#[test]
+fn snippets_fill_in_by_tab() {
+    use egui::{Key, Modifiers as M};
+    let (mut h, _g) = harness("snip", "", false);
+    h.state_mut().settings.hints = false;
+    focus_editor(&mut h, 0);
+    key(&mut h, Key::J, M::COMMAND);
+    type_text(&mut h, "selw");
+    shot(&mut h, "snip-list");
+    key(&mut h, Key::Enter, M::NONE);
+    assert_eq!(text_and_pick(&h).0, "SELECT *\n  FROM t\n WHERE 1 = 1");
+    assert_eq!(picked(&h), "t");
+    type_text(&mut h, "orders");
+    key(&mut h, Key::Tab, M::NONE);
+    assert_eq!(picked(&h), "1 = 1");
+    type_text(&mut h, "total > 10");
+    shot(&mut h, "snip-fields");
+    key(&mut h, Key::Tab, M::SHIFT);
+    assert_eq!(picked(&h), "orders", "back");
+    key(&mut h, Key::Tab, M::NONE);
+    key(&mut h, Key::Tab, M::NONE);
+    assert_eq!(picked(&h), "*");
+    type_text(&mut h, "id");
+    key(&mut h, Key::Tab, M::NONE);
+    let id = h.state().tab().id.clone();
+    assert!(h.state().rt[&id].ed.snip.is_none(), "done");
+    let (text, (a, b)) = text_and_pick(&h);
+    assert_eq!(text, "SELECT id\n  FROM orders\n WHERE total > 10");
+    assert_eq!((a, b), (text.len(), text.len()));
+
+    // The same field in two places: typed in both.
+    h.state_mut().tab_mut().text = "select *\n  from customers c\n  ".into();
+    focus_editor(&mut h, 30);
+    key(&mut h, Key::J, M::COMMAND);
+    type_text(&mut h, "lj");
+    key(&mut h, Key::Enter, M::NONE);
+    type_text(&mut h, "orders");
+    key(&mut h, Key::Tab, M::NONE);
+    type_text(&mut h, "o");
+    shot(&mut h, "snip-mirror");
+    key(&mut h, Key::Tab, M::NONE);
+    type_text(&mut h, "customer_id");
+    key(&mut h, Key::Tab, M::NONE);
+    type_text(&mut h, "c.id");
+    assert_eq!(text_and_pick(&h).0, "select *\n  from customers c\n  LEFT JOIN orders o\n    ON o.customer_id = c.id");
+
+    // The pick wrapped (and kept as a new snippet from the list).
+    h.state_mut().tab_mut().text = "select 1".into();
+    h.state_mut().rt.get_mut(&id).unwrap().ed.select = Some((0, 8));
+    h.step();
+    h.step();
+    key(&mut h, Key::J, M::COMMAND);
+    type_text(&mut h, "cte");
+    key(&mut h, Key::Enter, M::NONE);
+    type_text(&mut h, "one");
+    assert_eq!(text_and_pick(&h).0, "WITH one AS (\n  select 1\n)\nSELECT *\n  FROM one");
+    h.state_mut().rt.get_mut(&id).unwrap().ed.select = Some((16, 24));
+    h.step();
+    h.step();
+    key(&mut h, Key::J, M::COMMAND);
+    h.get_by_label("Сохранить выделенное как сниппет…").click();
+    h.run();
+    assert_eq!(h.state().snip_edit.as_ref().map(|e| e.body.as_str()), Some("select 1"));
+    h.state_mut().snip_edit = None;
+
+    // From the hints; Ctrl+Z: as typed.
+    h.state_mut().settings.hints = true;
+    h.state_mut().tab_mut().text = String::new();
+    focus_editor(&mut h, 0);
+    type_text(&mut h, "sel");
+    for _ in 0..30 {
+        h.step();
+        if h.state().rt[&id].ed.popup.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    key(&mut h, Key::Enter, M::NONE);
+    assert_eq!(text_and_pick(&h).0, "SELECT *\n  FROM t");
+    assert_eq!(picked(&h), "t");
+    key(&mut h, Key::Z, M::COMMAND);
+    assert_eq!(text_and_pick(&h).0, "sel");
+}
+
+/// One's own snippet written in its window, offered in the hints; the
+/// program's hidden; one's own given in a file and taken back.
+#[test]
+fn snippets_own_kept_and_offered() {
+    let (mut h, _g) = harness("snip-own", "", false);
+    h.state_mut().settings_open = true;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-page"), crate::dialogs::SNIPPETS_PAGE));
+    h.run();
+    shot(&mut h, "snip-settings");
+    h.get_by_label_contains("Новый сниппет").click();
+    h.run();
+    {
+        let e = h.state_mut().snip_edit.as_mut().expect("its window");
+        e.key = "top".into();
+        e.about = "первые строки".into();
+        e.body = "SELECT ${2:*}\n  FROM ${1:t}\n LIMIT ${3:10}$0".into();
+        e.dialects = vec![crate::sql::Dialect::Sqlite];
+    }
+    h.run();
+    shot(&mut h, "snip-edit");
+    h.get_by_label("Сохранить").click();
+    h.run();
+    assert!(h.state().snip_edit.is_none());
+    let own = h.state().settings.snippets.own.clone();
+    assert_eq!(own.len(), 1);
+    let offered = crate::snippets::offered(&h.state().settings.snippets, crate::sql::Dialect::Sqlite);
+    assert_eq!(offered[0].key, "top");
+    assert!(!crate::snippets::offered(&h.state().settings.snippets, crate::sql::Dialect::Postgres).iter().any(|s| s.key == "top"));
+    // The same word for the same database: not kept twice.
+    h.get_by_label_contains("Новый сниппет").click();
+    h.run();
+    {
+        let e = h.state_mut().snip_edit.as_mut().unwrap();
+        e.key = "top".into();
+        e.body = "x".into();
+    }
+    h.run();
+    assert!(format!("{:?}", h.get_by_label("Сохранить")).contains("disabled: true"));
+    h.state_mut().snip_edit = None;
+    h.run();
+    // The program's hidden.
+    h.get_all_by_label("Скрыть").next().unwrap().click();
+    h.run();
+    assert_eq!(h.state().settings.snippets.hidden.len(), 1);
+    // In a file and back.
+    let file = std::env::temp_dir().join(format!("zapros-ui-{}-snip-own", std::process::id())).join("mine.json");
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("snip-settings-path"), file.to_string_lossy().into_owned()));
+    h.run();
+    h.get_by_label("Выгрузить свои").click();
+    h.run();
+    let said: Option<Option<(bool, String)>> = h.ctx.data(|d| d.get_temp(egui::Id::new("snip-settings-said")));
+    assert!(std::fs::read_to_string(&file).unwrap_or_default().contains("\"top\""), "{said:?} {file:?}");
+    h.state_mut().settings.snippets.own.clear();
+    h.run();
+    h.get_by_label("Загрузить").click();
+    h.run();
+    assert_eq!(h.state().settings.snippets.own, own);
+    // Kept in the settings' file.
+    let saved: crate::config::Settings = crate::config::load(&std::path::PathBuf::from(std::env::var("ZAPROS_CONFIG").unwrap()).join("settings.json"));
+    assert_eq!(saved.snippets.own, own);
+}

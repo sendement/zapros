@@ -45,6 +45,8 @@ pub enum Action {
     /// Ctrl+click on a package's function (or its menu): its place in the
     /// other part.
     Part(Range<usize>),
+    /// A new snippet of this text (None: the snippets' settings).
+    Snippet(Option<String>),
     /// Look at the bytes the tab's object has in the database (letters lost
     /// on the way here may be whole there).
     CheckBytes,
@@ -111,6 +113,10 @@ pub struct EditorState {
     pub(crate) hover: crate::card::Hover,
     /// Ctrl+.: what can be done with the query there.
     pub(crate) quick: Option<QuickMenu>,
+    /// A snippet put in: its fields, gone through by Tab.
+    pub(crate) snip: Option<SnipRun>,
+    /// Ctrl+J: the snippets to pick from.
+    pub(crate) snip_list: Option<SnipList>,
     /// The lamp: (text, caret, pick's other end) looked at, when, whether
     /// something offers itself.
     lamp: Option<((u64, usize, usize), std::time::Instant, Option<bool>)>,
@@ -293,6 +299,28 @@ pub(crate) struct QuickMenu {
     of: u64,
     /// Where it opens: by the caret as it was (bytes).
     at: usize,
+}
+
+/// A snippet being filled in.
+pub(crate) struct SnipRun {
+    /// Its fields' places (each field may be in several), in Tab's order;
+    /// the last: where the caret stays at the end.
+    pub(crate) stops: Vec<Vec<Range<usize>>>,
+    /// The field the caret is in.
+    pub(crate) at: usize,
+    /// The whole snippet's place: the caret going out of it ends it.
+    whole: Range<usize>,
+    /// The text as of the places (an edit moves them).
+    seen: String,
+}
+
+/// The snippets' list (Ctrl+J): what's typed to find one, the row on,
+/// the pick it goes in place of (and wraps, where it says so).
+pub(crate) struct SnipList {
+    pub(crate) q: String,
+    pub(crate) sel: usize,
+    pick: Range<usize>,
+    of: u64,
 }
 
 /// How many lines may stay on top in so high a view.
@@ -487,6 +515,117 @@ fn do_fix(ctx: &egui::Context, id: egui::Id, text: &mut String, fix: &crate::sql
     set_cursor(ctx, id, text, at.end, at.start);
     undo_point(ctx, id, text, Some((at.start, at.end)));
     out.changed = true;
+}
+
+/// The snippets offered here: what's typed in the list found in their
+/// words first, then in what they are.
+pub(crate) fn snippets_found(q: &str, cx: &Ctx) -> Vec<crate::snippets::Snip> {
+    let all = cx.db.snippets.map_or_else(|| crate::snippets::offered(&crate::snippets::Prefs::default(), cx.dialect), <[_]>::to_vec);
+    let q = q.trim().to_lowercase();
+    let mut v: Vec<(u8, usize, crate::snippets::Snip)> = all
+        .into_iter()
+        .enumerate()
+        .filter_map(|(k, s)| {
+            let key = s.key.to_lowercase();
+            let rank = if q.is_empty() || key.starts_with(&q) {
+                0
+            } else if key.contains(&q) {
+                1
+            } else if s.about.to_lowercase().contains(&q) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, k, s))
+        })
+        .collect();
+    v.sort_by_key(|x| (x.0, x.1));
+    v.into_iter().map(|x| x.2).collect()
+}
+
+/// A snippet's text as it's put in (the program's: in the hints' case).
+fn snippet_body(s: &crate::snippets::Snip, cx: &Ctx) -> String {
+    if s.cased { crate::snippets::cased_body(&s.body, cx.settings.hint_case, cx.dialect) } else { s.body.clone() }
+}
+
+/// A snippet put in place of `r` (the pick, if any, where it says
+/// $SELECTION): its first field picked, Tab to the next. Undone at once.
+fn put_snippet(ctx: &egui::Context, id: egui::Id, text: &mut String, st: &mut EditorState, r: Range<usize>, body: &str, cx: &Ctx, out: &mut Out) {
+    let r = floor(text, r.start)..floor(text, r.end.max(r.start));
+    let ls = line_start(text, r.start);
+    let indent: String = text[ls..r.start].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+    let picked = text[r.clone()].to_string();
+    let laid = crate::snippets::lay(body, &crate::snippets::Vars { selection: &picked, user: cx.db.user, indent: &indent, case: None });
+    undo_point(ctx, id, text, None);
+    text.replace_range(r.clone(), &laid.text);
+    out.changed = true;
+    st.popup = None;
+    st.ghost = None;
+    st.many = None;
+    let stops: Vec<Vec<Range<usize>>> = laid.stops.iter().map(|s| s.iter().map(|x| x.start + r.start..x.end + r.start).collect()).collect();
+    let first = stops[0][0].clone();
+    if stops.len() > 1 {
+        st.snip = Some(SnipRun { stops, at: 0, whole: r.start..r.start + laid.text.len(), seen: text.clone() });
+        go_stop(ctx, id, text, st, 0);
+    } else {
+        st.snip = None;
+        set_cursor(ctx, id, text, first.start, first.start);
+    }
+    undo_point(ctx, id, text, Some((first.end, first.start)));
+}
+
+/// To a snippet's field: picked in each of its places; the last: the
+/// caret there, the snippet done.
+fn go_stop(ctx: &egui::Context, id: egui::Id, text: &str, st: &mut EditorState, k: usize) {
+    let Some(run) = st.snip.as_mut() else { return };
+    let k = k.min(run.stops.len() - 1);
+    run.at = k;
+    let places = run.stops[k].clone();
+    let last = k + 1 == run.stops.len();
+    st.many = None;
+    if last {
+        st.snip = None;
+        set_cursor(ctx, id, text, places[0].start, places[0].start);
+    } else if places.len() == 1 {
+        set_cursor(ctx, id, text, places[0].end, places[0].start);
+    } else {
+        set_many(ctx, id, text, st, crate::multi::Carets::picks(&places));
+    }
+    ctx.request_repaint();
+}
+
+/// The snippet's places moved with what was typed; done once the caret's
+/// out of it (or the keys went elsewhere).
+fn follow_snippet(st: &mut EditorState, text: &str, caret: Option<(usize, usize)>, focused: bool) {
+    let Some(run) = st.snip.as_mut() else { return };
+    if !focused {
+        st.snip = None;
+        return;
+    }
+    if run.seen != text {
+        let Some(ch) = crate::snippets::changes(&run.seen, text) else {
+            st.snip = None;
+            return;
+        };
+        use crate::snippets::moved;
+        for (k, places) in run.stops.iter_mut().enumerate() {
+            let on = k == run.at;
+            for p in places.iter_mut() {
+                // (The field the caret's in grows by what's typed at its
+                // edges; the others keep out of it.)
+                let a = moved(&ch, p.start, !on);
+                let b = moved(&ch, p.end, on).max(a);
+                *p = a..b;
+            }
+        }
+        run.whole = moved(&ch, run.whole.start, false)..moved(&ch, run.whole.end, true);
+        run.seen = text.to_string();
+    }
+    if let Some((p, s)) = caret {
+        if p.min(s) < run.whole.start || p.max(s) > run.whole.end {
+            st.snip = None;
+        }
+    }
 }
 
 fn start_rename(st: &mut EditorState, text: &str, at: usize, cx: &Ctx) -> bool {
@@ -1379,6 +1518,94 @@ fn quick_ui(ui: &egui::Ui, ctx: &egui::Context, id: egui::Id, text: &mut String,
         ctx.memory_mut(|m| m.request_focus(id));
     } else if ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() {
         st.quick = None;
+    }
+}
+
+/// The snippets' list (Ctrl+J), by the caret: found by what's typed, the
+/// one on shown as it'd go in.
+fn snip_list_ui(ctx: &egui::Context, id: egui::Id, text: &mut String, st: &mut EditorState, output: &egui::text_edit::TextEditOutput, cx: &Ctx, out: &mut Out) {
+    let tr = crate::i18n::t;
+    if st.snip_list.as_ref().is_some_and(|l| l.of != text_hash(text) || l.pick.end > text.len()) {
+        st.snip_list = None;
+    }
+    let Some(l) = st.snip_list.as_mut() else { return };
+    let found = snippets_found(&l.q, cx);
+    l.sel = l.sel.min(found.len().saturating_sub(1));
+    let gp = output.galley_pos.to_vec2();
+    let at = output.galley.pos_from_cursor(CCursor::new(char_of(text, l.pick.start))).translate(gp).left_bottom() + egui::vec2(0.0, 2.0);
+    let mut done: Option<usize> = None;
+    let mut settings = false;
+    let mut save = false;
+    let area = egui::Area::new(id.with("snippets")).order(egui::Order::Foreground).constrain(true).fixed_pos(at).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_min_width(420.0);
+            ui.set_max_width(620.0);
+            let q = if l.q.is_empty() { egui::RichText::new(tr("наберите, чтобы найти", "type to find")).weak() } else { egui::RichText::new(format!("{}▏", l.q)) };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("✂ {}", tr("Сниппеты", "Snippets"))).strong());
+                ui.label(egui::RichText::new("🔎").weak());
+                ui.label(q);
+            });
+            ui.separator();
+            if found.is_empty() {
+                ui.label(egui::RichText::new(tr("ничего не нашлось", "nothing found")).weak());
+            }
+            let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                for (k, s) in found.iter().enumerate() {
+                    let on = k == l.sel;
+                    let r = ui.add(egui::Button::selectable(on, egui::RichText::new(format!("{}   {}", s.key, s.about))).frame_when_inactive(on).truncate());
+                    if on {
+                        r.scroll_to_me(None);
+                    }
+                    if r.hovered() && moved {
+                        l.sel = k;
+                    }
+                    if r.clicked() {
+                        done = Some(k);
+                    }
+                }
+            });
+            // As it'd go in (with the pick, where it takes it).
+            if let Some(s) = found.get(l.sel) {
+                ui.add_space(4.0);
+                let picked = text.get(l.pick.clone()).unwrap_or("");
+                let laid = crate::snippets::lay(&snippet_body(s, cx), &crate::snippets::Vars { selection: picked, user: cx.db.user, indent: "", case: None });
+                let mut lines: Vec<String> = laid.text.lines().take(12).map(|l| if l.chars().count() > 80 { l.chars().take(79).chain(['…']).collect() } else { l.to_string() }).collect();
+                if laid.text.lines().count() > 12 {
+                    lines.push("…".into());
+                }
+                egui::Frame::NONE.fill(ui.visuals().extreme_bg_color).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(egui::RichText::new(lines.join("\n")).monospace());
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(tr("↑↓ выбор · Enter вставить · Tab — к следующему полю · Esc закрыть", "↑↓ choose · Enter put in · Tab: to the next field · Esc close")).weak().small());
+            });
+            ui.horizontal(|ui| {
+                if !l.pick.is_empty() && ui.small_button(tr("Сохранить выделенное как сниппет…", "Save the pick as a snippet…")).clicked() {
+                    save = true;
+                }
+                if ui.small_button(tr("Настроить сниппеты…", "Set up snippets…")).clicked() {
+                    settings = true;
+                }
+            });
+        });
+    });
+    if let Some(k) = done {
+        let pick = l.pick.clone();
+        st.snip_list = None;
+        if let Some(s) = found.get(k) {
+            put_snippet(ctx, id, text, st, pick, &snippet_body(s, cx), cx, out);
+        }
+        ctx.memory_mut(|m| m.request_focus(id));
+    } else if save || settings {
+        let pick = l.pick.clone();
+        st.snip_list = None;
+        out.actions.push(Action::Snippet(save.then(|| text[pick].to_string())));
+    } else if ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() {
+        st.snip_list = None;
     }
 }
 
@@ -2369,7 +2596,7 @@ fn shortcuts(i: &mut egui::InputState, keys: &crate::keys::Keymap) -> Vec<Action
 fn refuse_edits(i: &mut egui::InputState, keys: &crate::keys::Keymap) -> bool {
     use egui::Event;
     let mut tried = false;
-    for c in [crate::keys::Cmd::Rename, crate::keys::Cmd::Quick] {
+    for c in [crate::keys::Cmd::Rename, crate::keys::Cmd::Quick, crate::keys::Cmd::Snippets] {
         tried |= crate::keys::take(i, keys, c);
     }
     let mut cut = false;
@@ -2402,6 +2629,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     // (Esc takes the focus off before this: it's only to close the menu.)
     if st.quick.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         st.quick = None;
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    if st.snip_list.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        st.snip_list = None;
         ctx.memory_mut(|m| m.request_focus(id));
     }
     // (And several carets become one.)
@@ -2465,6 +2696,17 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     }
     if !focused && !st.block_drag {
         st.many = None;
+    }
+    // A snippet's fields: Tab to the next, Shift+Tab back (a hint's list
+    // open takes Tab first).
+    if focused && st.snip.is_some() && st.popup.is_none() && st.snip_list.is_none() {
+        let (back, next) = ctx.input_mut(|i| (i.consume_key(Modifiers::SHIFT, Key::Tab), i.consume_key(Modifiers::NONE, Key::Tab)));
+        let at = st.snip.as_ref().map_or(0, |r| r.at);
+        if next {
+            go_stop(&ctx, id, text, st, at + 1);
+        } else if back {
+            go_stop(&ctx, id, text, st, at.saturating_sub(1));
+        }
     }
     let took = focused && many_keys(ui, &ctx, id, text, st, cx);
     out.changed |= took;
@@ -2575,8 +2817,43 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         let mut new_sel: Option<(usize, usize)> = None;
         let mut to_ai: Option<String> = None;
         let mut fix: Option<crate::sql::quick::Fix> = None;
+        // A snippet to put in: where, its text.
+        let mut snip_go: Option<(Range<usize>, String)> = None;
+        let found = st.snip_list.as_ref().map(|l| snippets_found(&l.q, cx));
         ui.input_mut(|i| {
             out.actions = shortcuts(i, &cx.settings.keys);
+            // The snippets' list open: the keys are its own.
+            if let (Some(l), Some(found)) = (st.snip_list.as_mut(), found.as_ref()) {
+                let n = found.len().max(1);
+                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    l.sel = (l.sel + 1) % n;
+                }
+                if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    l.sel = (l.sel + n - 1) % n;
+                }
+                let go = i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Tab);
+                if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    l.q.pop();
+                    l.sel = 0;
+                }
+                i.events.retain(|e| match e {
+                    egui::Event::Text(t) => {
+                        l.q.push_str(t);
+                        l.sel = 0;
+                        false
+                    }
+                    _ => true,
+                });
+                if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Snippets) {
+                    st.snip_list = None;
+                } else if go {
+                    if let Some(s) = found.get(l.sel) {
+                        snip_go = Some((l.pick.clone(), snippet_body(s, cx)));
+                    }
+                    st.snip_list = None;
+                }
+                return;
+            }
             if crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Compare) {
                 let a = floor(text, a.min(text.len()));
                 let b = floor(text, b.min(text.len()));
@@ -2601,6 +2878,13 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                     // (Any other key goes on with the text.)
                     st.quick = None;
                 }
+            }
+            if !cx.read_only && crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Snippets) {
+                let (a, b) = (floor(text, a.min(text.len())), floor(text, b.min(text.len())));
+                st.popup = None;
+                st.quick = None;
+                st.many = None;
+                st.snip_list = Some(SnipList { q: String::new(), sel: 0, pick: a..b, of: text_hash(text) });
             }
             if !cx.read_only && crate::keys::take(i, &cx.settings.keys, crate::keys::Cmd::Quick) {
                 open_quick(st, text, floor(text, a.min(text.len())), floor(text, b.min(text.len())), cx);
@@ -2628,9 +2912,15 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                     st.popup = None;
                 } else if i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Tab) {
                     if let Some(k) = pop.item(pop.sel) {
-                        let c = accept(text, pop, k);
-                        new_sel = Some((c, c));
-                        out.changed = true;
+                        let it = &pop.hints.items[k];
+                        if it.kind == complete::Kind::Snippet {
+                            let (r, ins, _) = complete::fitted(text, pop.hints.range.clone(), &it.insert);
+                            snip_go = Some((r, ins));
+                        } else {
+                            let c = accept(text, pop, k);
+                            new_sel = Some((c, c));
+                            out.changed = true;
+                        }
                     }
                     st.popup = None;
                 }
@@ -2788,6 +3078,9 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         }
         if let Some(f) = fix {
             do_fix(&ctx, id, text, &f, &mut out);
+        }
+        if let Some((r, body)) = snip_go.filter(|_| !cx.read_only) {
+            put_snippet(&ctx, id, text, st, r, &body, cx, &mut out);
         }
         // To the AI's chat: the pick (none: the panel opened, or closed).
         match to_ai {
@@ -3400,6 +3693,29 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
                 }
             }
         }
+        // A snippet's fields: framed, the one the caret's in lit.
+        if let (Some(run), Some((v0, v1))) = (st.snip.as_ref(), visible) {
+            let accent = if cx.dark { Color32::from_rgb(110, 170, 255) } else { Color32::from_rgb(30, 110, 220) };
+            for (k, places) in run.stops.iter().enumerate().take(run.stops.len() - 1) {
+                let on = k == run.at;
+                for r in places.iter().filter(|r| r.end >= v0 && r.start <= v1 && r.end <= text.len()) {
+                    // (Line by line.)
+                    let mut a = r.start;
+                    loop {
+                        let e = text[a..r.end].find('\n').map_or(r.end, |n| a + n);
+                        let rect = char_rect(a, text[a..e].chars().count()).expand2(egui::vec2(1.0, 0.0));
+                        if on {
+                            shapes.push(egui::Shape::rect_filled(rect, 2.0, accent.gamma_multiply(0.18)));
+                        }
+                        shapes.push(egui::Shape::rect_stroke(rect, 2.0, Stroke::new(1.0, accent.gamma_multiply(if on { 0.9 } else { 0.4 })), egui::StrokeKind::Outside));
+                        if e >= r.end {
+                            break;
+                        }
+                        a = e + 1;
+                    }
+                }
+            }
+        }
         // Brackets: under the pointer, or a picked one.
         let mut at: Option<usize> = None;
         if let Some(pos) = output.response.hover_pos() {
@@ -3701,6 +4017,14 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             open_quick(st, text, a, b, cx);
             ctx.memory_mut(|m| m.request_focus(id));
         }
+        let sk = crate::keys::label(&cx.settings.keys, crate::keys::Cmd::Snippets);
+        if item(ui, &format!("✂  {}", tr("Сниппеты…", "Snippets…")), &sk, !cx.read_only) {
+            st.snip_list = Some(SnipList { q: String::new(), sel: 0, pick: a..b, of: text_hash(text) });
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        if item(ui, tr("Сохранить выделенное как сниппет…", "Save the pick as a snippet…"), "", has_sel) {
+            out.actions.push(Action::Snippet(Some(text[a..b].to_string())));
+        }
         if item(ui, tr("Дублировать строку", "Duplicate line"), "Ctrl+D", !cx.read_only) {
             let (s, e) = lines_of(text, a, b);
             let block = text[s..e].to_string();
@@ -3977,6 +4301,7 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
         st.caret_at = output.cursor_range.map(|c| output.galley.pos_from_cursor(c.primary).translate(output.galley_pos.to_vec2()).center());
     }
     quick_ui(ui, &ctx, id, text, st, &output, gutter, row_h, cx, &mut out);
+    snip_list_ui(&ctx, id, text, st, &output, cx, &mut out);
     sticky_ui(ui, &ctx, id, text, st, &output, cx);
     let mut picked: Option<usize> = None;
     let spot = match output.cursor_range {
@@ -4014,7 +4339,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
     if let Some(k) = picked {
         let pop = st.popup.take().unwrap();
         // (The word as typed: just closed.)
-        if k != usize::MAX {
+        if k != usize::MAX && pop.hints.items[k].kind == complete::Kind::Snippet {
+            let (r, ins, _) = complete::fitted(text, pop.hints.range.clone(), &pop.hints.items[k].insert);
+            put_snippet(&ctx, id, text, st, r, &ins, cx, &mut out);
+        } else if k != usize::MAX {
             let c = accept(text, &pop, k);
             set_cursor(&ctx, id, text, c, c);
             out.changed = true;
@@ -4026,6 +4354,10 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, text: &mut String, st: &mut EditorS
             *text = k;
         }
         out.changed = false;
+    }
+    if st.snip.is_some() {
+        let caret = egui::text_edit::TextEditState::load(&ctx, id).and_then(|s| s.cursor.char_range()).map(|r| (byte_of(text, r.primary.index.0), byte_of(text, r.secondary.index.0)));
+        follow_snippet(st, text, caret, ctx.memory(|m| m.has_focus(id)) || st.snip_list.is_some());
     }
     out
 }

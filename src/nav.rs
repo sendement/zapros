@@ -138,7 +138,7 @@ pub fn menu(r: &egui::Response, now: bool, add: impl FnOnce(&mut egui::Ui)) {
 
 /// A window or a question open over the rest.
 pub fn window_open(app: &App) -> bool {
-    app.settings_open || app.conn_edit.is_some() || app.export.is_some() || app.star.is_some() || app.ws_edit.is_some() || app.about || app.import.is_some() || app.find.open || app.ask.is_some() || app.pw_change.is_some() || app.confirm.is_some() || app.tab_rename.is_some() || app.save_as.is_some() || app.project_input.is_some() || app.tx_ask.is_some() || !app.edit_ask.is_empty()
+    app.settings_open || app.snip_edit.is_some() || app.conn_edit.is_some() || app.export.is_some() || app.star.is_some() || app.ws_edit.is_some() || app.about || app.import.is_some() || app.find.open || app.ask.is_some() || app.pw_change.is_some() || app.confirm.is_some() || app.tab_rename.is_some() || app.save_as.is_some() || app.project_input.is_some() || app.tx_ask.is_some() || !app.edit_ask.is_empty()
 }
 
 /// Esc for a window: pressed, with no menu open over it (that goes first).
@@ -343,7 +343,7 @@ pub fn do_cmd(app: &mut App, ctx: &egui::Context, c: Cmd) {
         Cmd::Format => app.queued.push(Action::Format),
         Cmd::Save => app.queued.push(Action::Save),
         // The editor's own: its key, once it has the focus.
-        Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick | Cmd::Grow | Cmd::Shrink | Cmd::NextSame | Cmd::AllSame | Cmd::DropSame | Cmd::CaretUp | Cmd::CaretDown => {
+        Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick | Cmd::Snippets | Cmd::Grow | Cmd::Shrink | Cmd::NextSame | Cmd::AllSame | Cmd::DropSame | Cmd::CaretUp | Cmd::CaretDown => {
             focus_editor(app);
             if let Some(ch) = chords(&app.settings.keys, c).into_iter().next() {
                 app.pending_key = Some((ch, 2));

@@ -59,10 +59,11 @@ pub enum Cmd {
     DropSame,
     CaretUp,
     CaretDown,
+    Snippets,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 48] = [
+    pub const ALL: [Cmd; 49] = [
         Cmd::RunStatement,
         Cmd::RunScript,
         Cmd::Explain,
@@ -79,6 +80,7 @@ impl Cmd {
         Cmd::MoveDown,
         Cmd::Rename,
         Cmd::Quick,
+        Cmd::Snippets,
         Cmd::Grow,
         Cmd::Shrink,
         Cmd::NextSame,
@@ -130,6 +132,7 @@ impl Cmd {
             Cmd::MoveUp => t("Переместить строки вверх", "Move the lines up"),
             Cmd::MoveDown => t("Переместить строки вниз", "Move the lines down"),
             Cmd::Quick => t("Быстрые действия с запросом", "Quick actions on the query"),
+            Cmd::Snippets => t("Сниппеты: выбрать и вставить", "Snippets: pick one to put in"),
             Cmd::Grow => t("Расширить выделение по смыслу", "Grow the selection by meaning"),
             Cmd::Shrink => t("Сузить выделение обратно", "Shrink the selection back"),
             Cmd::NextSame => t("Курсоры: добавить следующее такое же", "Carets: add the next of the same"),
@@ -170,7 +173,7 @@ impl Cmd {
     pub fn group(self) -> &'static str {
         match self {
             Cmd::RunStatement | Cmd::RunScript | Cmd::Explain | Cmd::Cancel | Cmd::Commit | Cmd::Rollback => t("Выполнение", "Running"),
-            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick | Cmd::Grow | Cmd::Shrink | Cmd::NextSame | Cmd::AllSame | Cmd::DropSame | Cmd::CaretUp | Cmd::CaretDown | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
+            Cmd::Format | Cmd::Save | Cmd::Hints | Cmd::Comment | Cmd::BlockComment | Cmd::Duplicate | Cmd::MoveUp | Cmd::MoveDown | Cmd::Rename | Cmd::Quick | Cmd::Snippets | Cmd::Grow | Cmd::Shrink | Cmd::NextSame | Cmd::AllSame | Cmd::DropSame | Cmd::CaretUp | Cmd::CaretDown | Cmd::Find | Cmd::GotoLine => t("Редактор", "Editor"),
             Cmd::NextCell | Cmd::PrevCell | Cmd::NewCell => t("Блокнот", "Notebook"),
             Cmd::Commands | Cmd::NextArea | Cmd::PrevArea | Cmd::FocusTree | Cmd::FocusResults | Cmd::Menu => t("Навигация", "Navigation"),
             _ => t("Окно и вкладки", "Window and tabs"),
@@ -225,6 +228,7 @@ impl Cmd {
             Cmd::Ai => vec![cs(Key::I)],
             Cmd::Rename => vec![n(Key::F2)],
             Cmd::Quick => vec![c(Key::Period)],
+            Cmd::Snippets => vec![c(Key::J)],
             // (On a Mac ⌥⇧ with an arrow picks words.)
             Cmd::Grow if cfg!(target_os = "macos") => vec![Chord::new(Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, Key::ArrowRight)],
             Cmd::Shrink if cfg!(target_os = "macos") => vec![Chord::new(Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, Key::ArrowLeft)],

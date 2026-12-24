@@ -55,6 +55,8 @@ mod themes;
 mod titlebar;
 mod secrets;
 mod side;
+mod snippets;
+mod snippets_ui;
 mod sql;
 mod ui;
 #[cfg(test)]

@@ -451,6 +451,8 @@ pub struct App {
     /// Runs waiting for their parameters' values (the first one asked).
     pub param_ask: Vec<crate::dialogs::ParamAsk>,
     pub lost_ask: Vec<LostAsk>,
+    /// A snippet being written.
+    pub snip_edit: Option<crate::snippets_ui::SnipEdit>,
     marks: Marks,
     /// Parameters' values as last given (by ":name" / "&name", lower case).
     pub param_values: HashMap<String, (String, sql::params::As)>,
@@ -619,6 +621,7 @@ impl App {
             star: None,
             param_ask: Vec::new(),
             lost_ask: Vec::new(),
+            snip_edit: None,
             marks: Marks::default(),
             key_capture: false,
             param_values: HashMap::new(),
@@ -1041,6 +1044,12 @@ impl App {
                 config::write_changed(&path, s.as_bytes()).ok();
             }
         });
+    }
+
+    /// The snippets for `conn`'s code, and its user.
+    pub fn snippets_of(&self, conn: Option<&str>) -> (Vec<crate::snippets::Snip>, String) {
+        let user = conn.and_then(|c| self.spec(c)).map(|s| s.user.clone()).unwrap_or_default();
+        (crate::snippets::offered(&self.settings.snippets, self.dialect_of(conn)), user)
     }
 
     /// What hints know of `conn`'s database: the live connection's, else
@@ -3029,6 +3038,14 @@ impl eframe::App for App {
                 Action::Compare(text) => crate::diff_ui::open_with(self, text),
                 Action::Part(at) => self.go_place(true, at),
                 Action::CheckBytes => self.check_bytes(),
+                Action::Snippet(Some(text)) => {
+                    let d = self.dialect_of(self.tab_conn(self.ws(), self.tab()).as_deref());
+                    self.snip_edit = Some(crate::snippets_ui::SnipEdit::new(text, d));
+                }
+                Action::Snippet(None) => {
+                    self.settings_open = true;
+                    self.ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-page"), crate::dialogs::SNIPPETS_PAGE));
+                }
                 Action::Star { cols, range, editor, qualify, at } => {
                     let d = self.dialect_of(self.tab_conn(self.ws(), self.tab()).as_deref());
                     self.star = Some(crate::dialogs::StarWin { on: vec![true; cols.len()], cols, range, editor, qualify, at, d });

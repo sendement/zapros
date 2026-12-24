@@ -184,6 +184,14 @@ impl Carets {
         Carets(vec![Caret { anchor, head, want: None, turn: 0 }])
     }
 
+    /// One on each of these picks (the first: the text's own caret).
+    pub fn picks(ranges: &[Range<usize>]) -> Self {
+        let n = ranges.len() as u32;
+        let mut m = Carets(ranges.iter().enumerate().map(|(k, r)| Caret { anchor: r.start, head: r.end, want: None, turn: n - k as u32 }).collect());
+        m.settle();
+        m
+    }
+
     pub fn all(&self) -> &[Caret] {
         &self.0
     }

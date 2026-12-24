@@ -297,6 +297,8 @@ pub struct Settings {
     pub win_left: bool,
     /// The notebook cells' colour labels.
     pub labels: Vec<LabelDef>,
+    /// One's own snippets, the program's hidden.
+    pub snippets: crate::snippets::Prefs,
 }
 
 /// Font families by name as fontconfig knows them ("" — the system's
@@ -389,6 +391,7 @@ impl Default for Settings {
             win_order: 0,
             win_left: false,
             labels: default_labels(),
+            snippets: Default::default(),
         }
     }
 }

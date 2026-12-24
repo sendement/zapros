@@ -443,7 +443,7 @@ fn query_menu(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 Action::Cancel => app.cancel(),
                 Action::Commit => app.commit_current(true),
                 Action::Rollback => app.commit_current(false),
-                Action::Save | Action::Open { .. } | Action::Help { .. } | Action::Star { .. } | Action::Compare(_) | Action::Part(_) | Action::CheckBytes => {}
+                Action::Save | Action::Open { .. } | Action::Help { .. } | Action::Star { .. } | Action::Compare(_) | Action::Part(_) | Action::CheckBytes | Action::Snippet(_) => {}
             }
         }
     };
@@ -1745,6 +1745,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         let dialect = app.dialect_of(conn.as_deref());
         let dark = ui.visuals().dark_mode;
         let crate::app::Hints { rels, routines, parts, keys, values, about } = app.hints_of(conn.as_deref());
+        let (snips, user) = app.snippets_of(conn.as_deref());
         let bytes = app.marks_seen().1 > 0;
         // Being typed in another window: shown as it goes, not changed here.
         let held = app.sync.held_elsewhere(&tab_id);
@@ -1763,7 +1764,7 @@ pub fn center(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         let locked = tab.lock == Some(true);
         let issues = std::mem::take(&mut rt.issues);
         let server_err = rt.server_err.clone();
-        let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &issues, server_err: server_err.as_ref(), rels: &rels, lent: &[], routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about, bytes }, rows: 30, other: tab.other.as_deref(), read_only: held || locked, outer_wheel: false, under: None };
+        let cx = editor::Ctx { dialect, settings: &settings, dark, issues: &issues, server_err: server_err.as_ref(), rels: &rels, lent: &[], routines: &routines, db: crate::sql::complete::Db { parts: &parts, keys: &keys, values: &values, about: &about, bytes, snippets: Some(&snips), user: &user }, rows: 30, other: tab.other.as_deref(), read_only: held || locked, outer_wheel: false, under: None };
         // The code on a rounded ground, as a notebook cell's.
         let v = ui.visuals();
         let ground = crate::themes::mix(v.panel_fill, v.text_color(), if v.dark_mode { 0.045 } else { 0.035 });

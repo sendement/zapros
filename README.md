@@ -39,6 +39,16 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 
 ## Features
 
+- **Snippets.** A short word unfolds into code: type it and take it from
+  the hints, or press Ctrl+J for the list of all with what each puts in.
+  Tab goes through the snippet's fields (Shift+Tab back); a field in
+  several places is typed in all of them at once; `$SELECTION` wraps the
+  picked text (a block, a CTE). Ready-made ones for each database: Oracle's
+  anonymous block with its exception handler, a cursor loop, MERGE, a
+  package; PostgreSQL's `DO $$ … $$`, a PL/pgSQL function, upsert;
+  MySQL's, ClickHouse's and SQLite's own. Your own in Settings → Snippets
+  (or "Save the pick as a snippet" in the editor's menu): for all databases
+  or some, the program's changed or hidden, given to others in a file.
 - **Text in the wrong encoding found and read back.** "РџСЂРёРІРµС‚" where
   «Привет» was meant (a UTF-8 file loaded as Windows-1251 — say a package
   compiled by a client with the wrong NLS_LANG), "ÐŸÑ€Ð¸Ð²ÐµÑ‚" (UTF-8 as
@@ -805,6 +815,7 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 | Alt+Shift+→ · Alt+Shift+← | grow the pick by meaning (word, name, call, list item, condition, clause, query, statement) · back by the same steps |
 | Alt+J · Ctrl+Alt+Shift+J · Alt+Shift+J | several carets: add the next of the same · all of them · drop the last |
 | Ctrl+Alt+↑ · Ctrl+Alt+↓ · Alt+click | add a caret a line up · down · anywhere |
+| Ctrl+J | snippets: the list, found by what's typed; Tab through a snippet's fields |
 | Ctrl+. | quick actions on the query: `*` into columns, GROUP BY completed, a JOIN's condition, names for expressions, a subquery or the query into a CTE |
 | Ctrl+B | side panel |
 | Ctrl+T · Ctrl+W · Ctrl+Tab | new · close · next tab |

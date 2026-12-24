@@ -158,9 +158,13 @@ pub struct Db<'a> {
     /// Letters are lost in the tab's object, and its bytes in the database
     /// can be looked at.
     pub bytes: bool,
+    /// The snippets offered (None: the program's own).
+    pub snippets: Option<&'a [crate::snippets::Snip]>,
+    /// The connection's user (for $USER in a snippet).
+    pub user: &'a str,
 }
 
-pub static NO_DB: Db<'static> = Db { parts: &NO_PARTS, keys: &[], values: &NO_VALUES, about: &NO_ABOUTS, bytes: false };
+pub static NO_DB: Db<'static> = Db { parts: &NO_PARTS, keys: &[], values: &NO_VALUES, about: &NO_ABOUTS, bytes: false, snippets: None, user: "" };
 
 /// Column types whose values aren't worth hinting (big, binary, dates
 /// written many ways).
@@ -371,16 +375,6 @@ pub struct Ref {
     pub table: String,
 }
 
-const SNIPPETS: &[(&str, &str, &str)] = &[
-    ("sel", "SELECT *\n  FROM $0", "SELECT * FROM …"),
-    ("selc", "SELECT COUNT(*)\n  FROM $0", "SELECT COUNT(*) FROM …"),
-    ("case", "CASE\n  WHEN $0 THEN \n  ELSE \nEND", "CASE WHEN … END"),
-    ("ins", "INSERT INTO $0 ()\nVALUES ()", "INSERT INTO … VALUES"),
-    ("upd", "UPDATE $0\n   SET \n WHERE ", "UPDATE … SET … WHERE"),
-    ("del", "DELETE FROM $0\n WHERE ", "DELETE FROM … WHERE"),
-    ("cte", "WITH $0 AS (\n  \n)\nSELECT *\n  FROM ", "WITH … AS (…)"),
-    ("lj", "LEFT JOIN $0 ON ", "LEFT JOIN … ON"),
-];
 
 /// How a table goes into the text: bare on the search path, else with
 /// its schema.
@@ -1530,7 +1524,7 @@ fn directive_hints(src: &str, at: usize, d: Dialect, forced: bool) -> Option<Hin
                 continue;
             }
             let kind = if ins.contains('\n') { Kind::Snippet } else { Kind::Keyword };
-            items.push(Item { label: w.to_string(), insert: ins.replace("{i}", lead), kind, detail: t(ru, en).into() });
+            items.push(Item { label: w.to_string(), insert: ins.replace("{i}", ""), kind, detail: t(ru, en).into() });
         }
         return (!items.is_empty()).then_some(Hints { range: start..at, items });
     }
@@ -1889,7 +1883,16 @@ fn hints_here(src: &str, at: usize, d: Dialect, rels: &[Relation], lent: &[Relat
             }
         }
         items.extend(var_items(src, at, d, rels));
-        items.extend(SNIPPETS.iter().map(|(k, body, label)| Item { label: k.to_string(), insert: cased_snippet(body, case), kind: Kind::Snippet, detail: label.to_string() }));
+        // (One's own as written; the program's in the case of the settings.)
+        let own;
+        let snips: &[crate::snippets::Snip] = match db.snippets {
+            Some(s) => s,
+            None => {
+                own = crate::snippets::offered(&crate::snippets::Prefs::default(), d);
+                &own
+            }
+        };
+        items.extend(snips.iter().map(|s| Item { label: s.key.clone(), insert: if s.cased { crate::snippets::cased_body(&s.body, case, d) } else { s.body.clone() }, kind: Kind::Snippet, detail: s.about.clone() }));
         items.extend(super::keywords(d).into_iter().map(|k| Item { label: k.to_string(), insert: case.apply(k), kind: Kind::Keyword, detail: String::new() }));
         items.extend(super::functions(d).into_iter().map(|f| {
             let name = if d == Dialect::ClickHouse { f.to_string() } else { case.apply(f) };
@@ -2052,10 +2055,6 @@ fn subsequence(p: &str, s: &str) -> bool {
     p.chars().all(|c| it.any(|x| x == c))
 }
 
-fn cased_snippet(body: &str, case: Case) -> String {
-    let toks = lex::lex(body, Dialect::Generic);
-    toks.iter().map(|t| if t.kind == Tk::Keyword || t.text(body) == "COUNT" { case.apply(t.text(body)) } else { t.text(body).to_string() }).collect()
-}
 
 #[cfg(test)]
 mod tests {
@@ -2327,7 +2326,10 @@ mod tests {
         };
         let (_, labels, ins) = h("  -- @fo‸").unwrap();
         assert_eq!(labels, ["for"]);
-        assert_eq!(ins, ["for i in $0\n  -- @end for"]);
+        // (The line's indent: put on each next line as the snippet goes in.)
+        assert_eq!(ins, ["for i in $0\n-- @end for"]);
+        let laid = crate::snippets::lay(&ins[0], &crate::snippets::Vars { indent: "  ", ..Default::default() });
+        assert_eq!((laid.text.as_str(), laid.stops), ("for i in \n  -- @end for", vec![vec![9..9]]));
         // An open block: its end first.
         let (_, labels, _) = h("-- @for i in 1..3\nselect 1;\n-- @e‸").unwrap();
         assert_eq!(labels[0], "end for");
