@@ -1970,4 +1970,5 @@ pub const T: &[(&str, &str)] = &[
     ("a materialized view", "widok zmaterializowany"),
     ("a table's partitions and their size", "partycje tabeli i ich rozmiar"),
     ("a table's columns", "kolumny tabeli"),
+    ("there are more: narrow the name down", "jest więcej: doprecyzuj nazwę"),
 ];

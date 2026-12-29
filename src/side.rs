@@ -530,11 +530,15 @@ fn found(app: &mut App, ui: &mut egui::Ui, conn: &str) {
         Some(Some(Ok(v))) => v.clone(),
     };
     let shown = app.session.schema_filters.get(conn).cloned().unwrap_or_default();
-    let hits: Vec<_> = hits.into_iter().filter(|f| f.schema.is_empty() || shown.shows(&f.schema)).collect();
+    let mut hits: Vec<_> = hits.into_iter().filter(|f| f.schema.is_empty() || shown.shows(&f.schema)).collect();
     if hits.is_empty() {
         ui.label(RichText::new(t("ничего не нашлось", "nothing found")).weak().small());
         return;
     }
+    // (The likeliest were kept; shown by schema.)
+    let more = hits.len() > crate::db::FIND_MAX;
+    hits.truncate(crate::db::FIND_MAX);
+    hits.sort_by(|a, b| a.schema.cmp(&b.schema));
     let mut last_schema = None;
     for f in hits {
         if !f.schema.is_empty() && last_schema.as_deref() != Some(f.schema.as_str()) {
@@ -565,6 +569,9 @@ fn found(app: &mut App, ui: &mut egui::Ui, conn: &str) {
             app.open_source_next(conn, f.path.clone(), f.kind, title.clone());
         }
         r.on_hover_text(t("Двойной щелчок — код, Ctrl+щелчок — во вкладке рядом", "Double-click: code; Ctrl+click: in a tab beside"));
+    }
+    if more {
+        ui.label(RichText::new(t("нашлось больше — уточните имя", "there are more: narrow the name down")).weak().small());
     }
 }
 

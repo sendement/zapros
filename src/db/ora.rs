@@ -501,14 +501,18 @@ impl Session for Ora {
         Ok(out)
     }
 
-    fn find_objects(&mut self, q: &str) -> Res<Vec<Found>> {
+    fn find_objects(&mut self, q: &str, shown: &SchemaFilter) -> Res<Vec<Found>> {
+        let shown = super::shown_sql("owner", shown, |s| format!("'{}'", s.replace('\'', "''")));
+        // (Cut after the ordering: ROWNUM beside the conditions takes
+        // whichever rows come first.)
         let rows = self.rows(
-            "SELECT owner, object_name, object_type FROM all_objects
+            &format!("SELECT owner, object_name, object_type FROM (
+             SELECT owner, object_name, object_type FROM all_objects
               WHERE INSTR(UPPER(object_name), UPPER(:1)) > 0
                 AND object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'FUNCTION', 'PROCEDURE', 'PACKAGE', 'SEQUENCE', 'TRIGGER', 'TYPE', 'JOB', 'SYNONYM')
-                AND owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N')
-                AND ROWNUM <= 500
-              ORDER BY owner, object_name",
+                AND owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N'){shown}
+              ORDER BY CASE WHEN UPPER(object_name) = UPPER(:1) THEN 0 WHEN INSTR(UPPER(object_name), UPPER(:1)) = 1 THEN 1 ELSE 2 END, owner, object_name)
+             WHERE ROWNUM <= {}", super::FIND_MAX + 1),
             &[&q],
         )?;
         Ok(rows

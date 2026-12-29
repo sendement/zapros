@@ -1970,4 +1970,5 @@ pub const T: &[(&str, &str)] = &[
     ("a materialized view", "материалдандырылған көрініс"),
     ("a table's partitions and their size", "кесте партициялары және олардың өлшемі"),
     ("a table's columns", "кесте бағандары"),
+    ("there are more: narrow the name down", "тағы бар — атауын нақтылаңыз"),
 ];

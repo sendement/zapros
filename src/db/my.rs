@@ -636,16 +636,19 @@ impl Session for My {
         func(self)
     }
 
-    fn find_objects(&mut self, q: &str) -> Res<Vec<Found>> {
+    fn find_objects(&mut self, q: &str, shown: &SchemaFilter) -> Res<Vec<Found>> {
         let sys = sys_list();
+        let max = super::FIND_MAX + 1;
+        // (The likeliest first; the text's "?" is one: the rest by its place.)
+        let tail = |schema: &str, name: &str| format!("{} ORDER BY char_length({name}) > {}, locate(lower({}), lower({name})) > 1, 1, 2 LIMIT {max}", super::shown_sql(schema, shown, literal), q.chars().count(), literal(&q.replace('?', "_")));
         let mut out = self.found(
-            &format!("SELECT table_schema, table_name, CASE table_type WHEN 'VIEW' THEN 'VIEW' ELSE 'TABLE' END FROM information_schema.tables WHERE locate(lower(?), lower(table_name)) > 0 AND table_schema NOT IN ({sys}) ORDER BY 1, 2 LIMIT 300"),
+            &format!("SELECT table_schema, table_name, CASE table_type WHEN 'VIEW' THEN 'VIEW' ELSE 'TABLE' END FROM information_schema.tables WHERE locate(lower(?), lower(table_name)) > 0 AND table_schema NOT IN ({sys}){}", tail("table_schema", "table_name")),
             q,
             false,
         )?;
-        out.extend(self.found(&format!("SELECT routine_schema, routine_name, routine_type FROM information_schema.routines WHERE locate(lower(?), lower(routine_name)) > 0 AND routine_schema NOT IN ({sys}) ORDER BY 1, 2 LIMIT 200"), q, false)?);
-        out.extend(self.found(&format!("SELECT trigger_schema, trigger_name, 'TRIGGER' FROM information_schema.triggers WHERE locate(lower(?), lower(trigger_name)) > 0 AND trigger_schema NOT IN ({sys}) ORDER BY 1, 2 LIMIT 100"), q, false)?);
-        out.extend(self.found(&format!("SELECT event_schema, event_name, 'EVENT' FROM information_schema.events WHERE locate(lower(?), lower(event_name)) > 0 AND event_schema NOT IN ({sys}) ORDER BY 1, 2 LIMIT 100"), q, false)?);
+        out.extend(self.found(&format!("SELECT routine_schema, routine_name, routine_type FROM information_schema.routines WHERE locate(lower(?), lower(routine_name)) > 0 AND routine_schema NOT IN ({sys}){}", tail("routine_schema", "routine_name")), q, false)?);
+        out.extend(self.found(&format!("SELECT trigger_schema, trigger_name, 'TRIGGER' FROM information_schema.triggers WHERE locate(lower(?), lower(trigger_name)) > 0 AND trigger_schema NOT IN ({sys}){}", tail("trigger_schema", "trigger_name")), q, false)?);
+        out.extend(self.found(&format!("SELECT event_schema, event_name, 'EVENT' FROM information_schema.events WHERE locate(lower(?), lower(event_name)) > 0 AND event_schema NOT IN ({sys}){}", tail("event_schema", "event_name")), q, false)?);
         Ok(out)
     }
 

@@ -3,7 +3,7 @@
 //! functions, procedures, packages, triggers, jobs — as cards), and the
 //! object tree's search of the database by name.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,12 @@ pub struct TreeSearch {
     /// What was asked (typing paused), and when to ask.
     pub q: String,
     pub due: Option<Instant>,
+    /// As typed when `due` was set.
+    pub typed: String,
+    /// Connections with a search on its way, and the schemas each was asked
+    /// about for `q`.
+    pub busy: HashSet<String>,
+    pub asked: HashMap<String, crate::config::SchemaFilter>,
     /// Per connection: None — asked, no answer yet.
     pub hits: HashMap<String, Option<Result<Vec<Found>, String>>>,
 }
@@ -398,7 +404,7 @@ fn ask_db(app: &mut App, ctx: &egui::Context) {
     };
     if app.ensure_live(ctx, &conn, None) {
         if let Some(l) = app.live.get(&conn) {
-            l.meta.send(Req::Search { q: q.clone(), code: true });
+            l.meta.send(Req::Search { q: q.clone(), code: true, shown: Default::default() });
             app.find.db_asked = Some((conn, q));
             app.find.db_hits = None;
         }
@@ -492,25 +498,67 @@ fn cards(app: &mut App, ui: &mut egui::Ui) {
 pub fn tree_tick(app: &mut App, ctx: &egui::Context) {
     let q = app.tree_filter.trim().to_string();
     if q.chars().count() < 2 {
-        app.tree_search = TreeSearch::default();
+        // (What's on its way stays known: the next isn't sent over it.)
+        app.tree_search = TreeSearch { busy: std::mem::take(&mut app.tree_search.busy), ..Default::default() };
         return;
     }
-    if q != app.tree_search.q {
-        if app.tree_search.due.is_none() {
-            app.tree_search.due = Some(Instant::now() + Duration::from_millis(350));
+    let s = &mut app.tree_search;
+    if q != s.q {
+        // (Counted from the last letter: each one puts it off.)
+        if s.typed != q {
+            s.typed = q.clone();
+            s.due = Some(Instant::now() + Duration::from_millis(350));
         }
-        let due = app.tree_search.due.unwrap();
-        if Instant::now() < due {
-            ctx.request_repaint_after(due - Instant::now());
+        if let Some(wait) = s.due.map(|d| d.saturating_duration_since(Instant::now())).filter(|w| !w.is_zero()) {
+            ctx.request_repaint_after(wait);
             return;
         }
-        app.tree_search = TreeSearch { q: q.clone(), due: None, hits: HashMap::new() };
-        for (id, l) in &app.live {
-            if l.state == crate::app::ConnState::Ready {
-                l.meta.send(Req::Search { q: q.clone(), code: false });
-                app.tree_search.hits.insert(id.clone(), None);
-            }
+        s.q = q.clone();
+        s.due = None;
+        s.hits.clear();
+        s.asked.clear();
+    }
+    // Every connection in use is asked, whatever it's up to: its worker
+    // connects first when it must. One at a time each: what's typed since
+    // goes once the last answer's in, not behind a queue of old words.
+    s.busy.retain(|id| app.live.contains_key(id));
+    s.hits.retain(|id, _| app.live.contains_key(id));
+    for (id, l) in &app.live {
+        let shown = app.session.schema_filters.get(id).cloned().unwrap_or_default();
+        if s.hits.contains_key(id) && s.asked.get(id) == Some(&shown) {
+            continue;
         }
+        s.hits.insert(id.clone(), None);
+        if s.busy.insert(id.clone()) {
+            l.meta.send(Req::Search { q: q.clone(), code: false, shown: shown.clone() });
+            s.asked.insert(id.clone(), shown);
+        }
+    }
+}
+
+impl TreeSearch {
+    /// An answer's in: shown if it's still the one waited for.
+    pub fn answered(&mut self, conn: &str, q: &str, found: Result<Vec<Found>, String>) {
+        self.busy.remove(conn);
+        if self.q == q && self.asked.contains_key(conn) {
+            self.hits.insert(conn.to_string(), Some(found));
+        } else {
+            self.hits.remove(conn);
+        }
+    }
+
+    /// Connected again: what failed without it is asked once more.
+    pub fn connected(&mut self, conn: &str) {
+        if matches!(self.hits.get(conn), Some(Some(Err(_)))) {
+            self.hits.remove(conn);
+        }
+    }
+
+    /// The connection starts anew: what was asked of the old one won't come.
+    pub fn restarted(&mut self, conn: &str) {
+        self.busy.remove(conn);
+        self.hits.remove(conn);
+        self.asked.remove(conn);
     }
 }
 

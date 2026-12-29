@@ -1970,4 +1970,5 @@ pub const T: &[(&str, &str)] = &[
     ("a materialized view", "物化视图"),
     ("a table's partitions and their size", "表的分区及其大小"),
     ("a table's columns", "表的列"),
+    ("there are more: narrow the name down", "还有更多：请输入更精确的名称"),
 ];

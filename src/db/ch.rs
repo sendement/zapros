@@ -458,9 +458,11 @@ impl Session for Ch {
         }
     }
 
-    fn find_objects(&mut self, q: &str) -> Res<Vec<Found>> {
+    fn find_objects(&mut self, q: &str, shown: &SchemaFilter) -> Res<Vec<Found>> {
+        let shown = super::shown_sql("database", shown, literal);
+        let (max, lit) = (super::FIND_MAX + 1, literal(q));
         let mut out = Vec::new();
-        for r in self.rows(&format!("SELECT database, name, engine FROM system.tables WHERE positionCaseInsensitive(name, {}) > 0 AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') AND NOT is_temporary ORDER BY database, name LIMIT 500", literal(q)))? {
+        for r in self.rows(&format!("SELECT database, name, engine FROM system.tables WHERE positionCaseInsensitiveUTF8(name, {lit}) > 0 AND database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') AND NOT is_temporary{shown} ORDER BY lowerUTF8(name) != lowerUTF8({lit}), positionCaseInsensitiveUTF8(name, {lit}) > 1, database, name LIMIT {max}"))? {
             let (folder, kind) = match r[2].as_str() {
                 "View" => ("views", ObjKind::View),
                 "MaterializedView" => ("matviews", ObjKind::MatView),
@@ -469,7 +471,7 @@ impl Session for Ch {
             };
             out.push(Found { path: vec![r[0].clone(), folder.into(), r[1].clone()], kind, schema: r[0].clone(), name: r[1].clone(), lines: Vec::new() });
         }
-        for r in self.rows(&format!("SELECT name FROM system.functions WHERE origin = 'SQLUserDefined' AND positionCaseInsensitive(name, {}) > 0", literal(q)))? {
+        for r in self.rows(&format!("SELECT name FROM system.functions WHERE origin = 'SQLUserDefined' AND positionCaseInsensitiveUTF8(name, {lit}) > 0"))? {
             out.push(Found { path: vec!["functions".into(), r[0].clone()], kind: ObjKind::Function, schema: String::new(), name: r[0].clone(), lines: Vec::new() });
         }
         Ok(out)

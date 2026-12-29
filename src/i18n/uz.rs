@@ -1970,4 +1970,5 @@ pub const T: &[(&str, &str)] = &[
     ("a materialized view", "materiallaşgan kóriniş"),
     ("a table's partitions and their size", "jadval partitsiyalari va ularning hajmi"),
     ("a table's columns", "jadval ustunlari"),
+    ("there are more: narrow the name down", "yana bor — nomini aniqlaştiring"),
 ];

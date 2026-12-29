@@ -84,10 +84,10 @@ impl Lite {
 }
 
 impl Lite {
-    /// Objects of sqlite_master matching `cond` (?1: what's looked for).
-    fn master_hits(&self, cond: &str, q: &str) -> Res<Vec<Found>> {
+    /// Objects of sqlite_master matching `cond` (?1: what's looked for); `max` -1: all.
+    fn master_hits(&self, cond: &str, q: &str, max: i64) -> Res<Vec<Found>> {
         Ok(self
-            .rows(&format!("SELECT name, type FROM sqlite_master WHERE {cond} AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 500"), &[q])?
+            .rows(&format!("SELECT name, type FROM sqlite_master WHERE {cond} AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT {max}"), &[q])?
             .into_iter()
             .filter_map(|r| {
                 let (folder, kind) = match r[1].as_str() {
@@ -155,12 +155,14 @@ impl Session for Lite {
         Ok(r.into_iter().next().and_then(|r| r.into_iter().next()).map(|s| s + ";\n").unwrap_or_default())
     }
 
-    fn find_objects(&mut self, q: &str) -> Res<Vec<Found>> {
-        self.master_hits("instr(lower(name), lower(?1)) > 0", q)
+    fn find_objects(&mut self, q: &str, _shown: &SchemaFilter) -> Res<Vec<Found>> {
+        // (Its lower() knows Latin letters only: the case is met here.)
+        let low = q.to_lowercase();
+        Ok(self.master_hits("?1 = ?1", q, -1)?.into_iter().filter(|f| f.name.to_lowercase().contains(&low)).collect())
     }
 
     fn search_code(&mut self, q: &str) -> Res<Vec<Found>> {
-        let mut v = self.master_hits("type IN ('view', 'trigger') AND instr(lower(sql), lower(?1)) > 0", q)?;
+        let mut v = self.master_hits("type IN ('view', 'trigger') AND instr(lower(sql), lower(?1)) > 0", q, 500)?;
         for f in v.iter_mut() {
             let sql = self.rows("SELECT sql FROM sqlite_master WHERE name = ?1", &[&f.name])?.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or_default();
             f.lines = lines_with(&sql, q, 3);

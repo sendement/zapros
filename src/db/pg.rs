@@ -397,15 +397,18 @@ impl Session for Pg {
         })
     }
 
-    fn find_objects(&mut self, q: &str) -> Res<Vec<Found>> {
+    fn find_objects(&mut self, q: &str, shown: &SchemaFilter) -> Res<Vec<Found>> {
         const SYS: &str = "n.nspname not like 'pg\\_%' and n.nspname <> 'information_schema'";
+        let shown = super::shown_sql("n.nspname", shown, literal);
+        let max = super::FIND_MAX + 1;
+        let best = |name: &str| format!("lower({name}) <> lower($1), strpos(lower({name}), lower($1)) > 1, 1, 2 limit {max}");
         let mut out = Vec::new();
-        for r in self.rows(&format!("select n.nspname::text, c.relname::text, c.relkind::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'f', 'v', 'm', 'S') and not c.relispartition and strpos(lower(c.relname), lower($1)) > 0 and {SYS} order by 1, 2 limit 300"), &[q])? {
+        for r in self.rows(&format!("select n.nspname::text, c.relname::text, c.relkind::text from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'f', 'v', 'm', 'S') and not c.relispartition and strpos(lower(c.relname), lower($1)) > 0 and {SYS}{shown} order by {}", best("c.relname")), &[q])? {
             if let Some((folder, kind)) = folder_of(&r[2]) {
                 out.push(Found { path: vec![r[0].clone(), folder.into(), r[1].clone()], kind, schema: r[0].clone(), name: r[1].clone(), lines: Vec::new() });
             }
         }
-        for r in self.rows(&format!("select n.nspname::text, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', p.prokind::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace where strpos(lower(p.proname), lower($1)) > 0 and {SYS} order by 1, 2 limit 200"), &[q])? {
+        for r in self.rows(&format!("select n.nspname::text, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', p.prokind::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace where strpos(lower(p.proname), lower($1)) > 0 and {SYS}{shown} order by {}", best("p.proname")), &[q])? {
             let (folder, kind) = if r[2] == "p" { ("procedures", ObjKind::Procedure) } else { ("functions", ObjKind::Function) };
             out.push(Found { path: vec![r[0].clone(), folder.into(), r[1].clone()], kind, schema: r[0].clone(), name: r[1].clone(), lines: Vec::new() });
         }

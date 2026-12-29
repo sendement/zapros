@@ -9203,3 +9203,49 @@ fn snippets_in_a_notebook_cell() {
     assert!(h.state().rt[&ck].ed.snip.as_ref().is_some_and(|r| r.at == 1), "still in the field");
     assert_eq!(text(&h, 0).trim(), "select 1;");
 }
+
+/// The tree's search asks every connection in use, whatever it was up to
+/// when the typing paused: connecting, or its link just lost.
+#[test]
+fn tree_search_waits_for_the_connection() {
+    let (mut h, _g) = harness("treewait", "select 1;\n", false);
+    let ctx = h.ctx.clone();
+    let hits = |h: &mut Harness<'static, App>| -> Vec<String> {
+        for _ in 0..60 {
+            settle(h);
+            if let Some(Some(r)) = h.state().tree_search.hits.get("lite") {
+                return r.as_ref().unwrap().iter().map(|f| f.name.clone()).collect();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Vec::new()
+    };
+    // Typed first, connected after.
+    h.state_mut().live.remove("lite");
+    h.state_mut().tree_filter = "order".into();
+    settle(&mut h);
+    std::thread::sleep(Duration::from_millis(400));
+    settle(&mut h);
+    assert!(h.state().tree_search.q == "order" && h.state().tree_search.hits.is_empty(), "nobody to ask yet");
+    h.state_mut().ensure_live(&ctx, "lite", None);
+    assert!(hits(&mut h).contains(&"orders".to_string()), "connected after the typing");
+    // Its link lost, by the state shown: asked all the same.
+    h.state_mut().live.get_mut("lite").unwrap().state = crate::app::ConnState::Failed("lost".into());
+    h.state_mut().tree_filter = "big_".into();
+    settle(&mut h);
+    std::thread::sleep(Duration::from_millis(400));
+    settle(&mut h);
+    assert_eq!(hits(&mut h), ["big_orders"], "after a lost link");
+    // An answer to a word typed over is not taken for the new one's.
+    h.state_mut().tree_filter = "customers".into();
+    settle(&mut h);
+    std::thread::sleep(Duration::from_millis(400));
+    settle(&mut h);
+    h.state_mut().tree_search.answered("lite", "big_", Ok(Vec::new()));
+    settle(&mut h);
+    assert!(hits(&mut h).contains(&"customers".to_string()));
+    // A failed one: asked again once connected.
+    h.state_mut().tree_search.hits.insert("lite".into(), Some(Err("no link".into())));
+    h.state_mut().tree_search.connected("lite");
+    assert!(hits(&mut h).contains(&"customers".to_string()), "again after the failure");
+}

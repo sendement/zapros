@@ -179,7 +179,7 @@ fn mysql() {
     assert_eq!(t.args.iter().map(|a| (a.name.as_str(), a.mode.as_str())).collect::<Vec<_>>(), [("p_id", "IN"), ("p_n", "OUT")]);
     assert_eq!(s.locate(None, "big_orders", false).unwrap().unwrap().1, ObjKind::View);
     assert_eq!(s.locate(None, "vip", true).unwrap().unwrap().0, p(&["shop", "functions", "vip"]));
-    assert!(s.find_objects("cust").unwrap().iter().any(|f| f.name == "customers"));
+    assert!(s.find_objects("cust", &Default::default()).unwrap().iter().any(|f| f.name == "customers"));
     assert!(s.search_code("row_count").unwrap().iter().any(|f| f.name == "touch_customer" && !f.lines.is_empty()));
     // The errors: in plain words, at their place.
     let sql = "select o.totl from orders o";
@@ -471,7 +471,7 @@ fn designer_on_real_servers() {
 fn searches_on_real_servers() {
     if let Some((sp, pw)) = spec("ZAPROS_TEST_PG", Kind::Postgres) {
         let mut s = open(&sp, &pw).unwrap();
-        let f = s.find_objects("ORDER").unwrap();
+        let f = s.find_objects("ORDER", &Default::default()).unwrap();
         assert!(f.iter().any(|x| x.name == "orders" && x.kind == ObjKind::Table && x.path == ["public", "tables", "orders"]), "{f:?}");
         let c = s.search_code("orders").unwrap();
         assert!(c.iter().any(|x| x.kind == ObjKind::Function && !x.lines.is_empty()), "{c:?}");
@@ -479,7 +479,7 @@ fn searches_on_real_servers() {
     }
     if let Some((sp, pw)) = spec("ZAPROS_TEST_CH", Kind::ClickHouse) {
         let mut s = open(&sp, &pw).unwrap();
-        let f = s.find_objects("even").unwrap();
+        let f = s.find_objects("even", &Default::default()).unwrap();
         assert!(f.iter().any(|x| x.name == "events"), "{f:?}");
         let c = s.search_code("events").unwrap();
         println!("ch code: {:?}", c.iter().map(|x| (&x.name, x.kind, &x.lines)).collect::<Vec<_>>());
@@ -488,7 +488,7 @@ fn searches_on_real_servers() {
         let mut s = open(&sp, &pw).unwrap();
         // A package of the test user's own (it sees no other schema's).
         s.run("CREATE OR REPLACE PACKAGE zapros_search_pkg AS\n  -- counts the orders\n  FUNCTION n RETURN NUMBER;\nEND zapros_search_pkg;", &mut Fetch::limit(0), &mut |_| {}).unwrap();
-        let f = s.find_objects("search_pkg").unwrap();
+        let f = s.find_objects("search_pkg", &Default::default()).unwrap();
         assert!(f.iter().any(|x| x.kind == ObjKind::Package && x.path[1] == "packages" && x.name == "ZAPROS_SEARCH_PKG"), "{f:?}");
         let c = s.search_code("counts the ORDERS").unwrap();
         assert!(c.iter().any(|x| x.kind == ObjKind::Package && x.lines.first().is_some_and(|l| l.0 == 2 && l.1.contains("counts the orders"))), "{c:?}");
@@ -2201,4 +2201,88 @@ fn built_in_snippets_run_on_real_servers() {
         tried("oracle", &|| run(Kind::Oracle, Oracle, own, &["create table zsn_t (id number primary key, col number, val number)", "create table zsn_s (id number primary key, col number)"], &away, &errors, &sp, &pw));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// The search by name looks in the schemas shown (its limit doesn't fill up
+/// with the others'), the likeliest first; a session dropped by the server
+/// is made anew under it.
+#[test]
+fn tree_search_by_schemas_and_over_a_drop() {
+    use crate::config::SchemaFilter;
+    let only = |n: &str| SchemaFilter { only: true, names: vec![n.into()] };
+    let but = |n: &str| SchemaFilter { only: false, names: vec![n.into()] };
+    let names = |v: &[Found]| v.iter().map(|f| f.name.to_lowercase()).collect::<Vec<_>>();
+    let ask = |w: &Worker, rx: &Receiver<Event>, q: &str, shown: SchemaFilter| {
+        w.send(Req::Search { q: q.into(), code: false, shown });
+        wait_for(rx, |w| match w {
+            What::Searched { found, .. } => Some(found),
+            _ => None,
+        })
+    };
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_PG", Kind::Postgres) {
+        let mut s = open(&sp, &pw).unwrap();
+        let away = "drop schema if exists zts_a cascade; drop schema if exists zts_z cascade";
+        let run = |s: &mut dyn Session, q: &str| q.split("; ").for_each(|q| drop(s.run_limit(q, 0, &mut |_| {}).unwrap()));
+        run(&mut *s, away);
+        run(&mut *s, "create schema zts_a; create schema zts_z; create view zts_z.a_ztsname as select 1; create view zts_z.ztsname as select 1");
+        s.run_limit("do $$ begin for i in 1..620 loop execute 'create view zts_a.b_ztsname_' || i || ' as select 1'; end loop; end $$", 0, &mut |_| {}).unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let w = Worker::spawn(sp.clone(), pw.clone(), tx, egui::Context::default());
+        let all = ask(&w, &rx, "ztsname", Default::default());
+        let one = ask(&w, &rx, "ZTSNAME", only("zts_z"));
+        let none = ask(&w, &rx, "ztsname", SchemaFilter { only: true, names: Vec::new() });
+        let rest = ask(&w, &rx, "ztsname", but("zts_a"));
+        // Its session ended by the server: the next search comes all the same.
+        let ended = count(&mut *s, "select count(pg_terminate_backend(pid)) from pg_stat_activity where pid <> pg_backend_pid() and query like '%''zts_a''%'");
+        assert_eq!(ended, "1", "the worker's session ended");
+        let after = ask(&w, &rx, "ztsname", only("zts_z"));
+        run(&mut *s, away);
+        let all = all.unwrap();
+        assert_eq!((all.len(), all[0].name.as_str()), (FIND_MAX + 1, "ztsname"), "the name itself first");
+        assert_eq!(names(&one.unwrap()), ["ztsname", "a_ztsname"]);
+        assert_eq!(names(&rest.unwrap()), ["ztsname", "a_ztsname"]);
+        assert!(none.unwrap().is_empty());
+        assert_eq!(names(&after.unwrap()), ["ztsname", "a_ztsname"], "after the drop");
+    }
+    if let Some((sp, pw)) = spec("ZAPROS_TEST_ORA", Kind::Oracle) {
+        let mut s = open(&sp, &pw).unwrap();
+        let own = sp.user.to_uppercase();
+        let away = ["drop view a_ztsname", "drop view ztsname"];
+        for q in away {
+            s.run_limit(q, 0, &mut |_| {}).ok();
+        }
+        for q in ["create view a_ztsname as select 1 x from dual", "create view ztsname as select 1 x from dual"] {
+            s.run_limit(q, 0, &mut |_| {}).unwrap();
+        }
+        let got: Vec<_> = [Default::default(), only(&own), but("O'NE"), but(&own)].iter().map(|f| s.find_objects("ztsName", f)).collect();
+        let many = SchemaFilter { only: true, names: (0..1500).map(|k| format!("S{k}")).chain([own.clone()]).collect() };
+        let long = s.find_objects("ztsname", &many);
+        for q in away {
+            s.run_limit(q, 0, &mut |_| {}).ok();
+        }
+        for (k, f) in got.into_iter().enumerate() {
+            assert_eq!(names(&f.unwrap()), if k == 3 { vec![] } else { vec!["ztsname", "a_ztsname"] }, "{k}");
+        }
+        assert_eq!(names(&long.unwrap()), ["ztsname", "a_ztsname"]);
+    }
+    for (var, kind) in [("ZAPROS_TEST_MY", Kind::MySql), ("ZAPROS_TEST_CH", Kind::ClickHouse)] {
+        let Some((sp, pw)) = spec(var, kind) else { continue };
+        let mut s = open(&sp, &pw).unwrap();
+        let away = ["drop view if exists a_ztsname", "drop view if exists ztsname"];
+        for q in away {
+            s.run_limit(q, 0, &mut |_| {}).unwrap();
+        }
+        for q in ["create view a_ztsname as select 1 as x", "create view ztsname as select 1 as x"] {
+            s.run_limit(q, 0, &mut |_| {}).unwrap();
+        }
+        let got: Vec<_> = [Default::default(), only(&sp.database), but("o'ne"), but(&sp.database)].iter().map(|f| s.find_objects("ztsName", f)).collect();
+        let odd = s.find_objects("zts?'\\", &only(&sp.database));
+        for q in away {
+            s.run_limit(q, 0, &mut |_| {}).unwrap();
+        }
+        for (k, f) in got.into_iter().enumerate() {
+            assert_eq!(names(&f.unwrap()), if k == 3 { vec![] } else { vec!["ztsname", "a_ztsname"] }, "{kind:?} {k}");
+        }
+        assert!(odd.unwrap().is_empty());
+    }
 }

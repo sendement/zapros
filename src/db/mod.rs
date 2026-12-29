@@ -13,6 +13,7 @@ pub mod pg;
 pub mod lite;
 pub mod my;
 
+use crate::config::SchemaFilter;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -476,7 +477,7 @@ pub trait Session: Send {
     }
     /// Objects whose names hold `q` (any case), every schema the session
     /// sees but the system's.
-    fn find_objects(&mut self, _q: &str) -> Res<Vec<Found>> {
+    fn find_objects(&mut self, _q: &str, _shown: &SchemaFilter) -> Res<Vec<Found>> {
         Ok(Vec::new())
     }
     /// Objects whose code holds `q` (views, functions, procedures,
@@ -627,6 +628,37 @@ pub struct Found {
     pub lines: Vec<(usize, String)>,
 }
 
+/// Most objects a search by name shows (one more is asked for, to tell
+/// there are more).
+pub const FIND_MAX: usize = 500;
+
+/// The likeliest first (the name itself, then those beginning with it), cut
+/// to one over `FIND_MAX`.
+fn best_first(mut v: Vec<Found>, q: &str) -> Vec<Found> {
+    let q = q.to_lowercase();
+    let rank = |f: &Found| {
+        let n = f.name.to_lowercase();
+        if n.split('(').next() == Some(q.as_str()) { 0 } else if n.starts_with(&q) { 1 } else { 2 }
+    };
+    v.sort_by_cached_key(rank);
+    v.truncate(FIND_MAX + 1);
+    v
+}
+
+/// SQL keeping the rows of the schemas shown: " and col in ('a', 'b')"
+/// (nothing when all are).
+fn shown_sql(col: &str, f: &SchemaFilter, literal: impl Fn(&str) -> String) -> String {
+    if !f.active() {
+        return String::new();
+    }
+    if f.names.is_empty() {
+        return " AND 1 = 0".into();
+    }
+    // (Oracle takes at most 1000 in a list.)
+    let lists: Vec<String> = f.names.chunks(900).map(|c| format!("{col} {}IN ({})", if f.only { "" } else { "NOT " }, c.iter().map(|n| literal(n)).collect::<Vec<_>>().join(", "))).collect();
+    format!(" AND ({})", lists.join(if f.only { " OR " } else { " AND " }))
+}
+
 /// The lines of `text` holding `q` (any case): at most `n`, with their
 /// numbers.
 pub fn lines_with(text: &str, q: &str, n: usize) -> Vec<(usize, String)> {
@@ -714,7 +746,8 @@ pub enum Req {
     /// Where a name in the code leads (Ctrl+click).
     Locate { schema: Option<String>, name: String, call: bool },
     /// Objects by name (`code`: false) or by what their code holds.
-    Search { q: String, code: bool },
+    /// `shown`: the schemas looked in (by name only).
+    Search { q: String, code: bool, shown: SchemaFilter },
     /// A designer's statements, one after another (stops at a failure).
     Apply { key: String, stmts: Vec<String> },
     /// A table made from a file: `make` (CREATE, indexes), then `rows`
@@ -1500,13 +1533,21 @@ fn work(spec: Spec, password: Arc<crate::pw::Pass>, rx: Receiver<Req>, events: S
                 }
                 tell(What::Described { key, def: def.map_err(|f| f.message) });
             }
-            Req::Search { q, code } => {
-                let found = if ensure(&mut session) {
+            Req::Search { q, code, shown } => {
+                let mut found = Err(Failure::new("no connection"));
+                // (The link found dead by the search itself: once more on a
+                // new one.)
+                for _ in 0..2 {
+                    if !ensure(&mut session) {
+                        break;
+                    }
                     let s = session.as_mut().unwrap();
-                    if code { s.search_code(&q) } else { s.find_objects(&q) }
-                } else {
-                    Err(Failure::new("no connection"))
-                };
+                    found = if code { s.search_code(&q) } else { s.find_objects(&q, &shown).map(|v| best_first(v, &q)) };
+                    if !found.as_ref().is_err_and(|f| f.lost) {
+                        break;
+                    }
+                    session = None;
+                }
                 tell(What::Searched { q, code, found: found.map_err(|f| f.message) });
             }
             Req::Values { schema, table, column, sql } => {

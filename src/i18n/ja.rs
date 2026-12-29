@@ -1970,4 +1970,5 @@ pub const T: &[(&str, &str)] = &[
     ("a materialized view", "マテリアライズドビュー"),
     ("a table's partitions and their size", "テーブルのパーティションとそのサイズ"),
     ("a table's columns", "テーブルの列"),
+    ("there are more: narrow the name down", "ほかにもあります：名前を絞り込んでください"),
 ];

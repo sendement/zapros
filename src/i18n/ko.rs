@@ -1970,4 +1970,5 @@ pub const T: &[(&str, &str)] = &[
     ("a materialized view", "구체화된 뷰"),
     ("a table's partitions and their size", "테이블 파티션과 크기"),
     ("a table's columns", "테이블 열"),
+    ("there are more: narrow the name down", "더 있습니다: 이름을 더 정확히 입력하세요"),
 ];

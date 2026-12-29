@@ -770,6 +770,7 @@ impl App {
         // (What the tree had stays shown, looked at again once drawn.)
         self.mark_stale(&id, &[]);
         let seats = [(String::new(), Seat { worker: common, auto: crate::seats::starts_auto(&spec), pending: false, up: false })].into();
+        self.tree_search.restarted(&id);
         self.live.insert(id, Live { spec, pass, pw: Default::default(), pw_until: None, seats, scopes, meta, state: ConnState::Connecting, version: String::new(), rels: Arc::default(), routines: Arc::default(), known: Arc::default(), rels_version: 0, rels_loading: false, keys: Arc::default(), parts: Arc::default(), parts_asked: HashMap::new(), values: Arc::default(), values_asked: HashMap::new(), about: Arc::default(), about_asked: HashMap::new() });
     }
 
@@ -2240,6 +2241,9 @@ impl App {
                     let first = l.state != ConnState::Ready;
                     l.state = ConnState::Ready;
                     l.version = version;
+                    if from_meta {
+                        self.tree_search.connected(&ev.conn);
+                    }
                     if from_meta && first {
                         let conn = ev.conn.clone();
                         self.request_children(&conn, Vec::new());
@@ -2575,8 +2579,8 @@ impl App {
                         if self.find.db_asked.as_ref().is_some_and(|(c, aq)| *c == ev.conn && *aq == q) {
                             self.find.db_hits = Some(found);
                         }
-                    } else if self.tree_search.q == q {
-                        self.tree_search.hits.insert(ev.conn.clone(), Some(found));
+                    } else {
+                        self.tree_search.answered(&ev.conn, &q, found);
                     }
                 }
                 What::Located { name, found } => match found {
