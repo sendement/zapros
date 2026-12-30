@@ -633,7 +633,8 @@ fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>)
                 None => ground(&v, if hot { 0.24 } else { 0.2 }),
             };
             let ink = ink_on(top);
-            egui::Frame::NONE.fill(fill).stroke(Stroke::new(1.5, c.color)).corner_radius(ROUND).show(ui, |ui| {
+            // (The outline goes over the edge of what's filled: no gap between.)
+            let all = egui::Frame::NONE.fill(fill).corner_radius(ROUND).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
                 let band = ui.painter().add(egui::Shape::Noop);
@@ -652,21 +653,39 @@ fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>)
                         };
                         let name = format!("{}: {}", t("Срочность", "Urgency"), grade.map_or(t("Не задана", "Not set").to_string(), Urgency::title));
                         d.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-                        let d = d.on_hover_text(&name);
-                        egui::Popup::menu(&d).show(|ui| {
-                            if let Some(u) = urgency_items(app, ui, &c.card.urgency) {
-                                acts.push(Act::Urgency(c.id.clone(), u));
-                            }
-                        });
+                        let mut menu = |r: egui::Response| {
+                            let r = r.on_hover_text(&name);
+                            egui::Popup::menu(&r).show(|ui| {
+                                if let Some(u) = urgency_items(app, ui, &c.card.urgency) {
+                                    acts.push(Act::Urgency(c.id.clone(), u));
+                                }
+                            });
+                        };
+                        menu(d);
                         if c.running {
                             ui.add(egui::Spinner::new().size(12.0).color(ink));
                         }
                         let title = RichText::new(&c.title).strong().size(14.5).color(if done { crate::themes::mix(top, ink, 0.75) } else { ink });
-                        let w = ui.available_width() - if rest { 19.0 } else { 0.0 };
+                        // The grade's name on the right, like a button.
+                        let tag = grade.map(|u| {
+                            let mut job = egui::text::LayoutJob::simple_singleline(u.title().to_string(), egui::FontId::proportional(11.0), ink);
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(ui.available_width() * 0.4);
+                            ui.fonts_mut(|f| f.layout_job(job))
+                        });
+                        let w = ui.available_width() - if rest { 19.0 } else { 0.0 } - tag.as_ref().map_or(0.0, |g| g.size().x + 12.0 + 5.0);
                         ui.allocate_ui_with_layout(Vec2::new(w, 18.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.set_width(w);
                             ui.add(egui::Label::new(title).wrap().selectable(false));
                         });
+                        if let Some(g) = tag {
+                            let (at, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 12.0, 18.0), egui::Sense::click());
+                            let far = if ink == Color32::WHITE { Color32::BLACK } else { Color32::WHITE };
+                            let back = crate::themes::mix(top, far, if r.hovered() { 0.4 } else { 0.25 });
+                            ui.painter().rect(at, 5.0, back, Stroke::new(1.0, crate::themes::mix(top, ink, if r.hovered() { 0.8 } else { 0.5 })), egui::StrokeKind::Inside);
+                            ui.painter().galley(at.center() - g.size() / 2.0, g, ink);
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+                            menu(r);
+                        }
                         if rest {
                             let (r, hit) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), egui::Sense::click());
                             let turn = ui.ctx().animate_bool_responsive(hit.id.with("turn"), !c.card.folded);
@@ -707,6 +726,7 @@ fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>)
                     }
                 });
             });
+            ui.painter().rect_stroke(all.response.rect, ROUND, Stroke::new(1.5, c.color), egui::StrokeKind::Inside);
         })
         .response;
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &c.title));
