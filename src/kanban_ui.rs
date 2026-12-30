@@ -595,7 +595,23 @@ fn archive_column(app: &mut App, col: &str) {
     }
 }
 
-/// A card: how urgent and its name, its text (words, framed blocks of code),
+/// How round a card and its text are.
+const ROUND: u8 = 9;
+
+/// A card's ground: the panel's, lifted towards the text's colour.
+fn ground(v: &egui::Visuals, k: f32) -> Color32 {
+    crate::themes::mix(v.panel_fill, v.text_color(), k)
+}
+
+/// Black or white, whichever is read better on a colour.
+fn ink_on(c: Color32) -> Color32 {
+    let l = |x: u8| (x as f32 / 255.0).powf(2.2);
+    let bright = 0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b());
+    // (White is kept a little longer than the bare contrast says.)
+    if bright > 0.3 { Color32::from_rgb(20, 20, 20) } else { Color32::WHITE }
+}
+
+/// A card: a band of its urgency's colour with its name, its text (words, framed blocks of code),
 /// its marks, its children; outlined in its colour.
 fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>) -> egui::Response {
     let v = ui.visuals().clone();
@@ -609,57 +625,87 @@ fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>)
             if carried {
                 ui.multiply_opacity(0.4);
             }
-            let fill = crate::themes::mix(v.panel_fill, v.text_color(), if hot { 0.13 } else { 0.09 });
-            egui::Frame::NONE.fill(fill).stroke(Stroke::new(1.5, c.color)).corner_radius(6).inner_margin(egui::Margin { left: 9, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {
+            let fill = ground(&v, if hot { 0.13 } else { 0.09 });
+            let grade = app.urgency_of(&c.card);
+            // (A finished one's isn't as bright.)
+            let top = match grade {
+                Some(u) => crate::themes::mix(fill, rgb(u.color), if done { 0.4 } else { 0.85 }),
+                None => ground(&v, if hot { 0.24 } else { 0.2 }),
+            };
+            let ink = ink_on(top);
+            egui::Frame::NONE.fill(fill).stroke(Stroke::new(1.5, c.color)).corner_radius(ROUND).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
-                if let Some((p, color)) = &c.parent {
-                    ui.add(egui::Label::new(RichText::new(format!("↳ {p}")).small().color(*color)).truncate().selectable(false)).on_hover_text(t("Дочерняя карточка", "A child card"));
-                }
-                ui.horizontal_top(|ui| {
-                    let grade = app.urgency_of(&c.card);
-                    let (at, d) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), egui::Sense::click());
-                    match grade {
-                        Some(u) => ui.painter().circle_filled(at.center(), 6.0, rgb(u.color)),
-                        None => ui.painter().circle_stroke(at.center(), 5.5, Stroke::new(1.2, v.weak_text_color())),
-                    };
-                    let name = format!("{}: {}", t("Срочность", "Urgency"), grade.map_or(t("Не задана", "Not set").to_string(), Urgency::title));
-                    d.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-                    let d = d.on_hover_text(&name);
-                    egui::Popup::menu(&d).show(|ui| {
-                        if let Some(u) = urgency_items(app, ui, &c.card.urgency) {
-                            acts.push(Act::Urgency(c.id.clone(), u));
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                let band = ui.painter().add(egui::Shape::Noop);
+                let head = egui::Frame::NONE.inner_margin(egui::Margin { left: 9, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some((p, _)) = &c.parent {
+                        ui.add(egui::Label::new(RichText::new(format!("↳ {p}")).small().color(crate::themes::mix(top, ink, 0.8))).truncate().selectable(false)).on_hover_text(t("Дочерняя карточка", "A child card"));
+                        ui.add_space(2.0);
+                    }
+                    ui.horizontal_top(|ui| {
+                        let (at, d) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), egui::Sense::click());
+                        let line = Stroke::new(1.5, ink);
+                        match grade {
+                            Some(u) => ui.painter().circle(at.center(), 5.5, rgb(u.color), line),
+                            None => ui.painter().circle_stroke(at.center(), 5.5, line),
+                        };
+                        let name = format!("{}: {}", t("Срочность", "Urgency"), grade.map_or(t("Не задана", "Not set").to_string(), Urgency::title));
+                        d.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+                        let d = d.on_hover_text(&name);
+                        egui::Popup::menu(&d).show(|ui| {
+                            if let Some(u) = urgency_items(app, ui, &c.card.urgency) {
+                                acts.push(Act::Urgency(c.id.clone(), u));
+                            }
+                        });
+                        if c.running {
+                            ui.add(egui::Spinner::new().size(12.0).color(ink));
+                        }
+                        let title = RichText::new(&c.title).strong().size(14.5).color(if done { crate::themes::mix(top, ink, 0.75) } else { ink });
+                        let w = ui.available_width() - if rest { 19.0 } else { 0.0 };
+                        ui.allocate_ui_with_layout(Vec2::new(w, 18.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_width(w);
+                            ui.add(egui::Label::new(title).wrap().selectable(false));
+                        });
+                        if rest {
+                            let (r, hit) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), egui::Sense::click());
+                            let turn = ui.ctx().animate_bool_responsive(hit.id.with("turn"), !c.card.folded);
+                            crate::ui::paint_chevron(ui.painter(), r.center(), 8.5, turn, if hit.hovered() { ink } else { crate::themes::mix(top, ink, 0.8) });
+                            if hit.on_hover_text(if c.card.folded { t("Развернуть", "Unfold") } else { t("Свернуть", "Fold") }).clicked() {
+                                acts.push(Act::Hide(c.id.clone()));
+                            }
                         }
                     });
-                    if c.running {
-                        ui.add(egui::Spinner::new().size(12.0));
-                    }
-                    let mut title = RichText::new(&c.title).strong().size(14.5);
-                    if done {
-                        title = title.color(v.weak_text_color());
-                    }
-                    let w = ui.available_width() - if rest { 19.0 } else { 0.0 };
-                    ui.allocate_ui_with_layout(Vec2::new(w, 18.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_width(w);
-                        ui.add(egui::Label::new(title).wrap().selectable(false));
-                    });
-                    if rest && crate::ui::chevron(ui, !c.card.folded).on_hover_text(if c.card.folded { t("Развернуть", "Unfold") } else { t("Свернуть", "Fold") }).clicked() {
-                        acts.push(Act::Hide(c.id.clone()));
-                    }
                 });
                 let shown = if c.card.folded { &c.bits[..first] } else { &c.bits[..] };
-                if !shown.is_empty() {
-                    ui.scope(|ui| {
-                        ui.style_mut().interaction.selectable_labels = false;
-                        if let Some(b) = bits_view(app, ui, shown, &c.card.shut, c.dialect, 0.9) {
-                            acts.push(Act::Shut(c.id.clone(), b));
-                        }
-                    });
+                let below = !shown.is_empty() || marked(c) || (!c.card.folded && !c.kids.is_empty());
+                // The band goes on behind the text's round corners.
+                let mut b = head.response.rect;
+                let mut round = egui::CornerRadius::same(ROUND);
+                if below {
+                    b.max.y += ROUND as f32;
+                    (round.sw, round.se) = (0, 0);
                 }
-                marks(app, ui, c, done);
-                if !c.card.folded {
-                    kids(app, ui, c, acts);
+                ui.painter().set(band, egui::Shape::rect_filled(b, round, top));
+                if !below {
+                    return;
                 }
+                egui::Frame::NONE.fill(fill).corner_radius(ROUND).inner_margin(egui::Margin { left: 9, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    if !shown.is_empty() {
+                        ui.scope(|ui| {
+                            ui.style_mut().interaction.selectable_labels = false;
+                            if let Some(b) = bits_view(app, ui, shown, &c.card.shut, c.dialect, 0.9, fill) {
+                                acts.push(Act::Shut(c.id.clone(), b));
+                            }
+                        });
+                    }
+                    marks(app, ui, c, done);
+                    if !c.card.folded {
+                        kids(app, ui, c, acts);
+                    }
+                });
             });
         })
         .response;
@@ -715,8 +761,11 @@ fn sql_job(text: &str, d: crate::sql::Dialect, settings: &crate::config::Setting
 
 /// A card's text laid out: Markdown, the SQL coloured in its frames, each
 /// folded by its arrow (which one was, now).
-fn bits_view(app: &App, ui: &mut egui::Ui, bits: &[Piece], shut: &[String], d: crate::sql::Dialect, k: f32) -> Option<String> {
+fn bits_view(app: &App, ui: &mut egui::Ui, bits: &[Piece], shut: &[String], d: crate::sql::Dialect, k: f32, ground: Color32) -> Option<String> {
     let mut hit = None;
+    // Code: a little darker than what it lies on.
+    let code = crate::themes::mix(ground, Color32::BLACK, if ui.visuals().dark_mode { 0.25 } else { 0.06 });
+    ui.visuals_mut().code_bg_color = code;
     for b in bits {
         match b.kind {
             CellKind::Markdown => {
@@ -732,7 +781,7 @@ fn bits_view(app: &App, ui: &mut egui::Ui, bits: &[Piece], shut: &[String], d: c
                 let closed = shut.contains(&b.id);
                 let v = ui.visuals();
                 let line = Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color);
-                egui::Frame::NONE.fill(v.extreme_bg_color).stroke(line).corner_radius(4).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+                egui::Frame::NONE.fill(code).stroke(line).corner_radius(6).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let size = app.settings.font_size * k * 0.92;
                     let text = b.text.trim_matches('\n');
@@ -759,10 +808,15 @@ fn bits_view(app: &App, ui: &mut egui::Ui, bits: &[Piece], shut: &[String], d: c
     hit
 }
 
+/// Whether a card has any marks to show.
+fn marked(c: &View) -> bool {
+    !c.card.labels.is_empty() || c.card.due().is_some() || c.checks.1 > 0
+}
+
 /// A card's labels, its date, what's done of it.
 fn marks(app: &App, ui: &mut egui::Ui, c: &View, done: bool) {
     let due = c.card.due();
-    if c.card.labels.is_empty() && due.is_none() && c.checks.1 == 0 {
+    if !marked(c) {
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -1047,15 +1101,23 @@ fn card_window(app: &mut App, ctx: &egui::Context) {
         let h = (ui.available_height() - ui.data(|d| d.get_temp::<f32>(below)).unwrap_or(guess)).max(120.0);
         egui::ScrollArea::vertical().id_salt(("kanban-text", e.write)).max_height(h).min_scrolled_height(h).auto_shrink([false, false]).show(ui, |ui| {
             if e.write && types {
+                let w = &mut ui.visuals_mut().widgets;
+                for x in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.noninteractive] {
+                    x.corner_radius = ROUND.into();
+                }
                 typed |= text_edit(app, ui, &mut e, dialect, h);
                 return;
             }
             {
                 let bits = tab.map(|x| kanban::pieces(x, 1000)).unwrap_or_default();
-                if bits.is_empty() {
-                    ui.label(RichText::new(t("Пока пусто", "Nothing here yet")).weak());
-                }
-                let r = ui.scope(|ui| shut_now = bits_view(app, ui, &bits, &e.new.card.shut, dialect, 1.0)).response;
+                let fill = ground(ui.visuals(), 0.09);
+                let r = egui::Frame::NONE.fill(fill).corner_radius(ROUND).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(ui.available_width(), h - 16.0));
+                    if bits.is_empty() {
+                        ui.label(RichText::new(t("Пока пусто", "Nothing here yet")).weak());
+                    }
+                    shut_now = bits_view(app, ui, &bits, &e.new.card.shut, dialect, 1.0, fill);
+                }).response;
                 if types && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) && r.contains_pointer() {
                     (e.write, e.focus) = (true, true);
                 }
@@ -1192,7 +1254,7 @@ fn text_edit(app: &App, ui: &mut egui::Ui, e: &mut Edit, d: crate::sql::Dialect,
     };
     let rows = (h / (size * 1.35)).floor().max(4.0) as usize;
     let hint = t("Markdown; код — между ```sql и ```", "Markdown; code goes between ```sql and ```");
-    let r = ui.add(egui::TextEdit::multiline(&mut e.new.text).id(id).hint_text(hint).desired_rows(rows).desired_width(f32::INFINITY).lock_focus(true).layouter(&mut layouter));
+    let r = ui.add(egui::TextEdit::multiline(&mut e.new.text).id(id).background_color(ground(ui.visuals(), 0.09)).hint_text(hint).desired_rows(rows).desired_width(f32::INFINITY).lock_focus(true).layouter(&mut layouter));
     changed |= r.changed();
     changed |= crate::notebook_ui::md_menu(&ctx, &r, id, &mut e.new.text);
     if !changed && e.focus {

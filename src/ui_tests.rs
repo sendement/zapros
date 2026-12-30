@@ -9310,6 +9310,11 @@ fn kanban_of_the_tabs() {
     assert_eq!(ws(&h, "Витрина продаж").tabs[2].notebook.as_ref().unwrap().cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Сравнить суммы", "select sum(total) from orders"]);
     settle(&mut h);
     shot(&mut h, "kanban-cards");
+    let theme = std::mem::replace(&mut h.state_mut().settings.theme, crate::config::ThemePref::Light);
+    settle(&mut h);
+    shot(&mut h, "kanban-light");
+    h.state_mut().settings.theme = theme;
+    settle(&mut h);
     // Carried to "On review" by the mouse; taken back.
     let card = |h: &Harness<'static, App>, k: &str| told(h, egui::Id::new(("kanban-card", k)));
     let col = |h: &Harness<'static, App>, k: usize| told(h, egui::Id::new(("kanban-col", k)));
