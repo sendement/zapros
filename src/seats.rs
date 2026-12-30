@@ -204,7 +204,7 @@ impl App {
         let running = |key: &str, sid: &str| self.rt.get(key).and_then(|r| r.run.as_ref()).is_some_and(|r| r.conn == conn && r.seat == sid);
         for (wi, ws) in self.session.workspaces.iter().enumerate() {
             for tab in &ws.tabs {
-                if tab.board.is_some() || tab.dash.is_some() || self.tab_conn(ws, tab).as_deref() != Some(conn) {
+                if tab.board.is_some() || tab.dash.is_some() || tab.kanban || self.tab_conn(ws, tab).as_deref() != Some(conn) {
                     continue;
                 }
                 let title = self.user_title(ws, tab);

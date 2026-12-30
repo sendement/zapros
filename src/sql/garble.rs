@@ -94,7 +94,8 @@ fn once(run: &str, src: &str, r: &Range<usize>) -> Option<(String, How)> {
         if right == UTF_8 {
             // A UTF-8 "И" (D0 98) read as Windows-1251 often loses its
             // 0x98 (no letter there): put it back.
-            if wrong == WINDOWS_1251 {
+            // (Nothing but "Р": a date's mask, "РРРР-ММ-ДД", not a word.)
+            if wrong == WINDOWS_1251 && run.chars().any(|c| c != 'Р') {
                 bytes = mend_i(&bytes);
             }
             let Ok(s) = std::str::from_utf8(&bytes) else { continue };
@@ -395,6 +396,7 @@ mod tests {
 
     #[test]
     fn right_text_left_alone() {
+        assert!(find("-- дата: РРРР-ММ-ДД").is_empty());
         for s in [
             "Привет, мир! «ООО РОР» — №5, 20°, ТОР»",
             "Größe, café, élève, año, ção, à la carte, Straße",

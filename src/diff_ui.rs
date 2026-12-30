@@ -43,7 +43,7 @@ pub fn open(app: &mut App) {
 /// from a board, a designer or a comparison).
 pub fn open_current(app: &mut App) {
     let cur = app.tab();
-    let text = if cur.compare.is_some() || cur.board.is_some() || cur.object.as_ref().is_some_and(|o| !o.code) { String::new() } else { cur.full_text() };
+    let text = if cur.compare.is_some() || cur.board.is_some() || cur.kanban || cur.object.as_ref().is_some_and(|o| !o.code) { String::new() } else { cur.full_text() };
     open_with(app, text);
 }
 

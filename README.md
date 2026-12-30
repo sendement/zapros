@@ -562,6 +562,21 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   per series or slice. The source is picked from cards with each query's first lines
   coloured; tabs and cells a dashboard uses are marked, and closing or
   deleting them asks first.
+- **Kanban** (Ctrl+Shift+K, or Side panel → Boards): the workspaces and
+  their tabs as cards. A main card is a workspace, its description (a
+  Markdown notebook) that workspace's first tab; its children are the
+  other tabs, a notebook or a plain SQL script. Rename, add or move one
+  on either side and the other follows. Cards have a status (the columns:
+  renamed, coloured, added, moved), colour labels, a due date, the
+  description's checklist and how many children are done; they're dragged
+  between columns and within them (Ctrl+Z takes it back), found by text,
+  label or connection, the children listed in their main card or shown
+  apart.
+- **Archive**: closed tabs and workspaces go there instead of being
+  deleted (empty ones and views of what's kept elsewhere just close).
+  Ctrl+Shift+T brings the last one back; the list on the kanban searches
+  their names and texts, shows them, restores or deletes them for good.
+  A file each in the data folder's `archive`.
 - **Boards** (Side panel → Boards): a canvas beside the scripts, each
   board in a tab of its own and kept by itself (a JSON file in the data
   folder). A library on its left, dragged from (or clicked): the
@@ -819,6 +834,8 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 | Ctrl+. | quick actions on the query: `*` into columns, GROUP BY completed, a JOIN's condition, names for expressions, a subquery or the query into a CTE |
 | Ctrl+B | side panel |
 | Ctrl+T · Ctrl+W · Ctrl+Tab | new · close · next tab |
+| Ctrl+Shift+T | bring back the last closed tab or workspace from the archive |
+| Ctrl+Shift+K | the kanban |
 | Ctrl+S | save to file |
 
 ## Demo data

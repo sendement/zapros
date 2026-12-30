@@ -438,6 +438,12 @@ pub struct Tab {
     /// The object its code is of, and what the code was in the database
     /// (see `crate::drift`).
     pub origin: Option<Origin>,
+    /// Its marks as a card on the kanban (a child of its workspace's).
+    pub card: crate::kanban::Card,
+    /// Its workspace's description (the main card's), kept first.
+    pub about: bool,
+    /// The kanban's tab: the cards instead of the text.
+    pub kanban: bool,
 }
 
 /// Where a tab's code came from.
@@ -664,7 +670,7 @@ impl Notebook {
 
 impl Default for Tab {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None, compare: None, dash: None, lock: None, origin: None }
+        Self { id: crate::db::new_id(), title: String::new(), text: String::new(), path: None, conn: None, modified: false, other: None, on_body: false, notebook: None, object: None, board: None, session: None, compare: None, dash: None, lock: None, origin: None, card: Default::default(), about: false, kanban: false }
     }
 }
 
@@ -725,6 +731,11 @@ impl Tab {
         }
     }
 
+    /// An untouched empty tab: another opened gives way to nothing.
+    pub fn blank(&self) -> bool {
+        self.text.is_empty() && self.path.is_none() && self.board.is_none() && self.dash.is_none() && self.object.is_none() && self.notebook.is_none() && self.compare.is_none() && !self.kanban && !self.about && self.card == Default::default()
+    }
+
     /// Whether it's shown as a notebook.
     pub fn is_notebook(&self) -> bool {
         self.notebook.as_ref().is_some_and(|n| n.on)
@@ -770,11 +781,13 @@ pub struct Workspace {
     pub conn: Option<String>,
     pub tabs: Vec<Tab>,
     pub active: usize,
+    /// Its marks as a main card on the kanban.
+    pub card: crate::kanban::Card,
 }
 
 impl Default for Workspace {
     fn default() -> Self {
-        Self { id: crate::db::new_id(), name: String::new(), color: [92, 140, 230], conn: None, tabs: vec![Tab::default()], active: 0 }
+        Self { id: crate::db::new_id(), name: String::new(), color: [92, 140, 230], conn: None, tabs: vec![Tab::default()], active: 0, card: Default::default() }
     }
 }
 
@@ -804,11 +817,13 @@ pub struct Session {
     pub side_sessions: bool,
     /// Per connection: the day its password's notice was put off.
     pub pw_later: std::collections::BTreeMap<String, String>,
+    /// The kanban's columns.
+    pub columns: Vec<crate::kanban::Column>,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, nb_outline: false, schema_filters: Default::default(), db_sessions: Vec::new(), side_sessions: false, pw_later: Default::default() }
+        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, nb_outline: false, schema_filters: Default::default(), db_sessions: Vec::new(), side_sessions: false, pw_later: Default::default(), columns: crate::kanban::default_columns() }
     }
 }
 

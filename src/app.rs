@@ -435,6 +435,8 @@ pub struct App {
     pub queued: Vec<Action>,
     pub(crate) force_close: bool,
     pub settings_open: bool,
+    pub kanban: crate::kanban_ui::State,
+    pub archive: crate::kanban::Archive,
     pub ws_edit: Option<usize>,
     pub tab_rename: Option<(String, String)>,
     pub save_as: Option<(String, String)>,
@@ -570,6 +572,8 @@ impl App {
             dashes: crate::dash::Dashes::load(),
             dash_ui: Default::default(),
             close_ask: None,
+            kanban: Default::default(),
+            archive: Default::default(),
             settings,
             conns: config::load(&conns_path()),
             session,
@@ -1250,10 +1254,25 @@ impl App {
     pub fn close_tabs_now(&mut self, wi: usize, ids: &[String]) {
         for id in ids {
             if let Some(ti) = self.session.workspaces.get(wi).and_then(|w| w.tabs.iter().position(|tb| tb.id == *id)) {
-                if self.session.workspaces[wi].tabs[ti].modified {
-                    self.toast(t("Несохранённые правки файла остались в сессии — вкладка закрыта", "Unsaved file edits were in the tab — closed"));
+                match self.archive_tab(wi, ti) {
+                    Ok(true) => self.toast_archived(t("Вкладка в архиве, вернуть её:", "The tab is in the archive, bring it back:")),
+                    Ok(false) => {}
+                    Err(()) => continue,
                 }
                 self.close_tab(wi, ti);
+            }
+        }
+    }
+
+    /// A tab gone, it and its notebook's cells: what runs stops.
+    pub fn stop_tab(&mut self, id: &str) {
+        let prefix = format!("{id}#");
+        let keys: Vec<String> = self.rt.keys().filter(|k| *k == id || k.starts_with(&prefix)).cloned().collect();
+        for k in keys {
+            if let Some(r) = self.rt.remove(&k).and_then(|rt| rt.run)
+                && let Some(s) = self.live.get(&r.conn).and_then(|l| l.seats.get(&r.seat))
+            {
+                s.worker.cancel_run(r.run);
             }
         }
     }
@@ -1264,16 +1283,7 @@ impl App {
         }
         let ws = &mut self.session.workspaces[wi];
         let tab = ws.tabs.remove(ti);
-        // It and its notebook's cells: what runs stops.
-        let prefix = format!("{}#", tab.id);
-        let keys: Vec<String> = self.rt.keys().filter(|k| **k == tab.id || k.starts_with(&prefix)).cloned().collect();
-        for k in keys {
-            if let Some(r) = self.rt.remove(&k).and_then(|rt| rt.run)
-                && let Some(s) = self.live.get(&r.conn).and_then(|l| l.seats.get(&r.seat))
-            {
-                s.worker.cancel_run(r.run);
-            }
-        }
+        self.stop_tab(&tab.id);
         let ws = &mut self.session.workspaces[wi];
         if ws.tabs.is_empty() {
             ws.tabs.push(Tab { title: format!("{} 1", t("Скрипт", "Script")), ..Default::default() });
@@ -1297,7 +1307,7 @@ impl App {
         let name = self.boards.name(id);
         // An untouched empty tab gives way.
         let ws = self.ws();
-        let blank = ws.tabs.len() == 1 && ws.tabs[0].text.is_empty() && ws.tabs[0].path.is_none() && ws.tabs[0].board.is_none() && ws.tabs[0].dash.is_none() && ws.tabs[0].object.is_none() && ws.tabs[0].notebook.is_none();
+        let blank = ws.tabs.len() == 1 && ws.tabs[0].blank();
         if blank {
             let tab = self.tab_mut();
             tab.title = name;
@@ -1338,7 +1348,7 @@ impl App {
         }
         let name = self.dashes.name(id);
         let ws = self.ws();
-        let blank = ws.tabs.len() == 1 && ws.tabs[0].text.is_empty() && ws.tabs[0].path.is_none() && ws.tabs[0].board.is_none() && ws.tabs[0].dash.is_none() && ws.tabs[0].object.is_none() && ws.tabs[0].notebook.is_none();
+        let blank = ws.tabs.len() == 1 && ws.tabs[0].blank();
         if blank {
             let tab = self.tab_mut();
             tab.title = name;
@@ -1369,6 +1379,10 @@ impl App {
 
     /// A dashboard deleted, its tabs closed.
     pub fn delete_dash(&mut self, id: &str) {
+        // (One that's a card stays, an empty script.)
+        for tb in self.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).filter(|x| x.dash.as_deref() == Some(id) && x.card != Default::default()) {
+            tb.dash = None;
+        }
         for wi in 0..self.session.workspaces.len() {
             while let Some(ti) = self.session.workspaces[wi].tabs.iter().position(|tb| tb.dash.as_deref() == Some(id)) {
                 self.close_tab(wi, ti);
@@ -1379,6 +1393,9 @@ impl App {
 
     /// A board deleted, its tabs closed.
     pub fn delete_board(&mut self, id: &str) {
+        for tb in self.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).filter(|x| x.board.as_deref() == Some(id) && x.card != Default::default()) {
+            tb.board = None;
+        }
         for wi in 0..self.session.workspaces.len() {
             while let Some(ti) = self.session.workspaces[wi].tabs.iter().position(|tb| tb.board.as_deref() == Some(id)) {
                 self.close_tab(wi, ti);
@@ -1402,7 +1419,7 @@ impl App {
                 let title = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 // An untouched empty tab gives way.
                 let ws = self.ws_mut();
-                if ws.tabs.len() == 1 && ws.tabs[0].text.is_empty() && ws.tabs[0].path.is_none() {
+                if ws.tabs.len() == 1 && ws.tabs[0].blank() {
                     ws.tabs.clear();
                 }
                 self.new_tab(title, text, None);
@@ -1422,7 +1439,7 @@ impl App {
     pub fn save_tab(&mut self, wi: usize, ti: usize) {
         let tab = &self.session.workspaces[wi].tabs[ti];
         // (A board keeps itself.)
-        if tab.board.is_some() || tab.dash.is_some() {
+        if tab.board.is_some() || tab.dash.is_some() || tab.kanban {
             return;
         }
         match tab.path.clone() {
@@ -3060,6 +3077,7 @@ impl eframe::App for App {
         crate::drift::tick(self, &ctx);
         crate::drift::window(self, &ctx);
         crate::dash_ui::close_ask_window(self, &ctx);
+        crate::kanban_ui::windows(self, &ctx);
         crate::nav::palette(self, &ctx);
         crate::nav::goto_line(self, &ctx);
         crate::results::export_window(self, &ctx);

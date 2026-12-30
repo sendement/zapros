@@ -320,6 +320,13 @@ fn boards(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.add_space(4.0);
+    for (archive, name, tip) in [(false, t("Канбан", "Kanban"), t("Пространства и вкладки карточками по статусам", "Workspaces and tabs as cards by their status")), (true, t("Архив", "Archive"), t("Закрытые вкладки и пространства", "Closed tabs and workspaces"))] {
+        let on = app.tab().kanban && app.kanban.archive == archive;
+        if ui.add(egui::Button::selectable(on, name).frame_when_inactive(false)).on_hover_text(tip).clicked() {
+            app.open_kanban(archive);
+        }
+    }
+    ui.separator();
     let mut rename: Option<(String, String, u8)> = ui.ctx().data(|d| d.get_temp(rename_id)).flatten();
     let open_id = app.tab().board.clone();
     let mut delete = None;

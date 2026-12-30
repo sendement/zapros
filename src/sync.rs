@@ -265,8 +265,17 @@ impl Sync {
 /// The window's own place (active workspace, tabs, panel sizes) stays ours.
 pub fn merge(base: &Session, ours: &Session, theirs: &Session, conflicts: &mut Vec<String>) -> Session {
     let mut out = ours.clone();
-    out.workspaces = merge_list(&base.workspaces, &ours.workspaces, &theirs.workspaces, |w| w.id.clone(), &mut |b, o, t| vec![merge_ws(b, o, t, conflicts)]);
+    // (Which tab the other window shows isn't a change: closed here, a
+    // workspace doesn't come back for it.)
+    let mut their_ws = theirs.workspaces.clone();
+    for t in &mut their_ws {
+        if let Some(b) = base.workspaces.iter().find(|b| b.id == t.id).filter(|_| !ours.workspaces.iter().any(|o| o.id == t.id)) {
+            t.active = b.active;
+        }
+    }
+    out.workspaces = merge_list(&base.workspaces, &ours.workspaces, &their_ws, |w| w.id.clone(), &mut |b, o, t| vec![merge_ws(b, o, t, conflicts)]);
     out.db_sessions = merge_list(&base.db_sessions, &ours.db_sessions, &theirs.db_sessions, |s| s.id.clone(), &mut |b, o, t| vec![if b == Some(o) { t.clone() } else { o.clone() }]);
+    out.columns = merge_list(&base.columns, &ours.columns, &theirs.columns, |c| c.id.clone(), &mut |b, o, t| vec![if b == Some(o) { t.clone() } else { o.clone() }]);
     if same(&ours.project, &base.project) {
         out.project = theirs.project.clone();
     }
@@ -295,6 +304,9 @@ fn merge_ws(base: Option<&Workspace>, o: &Workspace, t: &Workspace, conflicts: &
     if o.conn == b.conn {
         w.conn = t.conn.clone();
     }
+    if o.card == b.card {
+        w.card = t.card.clone();
+    }
     w.tabs = merge_list(&b.tabs, &o.tabs, &t.tabs, |x| x.id.clone(), &mut |bt, ot, tt| merge_tab(bt, ot, tt, conflicts));
     if w.tabs.is_empty() {
         w.tabs.push(Tab::default());
@@ -309,19 +321,23 @@ fn merge_tab(base: Option<&Tab>, o: &Tab, t: &Tab, conflicts: &mut Vec<String>) 
         // Made on both sides with one id: can't be; ours.
         return vec![o.clone()];
     };
-    let (vo, vt, vb) = (value(o), value(t), value(b));
+    // Its card moved in one window while it's typed in another: both.
+    let (mut o, mut t, mut b) = (o.clone(), t.clone(), b.clone());
+    let card = if o.card == b.card { t.card.clone() } else { o.card.clone() };
+    (o.card, t.card, b.card) = (card.clone(), card.clone(), card);
+    let (vo, vt, vb) = (value(&o), value(&t), value(&b));
     if vo == vb || vo == vt {
-        return vec![t.clone()];
+        return vec![t];
     }
     if vt == vb {
-        return vec![o.clone()];
+        return vec![o];
     }
     // Both changed it: ours stays, theirs beside it as a copy.
     conflicts.push(o.title.clone());
     let mut copy = t.clone();
     copy.id = crate::db::new_id();
     copy.title = format!("{} ({})", t.title, crate::i18n::t("другое окно", "other window"));
-    vec![o.clone(), copy]
+    vec![o, copy]
 }
 
 /// A list merged by its items' ids: added, dropped and changed on either
@@ -402,6 +418,30 @@ mod tests {
         let theirs = session(vec![tab("c", "3"), tab("a", "1"), tab("b", "2")]);
         let m = merge(&base, &base, &theirs, &mut Vec::new());
         assert_eq!(m.workspaces[0].tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn cards_of_two_windows() {
+        let base = session(vec![tab("a", "1"), tab("b", "2")]);
+        // Typed here, its card moved there: both, no copy.
+        let (mut ours, mut theirs) = (base.clone(), base.clone());
+        ours.workspaces[0].tabs[0].text = "1 typed".into();
+        theirs.workspaces[0].tabs[0].card.column = "done".into();
+        theirs.workspaces[0].card.column = "doing".into();
+        theirs.columns[0].name = "Later".into();
+        let mut c = Vec::new();
+        let m = merge(&base, &ours, &theirs, &mut c);
+        assert!(c.is_empty());
+        assert_eq!(texts(&m), [("a".into(), "1 typed".into()), ("b".into(), "2".into())]);
+        assert_eq!((m.workspaces[0].tabs[0].card.column.as_str(), m.workspaces[0].card.column.as_str()), ("done", "doing"));
+        assert_eq!((m.columns.len(), m.columns[0].name.as_str()), (4, "Later"));
+        // Archived here, only another tab shown there: it doesn't come back.
+        let mut base = base;
+        base.workspaces.push(Workspace { id: "w2".into(), tabs: vec![tab("c", ""), tab("d", "")], ..Default::default() });
+        let (mut ours, mut theirs) = (base.clone(), base.clone());
+        ours.workspaces.pop();
+        theirs.workspaces[1].active = 1;
+        assert_eq!(merge(&base, &ours, &theirs, &mut Vec::new()).workspaces.len(), 1);
     }
 
     #[test]

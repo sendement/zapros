@@ -60,10 +60,12 @@ pub enum Cmd {
     CaretUp,
     CaretDown,
     Snippets,
+    Reopen,
+    Kanban,
 }
 
 impl Cmd {
-    pub const ALL: [Cmd; 49] = [
+    pub const ALL: [Cmd; 51] = [
         Cmd::RunStatement,
         Cmd::RunScript,
         Cmd::Explain,
@@ -95,6 +97,8 @@ impl Cmd {
         Cmd::ShowBody,
         Cmd::NewTab,
         Cmd::CloseTab,
+        Cmd::Reopen,
+        Cmd::Kanban,
         Cmd::NextTab,
         Cmd::PrevTab,
         Cmd::Commands,
@@ -148,6 +152,8 @@ impl Cmd {
             Cmd::ShowBody => t("Пакет: тело", "Package: body"),
             Cmd::NewTab => t("Новая вкладка", "New tab"),
             Cmd::CloseTab => t("Закрыть вкладку", "Close the tab"),
+            Cmd::Reopen => t("Вернуть закрытое из архива", "Bring back the last closed from the archive"),
+            Cmd::Kanban => t("Канбан: вкладки карточками", "Kanban: the tabs as cards"),
             Cmd::NextTab => t("Следующая вкладка", "Next tab"),
             Cmd::PrevTab => t("Предыдущая вкладка", "Previous tab"),
             Cmd::Commands => t("Палитра команд", "Command palette"),
@@ -208,6 +214,8 @@ impl Cmd {
             Cmd::ShowBody => vec![Chord::new(Modifiers::ALT, Key::Num2)],
             Cmd::NewTab => vec![c(Key::T), c(Key::N)],
             Cmd::CloseTab => vec![c(Key::W)],
+            Cmd::Reopen => vec![cs(Key::T)],
+            Cmd::Kanban => vec![cs(Key::K)],
             Cmd::NextTab => vec![c(Key::Tab), c(Key::PageDown)],
             Cmd::PrevTab => vec![cs(Key::Tab), c(Key::PageUp)],
             Cmd::Commands => vec![cs(Key::P), n(Key::F1)],

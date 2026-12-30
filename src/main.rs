@@ -23,6 +23,8 @@ mod chart;
 mod ran;
 mod import;
 mod import_ui;
+mod kanban;
+mod kanban_ui;
 mod keys;
 mod drivers;
 mod sync;

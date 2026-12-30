@@ -239,6 +239,8 @@ fn list_tabs(app: &App) -> String {
         for tb in &ws.tabs {
             let kind = if tb.board.is_some() {
                 "board"
+            } else if tb.kanban {
+                "kanban"
             } else if tb.dash.is_some() {
                 "dashboard"
             } else if tb.notebook.is_some() {
@@ -353,7 +355,7 @@ fn edit_tab(app: &mut App, c: &Call) -> Exec {
     let Some((w, k)) = find(app, arg(c, "tab_id")) else { return err("no such tab") };
     let cell = c.args.get("cell").and_then(Value::as_u64).map(|n| n as usize);
     let tb = &app.session.workspaces[w].tabs[k];
-    if tb.board.is_some() || tb.dash.is_some() || tb.compare.is_some() {
+    if tb.board.is_some() || tb.dash.is_some() || tb.kanban || tb.compare.is_some() {
         return err("this tab has no code");
     }
     let id = tb.id.clone();

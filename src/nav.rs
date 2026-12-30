@@ -138,7 +138,7 @@ pub fn menu(r: &egui::Response, now: bool, add: impl FnOnce(&mut egui::Ui)) {
 
 /// A window or a question open over the rest.
 pub fn window_open(app: &App) -> bool {
-    app.settings_open || app.snip_edit.is_some() || app.conn_edit.is_some() || app.export.is_some() || app.star.is_some() || app.ws_edit.is_some() || app.about || app.import.is_some() || app.find.open || app.ask.is_some() || app.pw_change.is_some() || app.confirm.is_some() || app.tab_rename.is_some() || app.save_as.is_some() || app.project_input.is_some() || app.tx_ask.is_some() || !app.edit_ask.is_empty()
+    app.settings_open || app.snip_edit.is_some() || app.conn_edit.is_some() || app.export.is_some() || app.star.is_some() || app.ws_edit.is_some() || app.kanban.window() || app.about || app.import.is_some() || app.find.open || app.ask.is_some() || app.pw_change.is_some() || app.confirm.is_some() || app.tab_rename.is_some() || app.save_as.is_some() || app.project_input.is_some() || app.tx_ask.is_some() || !app.edit_ask.is_empty()
 }
 
 /// Esc for a window: pressed, with no menu open over it (that goes first).
@@ -229,7 +229,7 @@ pub fn set_area(app: &mut App, ctx: &egui::Context, a: Area) {
 /// The parts F6 goes round: those on screen (the editor always).
 fn round(app: &App) -> Vec<Area> {
     let outline = if app.tab().is_notebook() { app.session.nb_outline } else { app.session.outline };
-    let plain = app.tab().board.is_none() && app.tab().dash.is_none() && (app.tab().object.is_none() || app.tab().object.as_ref().is_some_and(|o| o.code));
+    let plain = app.tab().board.is_none() && app.tab().dash.is_none() && !app.tab().kanban && (app.tab().object.is_none() || app.tab().object.as_ref().is_some_and(|o| o.code));
     ORDER
         .into_iter()
         .filter(|a| match a {
@@ -265,6 +265,8 @@ const GLOBAL: &[Cmd] = &[
     Cmd::Find,
     Cmd::NewTab,
     Cmd::CloseTab,
+    Cmd::Reopen,
+    Cmd::Kanban,
     Cmd::NextTab,
     Cmd::PrevTab,
 ];
@@ -408,6 +410,8 @@ pub fn do_cmd(app: &mut App, ctx: &egui::Context, c: Cmd) {
             app.touch();
         }
         Cmd::Find => crate::search::open(app),
+        Cmd::Reopen => app.reopen_last(),
+        Cmd::Kanban => app.open_kanban(false),
         Cmd::NewTab => app.new_tab(None, String::new(), None),
         Cmd::CloseTab => {
             let (wi, ti) = (app.session.active, app.ws().active);

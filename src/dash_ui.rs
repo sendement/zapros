@@ -32,6 +32,7 @@ pub struct State {
 #[derive(Clone, Debug)]
 pub enum CloseAsk {
     Tabs { wi: usize, ids: Vec<String> },
+    Ws { id: String, ids: Vec<String> },
     Cell { tab: String, cell: String },
 }
 
@@ -936,7 +937,7 @@ fn source_picker(app: &mut App, ctx: &egui::Context, now: &dash::Source) -> Opti
 pub fn close_ask_window(app: &mut App, ctx: &egui::Context) {
     let Some(ask) = app.close_ask.clone() else { return };
     let (what, names): (String, Vec<String>) = match &ask {
-        CloseAsk::Tabs { ids, .. } => {
+        CloseAsk::Tabs { ids, .. } | CloseAsk::Ws { ids, .. } => {
             let mut names: Vec<String> = ids.iter().flat_map(|id| app.dashes.used_by(id, None)).collect();
             names.sort();
             names.dedup();
@@ -959,7 +960,7 @@ pub fn close_ask_window(app: &mut App, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let go = match ask {
-                CloseAsk::Tabs { .. } => t("Всё равно закрыть", "Close anyway"),
+                CloseAsk::Tabs { .. } | CloseAsk::Ws { .. } => t("Всё равно закрыть", "Close anyway"),
                 CloseAsk::Cell { .. } => t("Всё равно удалить", "Delete anyway"),
             };
             if ui.add(crate::ui::tinted(go.into(), crate::ui::RED)).clicked() {
@@ -975,6 +976,7 @@ pub fn close_ask_window(app: &mut App, ctx: &egui::Context) {
             app.close_ask = None;
             match ask {
                 CloseAsk::Tabs { wi, ids } => app.close_tabs_now(wi, &ids),
+                CloseAsk::Ws { id, .. } => app.close_ws_now(&id),
                 CloseAsk::Cell { tab, cell } => {
                     if let Some(nb) = app.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).find(|tb| tb.id == tab).and_then(|tb| tb.notebook.as_mut()) {
                         nb.cells.retain(|c| c.id != cell);

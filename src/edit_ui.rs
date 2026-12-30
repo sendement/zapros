@@ -40,6 +40,7 @@ pub enum Then {
     Run { tab: String, stmts: Vec<Stmt>, conn: String },
     Script { key: String, prog: Box<crate::script::Program>, scope: Option<String>, conn: String },
     Close { wi: usize, ids: Vec<String> },
+    CloseWs { id: String, ids: Vec<String> },
     Quit,
 }
 
@@ -730,7 +731,7 @@ pub fn ask(app: &mut App, ctx: &egui::Context) {
         Then::Lock(k, _) | Then::Apply(k, _) => app.drafts_of(k),
         Then::Run { tab, .. } => app.drafts_of(tab),
         Then::Script { key, .. } => app.drafts_of(key),
-        Then::Close { ids, .. } => ids.iter().map(|i| app.drafts_in_tab(i)).sum(),
+        Then::Close { ids, .. } | Then::CloseWs { ids, .. } => ids.iter().map(|i| app.drafts_in_tab(i)).sum(),
         Then::Quit => app.drafts_all(),
     };
     let apply = matches!(a, Then::Apply(..));
@@ -779,6 +780,10 @@ pub fn ask(app: &mut App, ctx: &egui::Context) {
             Then::Close { wi, ids } => {
                 app.drop_drafts(|k| ids.iter().any(|i| k == i || k.starts_with(&format!("{i}#"))));
                 app.ask_close_tabs(wi, ids);
+            }
+            Then::CloseWs { id, ids } => {
+                app.drop_drafts(|k| ids.iter().any(|i| k == i || k.starts_with(&format!("{i}#"))));
+                app.ask_close_ws(&id);
             }
             Then::Quit => {
                 app.drop_drafts(|_| true);

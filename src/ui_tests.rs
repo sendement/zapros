@@ -9249,3 +9249,148 @@ fn tree_search_waits_for_the_connection() {
     h.state_mut().tree_search.connected("lite");
     assert!(hits(&mut h).contains(&"customers".to_string()), "again after the failure");
 }
+
+/// A place a widget told of (see `spot::put_place`).
+fn told(h: &Harness<'static, App>, id: egui::Id) -> egui::Rect {
+    h.ctx.data(|d| d.get_temp::<(egui::Rect, u64)>(id)).expect("told its place").0
+}
+
+#[test]
+fn kanban_of_the_tabs() {
+    use crate::kanban::{Card, Key, New};
+    let (mut h, _g) = harness("kanban", SCRIPT, false);
+    let ws = |h: &Harness<'static, App>, n: &str| h.state().session.workspaces.iter().find(|w| w.name == n).cloned().unwrap_or_else(|| panic!("no {n}"));
+    let names = |h: &Harness<'static, App>| h.state().session.workspaces.iter().map(|w| w.name.clone()).collect::<Vec<_>>();
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::K);
+    settle(&mut h);
+    assert!(h.state().tab().kanban);
+    shot(&mut h, "kanban-first");
+    // A main card through its window: a workspace, its description first.
+    h.get_by_label("➕ Карточка").click();
+    settle(&mut h);
+    let title = egui::Id::new("kanban-title");
+    assert!(h.ctx.memory(|m| m.has_focus(title)));
+    h.input_mut().events.push(egui::Event::Text("Витрина продаж".into()));
+    h.step();
+    h.state_mut().kanban.edit.as_mut().unwrap().new.text = "Собрать **витрину** за месяц\n- [x] источники\n- [ ] сверка".into();
+    h.state_mut().kanban.edit.as_mut().unwrap().due = "31.02.2027".into();
+    settle(&mut h);
+    shot(&mut h, "kanban-new");
+    h.get_by_label("Создать").click();
+    settle(&mut h);
+    assert!(h.state().kanban.edit.is_some(), "no such date: not made");
+    h.state_mut().kanban.edit.as_mut().unwrap().due = "1.1.2026".into();
+    settle(&mut h);
+    h.get_by_label("Создать").click();
+    settle(&mut h);
+    let main = ws(&h, "Витрина продаж");
+    assert_eq!((main.card.column.as_str(), main.card.due.as_str(), main.conn.as_deref()), ("todo", "2026-01-01", Some("lite")));
+    assert!(main.tabs.len() == 1 && main.tabs[0].about && main.tabs[0].is_notebook());
+    // Children: a notebook and a script.
+    let child = |title: &str, sql, column: &str| New { parent: Some(main.id.clone()), title: title.into(), text: "что\nсделать".into(), sql, conn: None, card: Card { column: column.into(), labels: vec![0, 3], ..Default::default() } };
+    let a = h.state_mut().make_card(child("Источники", false, "done")).unwrap();
+    let b = h.state_mut().make_card(child("Сверка", true, "doing")).unwrap();
+    let Key::Tab(b_id) = &b else { panic!() };
+    assert_eq!(ws(&h, "Витрина продаж").tabs[2].text, "-- что\n-- сделать\n");
+    h.state_mut().kanban.open.insert(main.id.clone());
+    settle(&mut h);
+    shot(&mut h, "kanban-cards");
+    // Carried to "Done" by the mouse; taken back.
+    let key = Key::Ws(main.id.clone());
+    let card = |h: &Harness<'static, App>, k: &Key| told(h, egui::Id::new(("kanban-card", k)));
+    let col = |h: &Harness<'static, App>, k: usize| told(h, egui::Id::new(("kanban-col", k)));
+    let from = card(&h, &key).min + egui::vec2(60.0, 14.0);
+    let to = egui::pos2(col(&h, 3).center().x, 400.0);
+    drag_to(&mut h, from, to, 10);
+    assert_eq!(ws(&h, "Витрина продаж").card.column, "review");
+    assert!(h.state().tab().kanban, "a carry isn't a click");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    settle(&mut h);
+    assert_eq!(ws(&h, "Витрина продаж").card.column, "todo");
+    // Among those without a status: the last before the first; so do the
+    // workspaces' tabs.
+    assert_eq!(names(&h), ["Отчёты", "Миграции", "Прод", "Витрина продаж"]);
+    let id = |h: &Harness<'static, App>, n: &str| Key::Ws(ws(h, n).id);
+    let (from, to) = (card(&h, &id(&h, "Прод")).min + egui::vec2(40.0, 14.0), card(&h, &id(&h, "Отчёты")).min + egui::vec2(40.0, 3.0));
+    h.input_mut().events.push(egui::Event::PointerMoved(from));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    for k in 1..=8 {
+        h.input_mut().events.push(egui::Event::PointerMoved(from + (to - from) * k as f32 / 8.0));
+        h.step();
+    }
+    shot(&mut h, "kanban-carried");
+    h.input_mut().events.push(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    settle(&mut h);
+    assert_eq!(names(&h), ["Прод", "Отчёты", "Миграции", "Витрина продаж"]);
+    assert!(h.state().tab().kanban, "the same tab is shown");
+    // The children apart; one carried to "Done".
+    h.state_mut().kanban.split = true;
+    settle(&mut h);
+    let from = card(&h, &b).min + egui::vec2(60.0, 24.0);
+    let to = egui::pos2(col(&h, 4).center().x, 500.0);
+    drag_to(&mut h, from, to, 10);
+    assert_eq!(h.state().card_of(&b).unwrap().column, "done");
+    shot(&mut h, "kanban-split");
+    // Archived: its tab gone from the row, the text kept; found by it.
+    h.state_mut().kanban.split = false;
+    h.state_mut().session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).find(|x| x.id == *b_id).unwrap().text += "select 'сверено'";
+    let w = h.state().tab_at(b_id).unwrap().0;
+    h.state_mut().ask_close_tabs(w, vec![b_id.clone()]);
+    settle(&mut h);
+    assert!(h.state().find_tab(b_id).is_none());
+    h.state_mut().ask_close_ws(&main.id);
+    settle(&mut h);
+    assert_eq!(names(&h), ["Прод", "Отчёты", "Миграции"]);
+    h.state_mut().open_kanban(true);
+    settle(&mut h);
+    assert_eq!(h.state().archive.list.iter().map(|i| (i.whole, i.title().to_string())).collect::<Vec<_>>(), [(true, "Витрина продаж".into()), (false, "Сверка".into())]);
+    h.state_mut().kanban.archive_query = "СВЕРЕНО".into();
+    settle(&mut h);
+    assert_eq!(h.query_all_by_label("Вернуть").count(), 1);
+    shot(&mut h, "kanban-archive");
+    // The child back before its main card: in a workspace as it was; the
+    // main card then joins it, its description first.
+    h.get_by_label("Вернуть").click();
+    settle(&mut h);
+    assert_eq!(ws(&h, "Витрина продаж").tabs.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["Сверка"]);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T);
+    settle(&mut h);
+    let back = ws(&h, "Витрина продаж");
+    assert_eq!(back.tabs.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["Описание", "Сверка", "Источники"]);
+    assert_eq!((back.id.as_str(), h.state().ws().id.as_str()), (main.id.as_str(), main.id.as_str()));
+    assert_eq!(h.state().card_of(&a).unwrap().column, "done");
+    assert!(h.state().find_tab(b_id).unwrap().text.ends_with("select 'сверено'"));
+    h.state_mut().archive.refresh();
+    assert!(h.state().archive.list.is_empty());
+    // An empty tab leaves nothing there; the kanban goes on when its own
+    // workspace is archived.
+    h.state_mut().new_tab(None, String::new(), None);
+    let (w, id) = (h.state().session.active, h.state().tab().id.clone());
+    h.state_mut().ask_close_tabs(w, vec![id]);
+    h.state_mut().open_kanban(false);
+    let home = h.state().ws().id.clone();
+    h.state_mut().ask_close_ws(&home);
+    settle(&mut h);
+    assert!(h.state().tab().kanban && h.state().ws().id != home);
+    assert_eq!(h.state().archive.list.len(), 1);
+    // A column deleted: its cards with no status.
+    h.state_mut().delete_column("done");
+    assert_eq!(h.state().column_of(h.state().card_of(&a).unwrap()), None);
+    settle(&mut h);
+}
+
+#[test]
+fn archive_keeps_what_it_cannot_write() {
+    let (mut h, _g) = harness("archive-ro", SCRIPT, false);
+    // Its folder's place taken by a file: nothing can be written there.
+    std::fs::write(config::data_dir().join("archive"), "").unwrap();
+    let id = h.state().tab().id.clone();
+    h.state_mut().ask_close_tabs(0, vec![id.clone()]);
+    settle(&mut h);
+    assert!(h.state().find_tab(&id).is_some(), "not written: the tab stays");
+    let ws = h.state().ws().id.clone();
+    h.state_mut().ask_close_ws(&ws);
+    assert!(h.state().ws_at(&ws).is_some());
+}
