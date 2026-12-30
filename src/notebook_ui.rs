@@ -512,44 +512,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
                                 let lines = text.lines().count().max(3);
                                 let md_id = egui::Id::new(("md", &cell.id));
                                 let r = ui.add(egui::TextEdit::multiline(&mut text).id(md_id).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(lines).hint_text(t("# Заголовок, **жирный**, *курсив*, `код`, - список   (правый щелчок — ещё)", "# Heading, **bold**, *italic*, `code`, - list   (right click: more)")));
-                                let mut changed = r.changed();
-                                // What's picked as of before a right click (a press
-                                // moves egui's caret): the menu works on it.
-                                let sel_key = md_id.with("sel");
-                                if !ctx.input(|i| i.pointer.secondary_pressed() || i.pointer.secondary_down()) {
-                                    if let Some(cr) = egui::TextEdit::load_state(&ctx, md_id).and_then(|s| s.cursor.char_range()) {
-                                        ctx.data_mut(|d| d.insert_temp(sel_key, (cr.primary.index.0, cr.secondary.index.0)));
-                                    }
-                                }
-                                r.context_menu(|ui| {
-                                    let (p, q) = ctx.data(|d| d.get_temp::<(usize, usize)>(sel_key)).unwrap_or((text.chars().count(), text.chars().count()));
-                                    let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
-                                    let (a, b) = (byte(p.min(q)), byte(p.max(q)));
-                                    for (k, group) in crate::md::MENU.iter().enumerate() {
-                                        if k > 0 {
-                                            ui.separator();
-                                        }
-                                        for op in group.iter() {
-                                            let row = ui.horizontal(|ui| {
-                                                let r = ui.button(op.label());
-                                                ui.label(RichText::new(op.hint()).monospace().weak());
-                                                r
-                                            });
-                                            if row.inner.clicked() {
-                                                let (s, x, y) = crate::md::apply(&text, a, b, *op);
-                                                let ch = |b: usize| s[..b].chars().count();
-                                                let (cx, cy) = (ch(x), ch(y));
-                                                text = s;
-                                                changed = true;
-                                                let mut st = egui::TextEdit::load_state(&ctx, md_id).unwrap_or_default();
-                                                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(cx), egui::text::CCursor::new(cy))));
-                                                st.store(&ctx, md_id);
-                                                ctx.memory_mut(|m| m.request_focus(md_id));
-                                                ui.close();
-                                            }
-                                        }
-                                    }
-                                });
+                                let changed = r.changed() | md_menu(&ctx, &r, md_id, &mut text);
                                 if changed {
                                     ops_text(app, &tab.id, &cell.id, text);
                                 }
@@ -1009,6 +972,61 @@ fn flag_shade(app: &mut App, key: &str, focused: bool, ctx: &egui::Context) -> O
     Some((c, k))
 }
 
+/// The right click's menu of a Markdown text being edited. True: it changed
+/// the text.
+pub fn md_menu(ctx: &egui::Context, r: &egui::Response, id: egui::Id, text: &mut String) -> bool {
+    // What's picked as of before a right click (a press moves egui's
+    // caret): the menu works on it.
+    let sel_key = id.with("sel");
+    if !ctx.input(|i| i.pointer.secondary_pressed() || i.pointer.secondary_down()) {
+        if let Some(cr) = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range()) {
+            ctx.data_mut(|d| d.insert_temp(sel_key, (cr.primary.index.0, cr.secondary.index.0)));
+        }
+    }
+    let mut pick = None;
+    r.context_menu(|ui| {
+        for (k, group) in crate::md::MENU.iter().enumerate() {
+            if k > 0 {
+                ui.separator();
+            }
+            for op in group.iter() {
+                let row = ui.horizontal(|ui| {
+                    let r = ui.button(op.label());
+                    ui.label(RichText::new(op.hint()).monospace().weak());
+                    r
+                });
+                if row.inner.clicked() {
+                    pick = Some(*op);
+                    ui.close();
+                }
+            }
+        }
+    });
+    if let Some(op) = pick {
+        md_op(ctx, id, text, op);
+    }
+    pick.is_some()
+}
+
+/// Markdown's `op` on what was last picked in the editor `id`.
+pub fn md_op(ctx: &egui::Context, id: egui::Id, text: &mut String, op: crate::md::Op) {
+    let n = text.chars().count();
+    let (p, q) = ctx.data(|d| d.get_temp::<(usize, usize)>(id.with("sel"))).unwrap_or((n, n));
+    let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
+    let (s, x, y) = crate::md::apply(text, byte(p.min(q)), byte(p.max(q)), op);
+    pick_in(ctx, id, &s, x, y);
+    *text = s;
+}
+
+/// The editor `id` focused with the bytes `x..y` of its text picked.
+pub fn pick_in(ctx: &egui::Context, id: egui::Id, text: &str, x: usize, y: usize) {
+    let ch = |b: usize| egui::text::CCursor::new(text[..b].chars().count());
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(ch(x), ch(y))));
+    st.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 fn ops_text(app: &mut App, tab: &str, cell: &str, text: String) {
     if app.sync.held_elsewhere(tab) {
         return;
@@ -1289,11 +1307,16 @@ fn inline(ui: &egui::Ui, text: &str, size: f32, strong: bool, job: &mut LayoutJo
 /// Markdown laid out: headings, lists, quotes, code blocks, rules,
 /// paragraphs.
 pub fn markdown(ui: &mut egui::Ui, text: &str) {
+    markdown_at(ui, text, 1.0);
+}
+
+/// The same, its letters `k` times the usual size.
+pub fn markdown_at(ui: &mut egui::Ui, text: &str, k: f32) {
     if text.trim().is_empty() {
         ui.label(RichText::new(t("Пустой текстовый блок — щёлкните, чтобы написать", "An empty text cell: click to write")).weak().italics());
         return;
     }
-    let body = 14.0;
+    let body = 14.0 * k;
     let mut code: Option<Vec<&str>> = None;
     let all: Vec<&str> = text.lines().collect();
     let mut at = 0;
@@ -1356,7 +1379,9 @@ pub fn markdown(ui: &mut egui::Ui, text: &str) {
         let mut job = LayoutJob::default();
         job.wrap.max_width = ui.available_width();
         if (1..=6).contains(&hashes) && l[hashes..].starts_with(' ') {
-            let size = [22.0, 19.0, 16.5, 15.0, 14.0, 13.0][hashes - 1];
+            let size = [22.0, 19.0, 16.5, 15.0, 14.0, 13.0][hashes - 1] * k;
+            // (On a card no bigger than its name.)
+            let size = if k < 1.0 { size.min(15.0) } else { size };
             inline(ui, l[hashes..].trim(), size, true, &mut job);
             ui.add_space(2.0);
             ui.label(job);
@@ -1385,14 +1410,14 @@ pub fn markdown(ui: &mut egui::Ui, text: &str) {
             let indent = (l.len() - l.trim_start().len()) as f32 * 6.0;
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(indent + 6.0);
-                ui.label("•");
+                ui.label(RichText::new("•").size(body));
                 inline(ui, rest, body, false, &mut job);
                 ui.label(job);
             });
         } else if let Some((num, rest)) = l.trim_start().split_once(". ").filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(6.0);
-                ui.label(format!("{num}."));
+                ui.label(RichText::new(format!("{num}.")).size(body));
                 inline(ui, rest, body, false, &mut job);
                 ui.label(job);
             });

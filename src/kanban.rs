@@ -9,6 +9,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
+use crate::card_text::Bit;
 use crate::config::{COLORS, Cell, CellKind, Notebook, Rgb, Tab, Workspace};
 use crate::i18n::t;
 
@@ -22,9 +23,16 @@ pub struct Card {
     pub labels: Vec<u8>,
     /// Due by ("YYYY-MM-DD"; "": no date).
     pub due: String,
+    /// Shown on the kanban as its name only.
+    pub folded: bool,
 }
 
 impl Card {
+    /// Something was set for it as a card (how it's shown aside).
+    pub fn marked(&self) -> bool {
+        !self.column.is_empty() || !self.labels.is_empty() || !self.due.is_empty()
+    }
+
     pub fn due(&self) -> Option<NaiveDate> {
         self.due.parse().ok()
     }
@@ -96,27 +104,29 @@ pub fn show_date(d: NaiveDate) -> String {
     d.format(if crate::i18n::is_ru() { "%d.%m.%Y" } else { "%Y-%m-%d" }).to_string()
 }
 
-/// A tab's description: its first Markdown cell, or the comments a script
-/// starts with.
-pub fn about_text(tab: &Tab) -> String {
-    if let Some(nb) = tab.notebook.as_ref().filter(|n| n.on) {
-        return nb.cells.iter().find(|c| c.kind == CellKind::Markdown).map(|c| c.text.trim().to_string()).unwrap_or_default();
+/// A tab's pieces as shown on its card: at most so many lines of them.
+pub fn pieces(tab: &Tab, mut lines: usize) -> Vec<Bit> {
+    let mut out = Vec::new();
+    let mut add = |kind: CellKind, text: &str| {
+        let s = text.trim_matches('\n').split('\n').take(lines).map(|l| cut(l, 400)).collect::<Vec<_>>().join("\n");
+        if !s.trim().is_empty() {
+            lines -= s.split('\n').count();
+            out.push(Bit { kind, text: s });
+        }
+    };
+    if !crate::card_text::has_text(tab) {
+        return out;
     }
-    tab.text.lines().skip_while(|l| l.trim().is_empty()).map_while(|l| l.trim_start().strip_prefix("--")).map(str::trim).collect::<Vec<_>>().join("\n").trim().to_string()
+    match tab.notebook.as_ref().filter(|n| n.on) {
+        Some(nb) => nb.cells.iter().for_each(|c| add(c.kind, &c.text)),
+        None => add(CellKind::Sql, &tab.text),
+    }
+    out
 }
 
-/// Its first lines without Markdown's marks, for a card.
-pub fn excerpt(md: &str) -> String {
-    md.lines()
-        .map(|l| {
-            let l = l.trim().trim_start_matches('#').trim_start();
-            let l = l.strip_prefix("- [ ]").or_else(|| l.strip_prefix("- [x]")).or_else(|| l.strip_prefix("- [X]")).or_else(|| l.strip_prefix("- ")).unwrap_or(l);
-            l.replace("**", "").replace('`', "").trim().to_string()
-        })
-        .filter(|l| !l.is_empty())
-        .take(3)
-        .collect::<Vec<_>>()
-        .join("\n")
+/// At most `n` letters.
+fn cut(s: &str, n: usize) -> String {
+    s.char_indices().nth(n).map_or(s.to_string(), |(b, _)| format!("{}…", &s[..b]))
 }
 
 /// A checklist's items: (ticked, all).
@@ -136,8 +146,14 @@ pub fn checks(md: &str) -> (usize, usize) {
 
 /// A description's tab.
 pub fn about_tab(text: &str) -> Tab {
-    let cell = Cell { kind: CellKind::Markdown, text: text.to_string(), ..Default::default() };
-    Tab { title: t("Описание", "Description").into(), notebook: Some(Notebook { on: true, cells: vec![cell] }), about: true, ..Default::default() }
+    Tab { title: t("Описание", "Description").into(), notebook: Some(notebook(text)), about: true, ..Default::default() }
+}
+
+/// A notebook of a card's text.
+fn notebook(text: &str) -> Notebook {
+    let mut tab = Tab { notebook: Some(Notebook { on: true, cells: Vec::new() }), ..Default::default() };
+    crate::card_text::put(&mut tab, text, &mut Vec::new(), |_| false).ok();
+    tab.notebook.unwrap_or_default()
 }
 
 /// What a new card is made of.
@@ -147,8 +163,6 @@ pub struct New {
     pub parent: Option<String>,
     pub title: String,
     pub text: String,
-    /// A plain SQL script (else a notebook); a child's only.
-    pub sql: bool,
     pub conn: Option<String>,
     pub card: Card,
 }
@@ -245,7 +259,7 @@ fn worth(tab: &Tab) -> bool {
     if tab.kanban {
         return false;
     }
-    if tab.card != Card::default() {
+    if tab.card.marked() {
         return true;
     }
     if tab.board.is_some() || tab.dash.is_some() || tab.lock == Some(true) {
@@ -358,12 +372,7 @@ impl App {
             }
             Some(p) => {
                 let w = self.ws_at(p)?;
-                let mut tab = Tab { title, conn: n.conn, card: n.card, ..Default::default() };
-                if n.sql {
-                    tab.text = n.text.trim().lines().map(|l| format!("-- {l}").trim_end().to_string() + "\n").collect();
-                } else {
-                    tab.notebook = Some(Notebook { on: true, cells: vec![Cell { kind: CellKind::Markdown, text: n.text, ..Default::default() }, Cell::default()] });
-                }
+                let tab = Tab { title, conn: n.conn, card: n.card, notebook: Some(notebook(&n.text)), ..Default::default() };
                 let id = tab.id.clone();
                 self.session.workspaces[w].tabs.push(tab);
                 Key::Tab(id)
@@ -373,16 +382,48 @@ impl App {
         Some(key)
     }
 
-    /// The description's tab of a workspace (made when it has none).
-    pub fn open_about(&mut self, ws: &str) {
-        let Some(w) = self.ws_at(ws) else { return };
-        let v = &mut self.session.workspaces[w];
-        let k = v.tabs.iter().position(|x| x.about).unwrap_or_else(|| {
-            v.tabs.insert(0, about_tab(""));
-            0
-        });
-        let id = v.tabs[k].id.clone();
-        self.open_card(&Key::Tab(id));
+    /// To the tab with a card's text (a workspace without one: just to it).
+    pub fn go_card(&mut self, key: &Key) {
+        match self.text_tab(key).map(|x| x.id.clone()) {
+            Some(id) => self.open_card(&Key::Tab(id)),
+            None => self.open_card(key),
+        }
+    }
+
+    /// The tab a card's text is in: its own, or its workspace's description.
+    pub fn text_tab(&self, key: &Key) -> Option<&Tab> {
+        match key {
+            Key::Ws(id) => self.session.workspaces[self.ws_at(id)?].tabs.iter().find(|x| x.about),
+            Key::Tab(id) => self.find_tab(id),
+        }
+    }
+
+    /// A card's text, as typed in it, to its tab (a workspace's description
+    /// made when it has none). False: it can't be so; the tab stays.
+    pub fn put_card_text(&mut self, key: &Key, text: &str, gone: &mut Vec<Cell>) -> bool {
+        if self.text_tab(key).is_none() {
+            let Key::Ws(id) = key else { return false };
+            let Some(w) = self.ws_at(id) else { return false };
+            let ws = &mut self.session.workspaces[w];
+            ws.tabs.insert(0, about_tab(""));
+            ws.active += 1;
+        }
+        let Some(id) = self.text_tab(key).map(|x| x.id.clone()) else { return false };
+        if self.sync.held_elsewhere(&id) {
+            return false;
+        }
+        let Some((w, k)) = self.tab_at(&id) else { return false };
+        let tab = &mut self.session.workspaces[w].tabs[k];
+        let dashes = &self.dashes;
+        if crate::card_text::put(tab, text, gone, |c| !dashes.used_by(&id, Some(c)).is_empty()).is_err() {
+            self.toast(t("Этот блок нужен дашборду: убрать его можно во вкладке", "A dashboard needs this cell: it can be taken out in the tab"));
+            return false;
+        }
+        if tab.path.is_some() {
+            tab.modified = true;
+        }
+        self.hold_tab(&id);
+        true
     }
 
     fn order_of(&self, key: &Key) -> Vec<String> {
@@ -515,7 +556,7 @@ impl App {
         let mut ws = self.session.workspaces[w].clone();
         ws.tabs.retain(|x| !x.kanban);
         ws.active = 0;
-        let kept = ws.card != Card::default() || ws.tabs.iter().any(|x| x.about || worth(x));
+        let kept = ws.card.marked() || ws.tabs.iter().any(|x| x.about || worth(x));
         if kept && self.archive_put(true, ws).is_err() {
             return;
         }
@@ -618,13 +659,14 @@ mod tests {
     }
 
     #[test]
-    fn descriptions_read() {
-        let md = "# Витрина\n\n- [x] один\n- [ ] **два**\n- три\nещё";
-        assert_eq!(checks(md), (1, 2));
-        assert_eq!(excerpt(md), "Витрина\nодин\nдва");
-        let tab = Tab { text: "\n-- что\n--  зачем\nselect 1; -- не это\n".into(), ..Default::default() };
-        assert_eq!(about_text(&tab), "что\nзачем");
-        assert_eq!(about_text(&about_tab(md)), md);
+    fn shown_on_a_card() {
+        assert_eq!(checks("# Витрина\n\n- [x] один\n- [ ] **два**\n- три\nещё"), (1, 2));
+        let tab = about_tab("раз\nдва\n```sql\nselect 1\n```");
+        let bit = |kind, text: &str| Bit { kind, text: text.into() };
+        assert_eq!(pieces(&tab, 9), [bit(CellKind::Markdown, "раз\nдва"), bit(CellKind::Sql, "select 1")]);
+        assert_eq!(pieces(&tab, 1), [bit(CellKind::Markdown, "раз")]);
+        assert!(pieces(&Tab { board: Some("b".into()), text: "x".into(), ..Default::default() }, 9).is_empty());
+        assert!(!Card { folded: true, ..Default::default() }.marked());
     }
 
     #[test]

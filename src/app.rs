@@ -1380,7 +1380,7 @@ impl App {
     /// A dashboard deleted, its tabs closed.
     pub fn delete_dash(&mut self, id: &str) {
         // (One that's a card stays, an empty script.)
-        for tb in self.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).filter(|x| x.dash.as_deref() == Some(id) && x.card != Default::default()) {
+        for tb in self.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).filter(|x| x.dash.as_deref() == Some(id) && x.card.marked()) {
             tb.dash = None;
         }
         for wi in 0..self.session.workspaces.len() {
@@ -1393,7 +1393,7 @@ impl App {
 
     /// A board deleted, its tabs closed.
     pub fn delete_board(&mut self, id: &str) {
-        for tb in self.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).filter(|x| x.board.as_deref() == Some(id) && x.card != Default::default()) {
+        for tb in self.session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).filter(|x| x.board.as_deref() == Some(id) && x.card.marked()) {
             tb.board = None;
         }
         for wi in 0..self.session.workspaces.len() {

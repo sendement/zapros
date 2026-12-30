@@ -11,6 +11,7 @@ mod blob;
 mod block;
 mod board;
 mod board_ui;
+mod card_text;
 mod config;
 mod dash;
 mod dash_ui;

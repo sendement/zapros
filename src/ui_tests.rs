@@ -9287,11 +9287,11 @@ fn kanban_of_the_tabs() {
     assert_eq!((main.card.column.as_str(), main.card.due.as_str(), main.conn.as_deref()), ("todo", "2026-01-01", Some("lite")));
     assert!(main.tabs.len() == 1 && main.tabs[0].about && main.tabs[0].is_notebook());
     // Children: a notebook and a script.
-    let child = |title: &str, sql, column: &str| New { parent: Some(main.id.clone()), title: title.into(), text: "что\nсделать".into(), sql, conn: None, card: Card { column: column.into(), labels: vec![0, 3], ..Default::default() } };
-    let a = h.state_mut().make_card(child("Источники", false, "done")).unwrap();
-    let b = h.state_mut().make_card(child("Сверка", true, "doing")).unwrap();
+    let child = |title: &str, text: &str, column: &str| New { parent: Some(main.id.clone()), title: title.into(), text: text.into(), conn: None, card: Card { column: column.into(), labels: vec![0, 3], ..Default::default() } };
+    let a = h.state_mut().make_card(child("Источники", "что\nсделать", "done")).unwrap();
+    let b = h.state_mut().make_card(child("Сверка", "Сравнить суммы\n```sql\nselect sum(total) from orders\n```", "doing")).unwrap();
     let Key::Tab(b_id) = &b else { panic!() };
-    assert_eq!(ws(&h, "Витрина продаж").tabs[2].text, "-- что\n-- сделать\n");
+    assert_eq!(ws(&h, "Витрина продаж").tabs[2].notebook.as_ref().unwrap().cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Сравнить суммы", "select sum(total) from orders"]);
     h.state_mut().kanban.open.insert(main.id.clone());
     settle(&mut h);
     shot(&mut h, "kanban-cards");
@@ -9335,7 +9335,7 @@ fn kanban_of_the_tabs() {
     shot(&mut h, "kanban-split");
     // Archived: its tab gone from the row, the text kept; found by it.
     h.state_mut().kanban.split = false;
-    h.state_mut().session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).find(|x| x.id == *b_id).unwrap().text += "select 'сверено'";
+    h.state_mut().session.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).find(|x| x.id == *b_id).unwrap().notebook.as_mut().unwrap().cells[1].text += " -- сверено";
     let w = h.state().tab_at(b_id).unwrap().0;
     h.state_mut().ask_close_tabs(w, vec![b_id.clone()]);
     settle(&mut h);
@@ -9361,7 +9361,7 @@ fn kanban_of_the_tabs() {
     assert_eq!(back.tabs.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["Описание", "Сверка", "Источники"]);
     assert_eq!((back.id.as_str(), h.state().ws().id.as_str()), (main.id.as_str(), main.id.as_str()));
     assert_eq!(h.state().card_of(&a).unwrap().column, "done");
-    assert!(h.state().find_tab(b_id).unwrap().text.ends_with("select 'сверено'"));
+    assert!(h.state().find_tab(b_id).unwrap().full_text().trim_end().ends_with("-- сверено"));
     h.state_mut().archive.refresh();
     assert!(h.state().archive.list.is_empty());
     // An empty tab leaves nothing there; the kanban goes on when its own
@@ -9379,6 +9379,113 @@ fn kanban_of_the_tabs() {
     h.state_mut().delete_column("done");
     assert_eq!(h.state().column_of(h.state().card_of(&a).unwrap()), None);
     settle(&mut h);
+}
+
+#[test]
+fn typed_in_a_card() {
+    use crate::config::CellKind::{Markdown, Sql};
+    use crate::kanban::{Key, New};
+    let (mut h, _g) = harness("card-text", SCRIPT, false);
+    let script = h.state().tab().id.clone();
+    h.state_mut().open_kanban(false);
+    let key = h.state_mut().make_card(New { title: "Витрина".into(), card: crate::kanban::Card { column: "todo".into(), ..Default::default() }, ..Default::default() }).unwrap();
+    settle(&mut h);
+    let cells = |h: &Harness<'static, App>, k: &Key| h.state().text_tab(k).unwrap().notebook.as_ref().unwrap().cells.clone();
+    let kinds = |h: &Harness<'static, App>, k: &Key| cells(h, k).into_iter().map(|c| (c.kind, c.text)).collect::<Vec<_>>();
+    let place = |h: &Harness<'static, App>, k: &Key| told(h, egui::Id::new(("kanban-card", k)));
+    let click = |h: &mut Harness<'static, App>, p: egui::Pos2| {
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerMoved(p));
+            h.input_mut().events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        settle(h);
+    };
+    let say = |h: &mut Harness<'static, App>, s: &str| {
+        for (k, l) in s.split('\n').enumerate() {
+            if k > 0 {
+                h.key_press(egui::Key::Enter);
+                h.step();
+            }
+            if !l.is_empty() {
+                h.input_mut().events.push(egui::Event::Text(l.into()));
+                h.step();
+            }
+        }
+        settle(h);
+    };
+    // A click opens the card, not its tab; an empty one is typed in at once,
+    // the tab following: words, then a block of code by "```" and Enter.
+    let p = place(&h, &key).min + egui::vec2(60.0, 14.0);
+    click(&mut h, p);
+    assert!(h.state().tab().kanban && h.state().kanban.edit.as_ref().is_some_and(|e| e.write));
+    let field = |h: &Harness<'static, App>| h.state().kanban.edit.as_ref().unwrap().field;
+    assert!(h.ctx.memory(|m| m.has_focus(field(&h))));
+    say(&mut h, "# План\n- [x] раз\n- [ ] два");
+    assert_eq!(kinds(&h, &key), [(Markdown, "# План\n- [x] раз\n- [ ] два".into())]);
+    let first = cells(&h, &key)[0].id.clone();
+    say(&mut h, "\n```\nselect name\nfrom customers");
+    assert_eq!(h.state().kanban.edit.as_ref().unwrap().new.text, "# План\n- [x] раз\n- [ ] два\n```sql\nselect name\nfrom customers\n```");
+    assert_eq!(kinds(&h, &key), [(Markdown, "# План\n- [x] раз\n- [ ] два".into()), (Sql, "select name\nfrom customers".into())]);
+    assert_eq!(cells(&h, &key)[0].id, first);
+    shot(&mut h, "card-typed");
+    // Nothing runs from here, by the keys neither.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Enter);
+    h.key_press(egui::Key::F5);
+    settle(&mut h);
+    assert!(h.state().rt.values().all(|r| r.run.is_none() && r.last_run.is_none()));
+    assert_eq!(cells(&h, &key).len(), 2);
+    // The tab changed: the card shows it. Esc: looked at; again: closed.
+    let w = h.state().text_tab(&key).unwrap().id.clone();
+    let (a, b) = h.state().tab_at(&w).unwrap();
+    h.state_mut().session.workspaces[a].tabs[b].notebook.as_mut().unwrap().cells[1].text = "select 7".into();
+    settle(&mut h);
+    assert!(h.state().kanban.edit.as_ref().unwrap().new.text.ends_with("```sql\nselect 7\n```"));
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.state().kanban.edit.as_ref().is_some_and(|e| !e.write));
+    shot(&mut h, "card-looked-at");
+    // The marks at once.
+    h.get_by_label("Завтра").click();
+    settle(&mut h);
+    assert!(h.state().card_of(&key).unwrap().due().is_some());
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.state().kanban.edit.is_none());
+    // Folded to its name on the board, and back.
+    let tall = place(&h, &key).height();
+    shot(&mut h, "card-on-board");
+    let p = place(&h, &key).min + egui::vec2(19.0, 16.0);
+    click(&mut h, p);
+    assert!(h.state().card_of(&key).unwrap().folded && h.state().kanban.edit.is_none());
+    settle(&mut h);
+    assert!(place(&h, &key).height() < tall - 50.0);
+    click(&mut h, p);
+    settle(&mut h);
+    assert_eq!(place(&h, &key).height(), tall);
+    // A script's tab: its code; words above it make it a notebook. To the tab.
+    crate::kanban_ui::open(h.state_mut(), Key::Tab(script.clone()));
+    settle(&mut h);
+    assert!(h.state().kanban.edit.as_ref().is_some_and(|e| !e.write && e.new.text.starts_with("```sql\n")));
+    shot(&mut h, "card-of-script");
+    let was = h.state().find_tab(&script).unwrap().text.clone();
+    h.get_by_label("Правка").click();
+    settle(&mut h);
+    // (Ctrl+Z here takes back nothing of the other card.)
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    settle(&mut h);
+    assert_eq!(h.state().find_tab(&script).unwrap().text, was);
+    crate::notebook_ui::pick_in(&h.ctx, field(&h), "", 0, 0);
+    settle(&mut h);
+    say(&mut h, "Зачем\n");
+    shot(&mut h, "card-script-typed");
+    let k = Key::Tab(script.clone());
+    assert_eq!(kinds(&h, &k), [(Markdown, "Зачем".into()), (Sql, was)]);
+    h.get_by_label("Перейти к вкладке").click();
+    settle(&mut h);
+    assert!(h.state().tab().id == script && h.state().kanban.edit.is_none());
+    shot(&mut h, "card-its-tab");
 }
 
 #[test]

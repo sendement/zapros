@@ -733,7 +733,7 @@ impl Tab {
 
     /// An untouched empty tab: another opened gives way to nothing.
     pub fn blank(&self) -> bool {
-        self.text.is_empty() && self.path.is_none() && self.board.is_none() && self.dash.is_none() && self.object.is_none() && self.notebook.is_none() && self.compare.is_none() && !self.kanban && !self.about && self.card == Default::default()
+        self.text.is_empty() && self.path.is_none() && self.board.is_none() && self.dash.is_none() && self.object.is_none() && self.notebook.is_none() && self.compare.is_none() && !self.kanban && !self.about && !self.card.marked()
     }
 
     /// Whether it's shown as a notebook.
