@@ -20,6 +20,10 @@ pub struct Card {
     pub on: bool,
     /// Its main card's tab ("": it's a main one).
     pub parent: String,
+    /// Its number, among the main ones or its main card's children (0: not
+    /// given yet), and whose (that card's id, "": the main ones').
+    pub no: u32,
+    pub no_in: String,
     /// Its place in its column: these go up.
     pub at: f64,
     /// How urgent: a grade's id ("": not said).
@@ -412,6 +416,50 @@ impl App {
         if c.parent.is_empty() { None } else { self.find_tab(&c.parent).filter(|x| x.card.on) }
     }
 
+    /// A number for each card with none yet, with one from elsewhere (it was
+    /// another's child) or with one another card has.
+    pub fn number_cards(&mut self) {
+        let cards: Vec<(usize, usize, String)> = self.cards().into_iter().map(|(w, k)| (w, k, self.parent_card(&self.session.workspaces[w].tabs[k].card).map(|p| p.id.clone()).unwrap_or_default())).collect();
+        // (Of two the same it stays with the lesser id: the same one in
+        // every window.)
+        let mut held: std::collections::HashMap<(String, u32), String> = Default::default();
+        let mut last: std::collections::HashMap<String, u32> = Default::default();
+        for (w, k, of) in &cards {
+            let x = &self.session.workspaces[*w].tabs[*k];
+            let (no, id) = (x.card.no, x.id.clone());
+            if no > 0 && x.card.no_in == *of {
+                let h = held.entry((of.clone(), no)).or_insert_with(|| id.clone());
+                if id < *h {
+                    *h = id;
+                }
+                let l = last.entry(of.clone()).or_default();
+                *l = no.max(*l);
+            }
+        }
+        let mut changed = false;
+        for (w, k, of) in cards {
+            let x = &mut self.session.workspaces[w].tabs[k];
+            if x.card.no_in == of && held.get(&(of.clone(), x.card.no)) == Some(&x.id) {
+                continue;
+            }
+            let l = last.entry(of.clone()).or_default();
+            *l += 1;
+            (x.card.no, x.card.no_in) = (*l, of);
+            changed = true;
+        }
+        if changed {
+            self.touch();
+        }
+    }
+
+    /// A card's number as shown: "3", a child's with its main one's: "3 | 1".
+    pub fn card_no(&self, c: &Card) -> String {
+        match self.parent_card(c) {
+            Some(p) => format!("{} | {}", p.card.no, c.no),
+            None => c.no.to_string(),
+        }
+    }
+
     /// The grade of a card's urgency.
     pub fn urgency_of(&self, c: &Card) -> Option<&Urgency> {
         self.session.urgency.iter().find(|u| u.id == c.urgency)
@@ -454,7 +502,7 @@ impl App {
         let title = n.title.trim().to_string();
         let at = self.cards().last().map_or(0.0, |(w, k)| self.session.workspaces[*w].tabs[*k].card.at) + 1.0;
         let parent = self.parent_card(&n.card).map(|x| x.id.clone()).unwrap_or_default();
-        let mut card = Card { on: true, at, parent, ..n.card };
+        let mut card = Card { on: true, at, parent, no: 0, ..n.card };
         let id = if let Some(id) = n.tab {
             card.note = std::mem::take(&mut self.card_mut(&id)?.note);
             *self.card_mut(&id)? = card;
@@ -478,6 +526,7 @@ impl App {
             self.session.workspaces[w].tabs.push(tab);
             id
         };
+        self.number_cards();
         self.touch();
         Some(id)
     }
@@ -686,6 +735,10 @@ impl App {
         for x in &mut ws.tabs {
             if self.find_tab(&x.id).is_some() {
                 x.id = crate::db::new_id();
+            }
+            // (Its number given to another meanwhile: a new one.)
+            if self.cards().into_iter().map(|(w, k)| &self.session.workspaces[w].tabs[k].card).any(|c| (c.no, &c.no_in) == (x.card.no, &x.card.no_in)) {
+                x.card.no = 0;
             }
         }
         let first = ws.tabs.first().map(|x| x.id.clone());

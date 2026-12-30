@@ -104,8 +104,9 @@ struct View {
     /// The text's checklist.
     checks: (usize, usize),
     kids: Vec<Kid>,
-    /// A child's main card: its name and colour.
-    parent: Option<(String, Color32)>,
+    /// A child's main card: its name.
+    parent: Option<String>,
+    no: String,
     running: bool,
 }
 
@@ -175,7 +176,8 @@ fn views(app: &App) -> Vec<View> {
             dialect: app.dialect_of(conn.as_deref()),
             checks: kanban::tab_checks(x),
             kids,
-            parent: app.parent_card(&x.card).map(|p| (app.card_title(&p.id), outline(app, &p.id))),
+            parent: app.parent_card(&x.card).map(|p| app.card_title(&p.id)),
+            no: app.card_no(&x.card),
             running: app.rt.get(&x.id).is_some_and(|r| r.run.is_some()),
         });
     }
@@ -277,6 +279,7 @@ fn label_dots(ui: &mut egui::Ui, defs: &[crate::config::LabelDef], on: &mut Vec<
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    app.number_cards();
     toolbar(app, ui);
     ui.add_space(4.0);
     if app.kanban.archive {
@@ -611,6 +614,33 @@ fn ink_on(c: Color32) -> Color32 {
     if bright > 0.3 { Color32::from_rgb(20, 20, 20) } else { Color32::WHITE }
 }
 
+/// Where a font's capitals stand in its line.
+fn caps(ui: &egui::Ui, font: &egui::FontId) -> Rect {
+    ui.painter().layout_no_wrap("Н".into(), font.clone(), Color32::WHITE).mesh_bounds
+}
+
+/// The room at a tag's sides, and over and under its capitals.
+const TAG_SIDE: f32 = 6.0;
+const TAG_PAD: f32 = 5.0;
+
+fn tag_text(ui: &egui::Ui, text: &str, wide: f32, ink: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), egui::FontId::proportional(11.0), ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(wide);
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// A small outlined button on a card's head, no wider than this.
+fn tag(ui: &mut egui::Ui, text: &str, wide: f32, top: Color32, ink: Color32) -> egui::Response {
+    let g = tag_text(ui, text, wide, ink);
+    let caps = caps(ui, &egui::FontId::proportional(11.0));
+    let (at, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 2.0 * TAG_SIDE, caps.height() + 2.0 * TAG_PAD), egui::Sense::click());
+    let far = if ink == Color32::WHITE { Color32::BLACK } else { Color32::WHITE };
+    let (back, line) = if r.hovered() { (0.4, 0.8) } else { (0.25, 0.5) };
+    ui.painter().rect(at, 5.0, crate::themes::mix(top, far, back), Stroke::new(1.0, crate::themes::mix(top, ink, line)), egui::StrokeKind::Inside);
+    ui.painter().galley(at.min + Vec2::new(TAG_SIDE, TAG_PAD - caps.min.y), g, ink);
+    r
+}
+
 /// A card: a band of its urgency's colour with its name, its text (words, framed blocks of code),
 /// its marks, its children; outlined in its colour.
 fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>) -> egui::Response {
@@ -640,19 +670,12 @@ fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>)
                 let band = ui.painter().add(egui::Shape::Noop);
                 let head = egui::Frame::NONE.inner_margin(egui::Margin { left: 9, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if let Some((p, _)) = &c.parent {
+                    if let Some(p) = &c.parent {
                         ui.add(egui::Label::new(RichText::new(format!("↳ {p}")).small().color(crate::themes::mix(top, ink, 0.8))).truncate().selectable(false)).on_hover_text(t("Дочерняя карточка", "A child card"));
                         ui.add_space(2.0);
                     }
                     ui.horizontal_top(|ui| {
-                        let (at, d) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), egui::Sense::click());
-                        let line = Stroke::new(1.5, ink);
-                        match grade {
-                            Some(u) => ui.painter().circle(at.center(), 5.5, rgb(u.color), line),
-                            None => ui.painter().circle_stroke(at.center(), 5.5, line),
-                        };
                         let name = format!("{}: {}", t("Срочность", "Urgency"), grade.map_or(t("Не задана", "Not set").to_string(), Urgency::title));
-                        d.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
                         let mut menu = |r: egui::Response| {
                             let r = r.on_hover_text(&name);
                             egui::Popup::menu(&r).show(|ui| {
@@ -661,33 +684,33 @@ fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>)
                                 }
                             });
                         };
-                        menu(d);
+                        // Its number on the left and the grade's name on the
+                        // right, like buttons; the name's first line level
+                        // with them.
+                        let wide = ui.available_width();
+                        let no = tag(ui, &c.no, wide * 0.4, top, ink);
+                        let h = no.rect.height();
+                        no.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("№ {}", c.no)));
+                        menu(no);
                         if c.running {
-                            ui.add(egui::Spinner::new().size(12.0).color(ink));
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(12.0, h), egui::Sense::hover());
+                            egui::Spinner::new().color(ink).paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(12.0)));
                         }
-                        let title = RichText::new(&c.title).strong().size(14.5).color(if done { crate::themes::mix(top, ink, 0.75) } else { ink });
-                        // The grade's name on the right, like a button.
-                        let tag = grade.map(|u| {
-                            let mut job = egui::text::LayoutJob::simple_singleline(u.title().to_string(), egui::FontId::proportional(11.0), ink);
-                            job.wrap = egui::text::TextWrapping::truncate_at_width(ui.available_width() * 0.4);
-                            ui.fonts_mut(|f| f.layout_job(job))
-                        });
-                        let w = ui.available_width() - if rest { 19.0 } else { 0.0 } - tag.as_ref().map_or(0.0, |g| g.size().x + 12.0 + 5.0);
-                        ui.allocate_ui_with_layout(Vec2::new(w, 18.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                            ui.set_width(w);
-                            ui.add(egui::Label::new(title).wrap().selectable(false));
-                        });
-                        if let Some(g) = tag {
-                            let (at, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 12.0, 18.0), egui::Sense::click());
-                            let far = if ink == Color32::WHITE { Color32::BLACK } else { Color32::WHITE };
-                            let back = crate::themes::mix(top, far, if r.hovered() { 0.4 } else { 0.25 });
-                            ui.painter().rect(at, 5.0, back, Stroke::new(1.0, crate::themes::mix(top, ink, if r.hovered() { 0.8 } else { 0.5 })), egui::StrokeKind::Inside);
-                            ui.painter().galley(at.center() - g.size() / 2.0, g, ink);
-                            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+                        let right = grade.map(|u| (u.title(), tag_text(ui, &u.title(), wide * 0.4, ink).size().x + 2.0 * TAG_SIDE + 5.0));
+                        let w = ui.available_width() - if rest { 19.0 } else { 0.0 } - right.as_ref().map_or(0.0, |x| x.1);
+                        let font = egui::FontId::proportional(14.5);
+                        let caps = caps(ui, &font);
+                        let title = ui.painter().layout(c.title.clone(), font, if done { crate::themes::mix(top, ink, 0.75) } else { ink }, w.max(20.0));
+                        let up = (caps.center().y - h / 2.0).round();
+                        let (at, _) = ui.allocate_exact_size(Vec2::new(w.max(20.0), h.max(title.size().y - up)), egui::Sense::hover());
+                        ui.painter().galley(at.min - Vec2::new(0.0, up), title, ink);
+                        if let Some((name, _)) = &right {
+                            let r = tag(ui, name, wide * 0.4, top, ink);
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}: {name}", t("Срочность", "Urgency"))));
                             menu(r);
                         }
                         if rest {
-                            let (r, hit) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), egui::Sense::click());
+                            let (r, hit) = ui.allocate_exact_size(Vec2::new(14.0, h), egui::Sense::click());
                             let turn = ui.ctx().animate_bool_responsive(hit.id.with("turn"), !c.card.folded);
                             crate::ui::paint_chevron(ui.painter(), r.center(), 8.5, turn, if hit.hovered() { ink } else { crate::themes::mix(top, ink, 0.8) });
                             if hit.on_hover_text(if c.card.folded { t("Развернуть", "Unfold") } else { t("Свернуть", "Fold") }).clicked() {
@@ -1290,7 +1313,7 @@ fn set_card(app: &mut App, id: &str, n: &New) {
     let Some(c) = app.card_mut(id) else { return };
     // (The column by a move: it can be taken back.)
     let was = c.column.clone();
-    *c = Card { column: was.clone(), ..n.card.clone() };
+    *c = Card { column: was.clone(), no: c.no, no_in: c.no_in.clone(), ..n.card.clone() };
     app.name_card(id, n.title.clone(), n.conn.clone());
     if was != n.card.column {
         app.move_card(id, &n.card.column, None);

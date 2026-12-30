@@ -9310,6 +9310,29 @@ fn kanban_of_the_tabs() {
     assert_eq!(ws(&h, "Витрина продаж").tabs[2].notebook.as_ref().unwrap().cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Сравнить суммы", "select sum(total) from orders"]);
     settle(&mut h);
     shot(&mut h, "kanban-cards");
+    // Numbered: the main ones, and the children of each.
+    let no = |h: &Harness<'static, App>, k: &str| h.state().card_no(h.state().card_of(k).unwrap());
+    assert_eq!([&id, &a, &b].map(|k| no(&h, k)), ["1", "1 | 1", "1 | 2"]);
+    let other = h.state_mut().make_card(New { title: "Другая".into(), text: "x".into(), ..Default::default() }).unwrap();
+    assert_eq!(no(&h, &other), "2");
+    // Another's child now: numbered there; a main one again: as the last.
+    h.state_mut().card_mut(&b).unwrap().parent = other.clone();
+    h.state_mut().number_cards();
+    assert_eq!([&a, &b].map(|k| no(&h, k)), ["1 | 1", "2 | 1"]);
+    h.state_mut().card_mut(&b).unwrap().parent = id.clone();
+    h.state_mut().number_cards();
+    assert_eq!([&a, &b].map(|k| no(&h, k)), ["1 | 1", "1 | 2"]);
+    // Two the same (made in two windows): one of them gets the next.
+    h.state_mut().card_mut(&other).unwrap().no = 1;
+    h.state_mut().number_cards();
+    let mut two = [no(&h, &id), no(&h, &other)];
+    two.sort();
+    assert_eq!(two, ["1", "2"]);
+    h.state_mut().card_mut(&id).unwrap().no = 1;
+    let (w, _) = h.state().tab_at(&other).unwrap();
+    h.state_mut().session.workspaces.remove(w);
+    settle(&mut h);
+    assert_eq!(no(&h, &id), "1");
     let theme = std::mem::replace(&mut h.state_mut().settings.theme, crate::config::ThemePref::Light);
     settle(&mut h);
     shot(&mut h, "kanban-light");
@@ -9337,7 +9360,7 @@ fn kanban_of_the_tabs() {
     assert!(place(&h, &a) < place(&h, &b));
     assert_eq!(ws(&h, "Витрина продаж").tabs.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["Описание", "Источники", "Сверка"]);
     h.state_mut().move_card(&a, "done", None);
-    // How urgent: by the dot before the name; the grades set on the board.
+    // How urgent: by the number before the name; the grades set on the board.
     settle(&mut h);
     let dot = card(&h, &id).min + egui::vec2(16.0, 16.0);
     for pressed in [true, false] {

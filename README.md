@@ -565,9 +565,9 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
 - **Kanban** (Ctrl+Shift+K, or Side panel → Boards): cards made of tabs. A
   new card gets a tab (a main one: a workspace of its own), or takes one
   there is (picked in its window, or the tab's menu → Make a card); no tab
-  is a card by itself. A card's head has the colour and the name of
-  how urgent it is (a click changes it) by the card's own name, then goes
-  its text: Markdown, with blocks of SQL coloured in frames. Its first
+  is a card by itself. A card's head has its number (a child's:
+  the main card's | its own), its name and how urgent it is, in that
+  grade's colour (a click changes it); then goes its text: Markdown, with blocks of SQL coloured in frames. Its first
   words always show, the rest folds, and so does each block. Text typed in
   a card goes to its tab (words to Markdown cells, a ```` ```sql ```` block
   to a SQL cell) and back; code is only looked at here, it's run in the
