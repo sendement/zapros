@@ -1,30 +1,29 @@
 //! The kanban's tab: the columns with their cards, a card's window, the
 //! archive's list.
 
-use std::collections::HashSet;
-
-use egui::{Color32, Pos2, Rect, RichText, Stroke, Vec2};
+use egui::{Color32, Rect, RichText, Stroke, Vec2};
 
 use crate::app::App;
-use crate::card_text::{self, Bit};
-use crate::config::{COLORS, Cell, CellKind, label_name};
+use crate::card_text;
+use crate::config::{COLORS, Cell, CellKind, Rgb, label_name};
 use crate::editor::rgb;
 use crate::i18n::t;
-use crate::kanban::{self, Card, Column, Key, New, Undo};
+use crate::kanban::{self, Card, Column, New, Piece, Undo, Urgency};
 
 const COL_MIN: f32 = 172.0;
 const COL_MAX: f32 = 340.0;
 const GAP: f32 = 8.0;
 
-/// A card's height on the board, the rest of its text faded out.
-const BODY_H: f32 = 240.0;
+/// How many lines of a card's text the board shows, after its first words.
+const LINES: usize = 60;
 /// A longer text is only looked at in its card, not typed in.
 const LONG: usize = 200_000;
 
 /// A card open in its window: a new one, or one there is (what's typed goes
 /// to its tab at once).
 pub struct Edit {
-    pub key: Option<Key>,
+    /// Its tab.
+    pub id: Option<String>,
     pub new: New,
     pub due: String,
     /// Its text's field: one of its own each time it's opened (the caret and
@@ -36,6 +35,8 @@ pub struct Edit {
     seen: String,
     /// Cells taken out of the tab while typing.
     gone: Vec<Cell>,
+    /// What was typed before a tab was picked.
+    own: Option<(String, String)>,
     focus: bool,
     typing: bool,
 }
@@ -52,30 +53,34 @@ pub enum Ask {
 pub struct State {
     /// The archive shown instead of the columns.
     pub archive: bool,
-    /// The children as cards of their own.
-    pub split: bool,
     pub query: String,
     pub labels: Vec<u8>,
+    /// Grades of urgency (their ids).
+    pub grades: Vec<String>,
     pub conn: Option<String>,
-    /// Main cards with their children listed.
-    pub open: HashSet<String>,
+    /// The grades of urgency being set.
+    pub setting: bool,
     pub undo: Vec<Undo>,
     pub edit: Option<Edit>,
     pub ask: Option<Ask>,
     pub archive_query: String,
     /// The archive's item whose texts are shown.
     peek: Option<String>,
-    drag: Option<Key>,
+    drag: Option<String>,
 }
 
 impl State {
     /// A window of it is open.
     pub fn window(&self) -> bool {
-        self.edit.is_some() || self.ask.is_some()
+        self.edit.is_some() || self.ask.is_some() || self.setting
     }
 
     fn filtering(&self) -> bool {
-        !self.query.trim().is_empty() || !self.labels.is_empty() || self.conn.is_some()
+        !self.query.trim().is_empty() || self.marks()
+    }
+
+    fn marks(&self) -> bool {
+        !self.labels.is_empty() || !self.grades.is_empty() || self.conn.is_some()
     }
 }
 
@@ -83,37 +88,41 @@ struct Kid {
     id: String,
     title: String,
     col: Option<usize>,
+    urgency: Option<Color32>,
     running: bool,
 }
 
 /// A card as drawn.
 struct View {
-    key: Key,
+    id: String,
     title: String,
     color: Color32,
     col: Option<usize>,
     card: Card,
-    bits: Vec<Bit>,
+    bits: Vec<Piece>,
     dialect: crate::sql::Dialect,
     /// The text's checklist.
     checks: (usize, usize),
     kids: Vec<Kid>,
-    /// A child's: its main card's name; and its workspace.
-    parent: Option<String>,
-    ws: String,
-    conn: Option<String>,
+    /// A child's main card: its name and colour.
+    parent: Option<(String, Color32)>,
     running: bool,
 }
 
+/// What's done to a card (its tab's id).
 enum Act {
-    Open(Key),
-    Go(Key),
-    Hide(Key),
+    Open(String),
+    Go(String),
+    Hide(String),
+    /// A block of code folded or not.
+    Shut(String, String),
+    Kids(String),
     Child(String),
-    Archive(Key),
-    Set(Key, String),
-    Fold(String),
-    Lift(Key),
+    Drop(String),
+    Archive(String),
+    Set(String, String),
+    Urgency(String, String),
+    Lift(String),
 }
 
 fn ws_name(app: &App, w: usize) -> String {
@@ -121,78 +130,91 @@ fn ws_name(app: &App, w: usize) -> String {
     if n.is_empty() { format!("{} {}", t("Пространство", "Workspace"), w + 1) } else { n.to_string() }
 }
 
+/// Main cards' children (in their order), by the main one.
+fn kids_of(app: &App, id: &str) -> Vec<Kid> {
+    let tabs = app.cards().into_iter().map(|(w, k)| &app.session.workspaces[w].tabs[k]);
+    tabs.filter(|x| x.card.parent == id && x.id != id)
+        .map(|x| Kid { id: x.id.clone(), title: app.card_title(&x.id), col: app.column_of(&x.card), urgency: app.urgency_of(&x.card).map(|u| rgb(u.color)), running: app.rt.get(&x.id).is_some_and(|r| r.run.is_some()) })
+        .collect()
+}
+
+fn outline(app: &App, id: &str) -> Color32 {
+    let own = app.card_of(id).and_then(|c| c.color);
+    rgb(own.or_else(|| app.tab_at(id).map(|(w, _)| app.session.workspaces[w].color)).unwrap_or(COLORS[0]))
+}
+
 fn views(app: &App) -> Vec<View> {
     let st = &app.kanban;
     let q = st.query.trim().to_lowercase();
-    let checks = |x: &crate::config::Tab| {
-        let md = x.notebook.iter().filter(|n| n.on).flat_map(|n| &n.cells).filter(|c| c.kind == CellKind::Markdown);
-        md.map(|c| kanban::checks(&c.text)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-    };
-    let fits = |v: &View, x: Option<&crate::config::Tab>| {
-        let words = || q.is_empty() || v.title.to_lowercase().contains(&q) || x.is_some_and(|x| card_text::has_text(x) && x.full_text().to_lowercase().contains(&q)) || v.kids.iter().any(|k| k.title.to_lowercase().contains(&q));
-        (st.labels.is_empty() || v.card.labels.iter().any(|l| st.labels.contains(l))) && (st.conn.is_none() || v.conn == st.conn) && words()
-    };
-    let runs = |id: &str| app.rt.get(id).is_some_and(|r| r.run.is_some());
-    let mut out = Vec::new();
-    for (w, ws) in app.session.workspaces.iter().enumerate() {
-        let name = ws_name(app, w);
-        let kids: Vec<Kid> = ws.tabs.iter().filter(|x| !x.about && !x.kanban).map(|x| Kid { id: x.id.clone(), title: crate::ui::tab_title(x), col: app.column_of(&x.card), running: runs(&x.id) }).collect();
-        let about = ws.tabs.iter().find(|x| x.about);
-        let main = View {
-            key: Key::Ws(ws.id.clone()),
-            title: name.clone(),
-            color: rgb(ws.color),
-            col: app.column_of(&ws.card),
-            card: ws.card.clone(),
-            checks: about.map(checks).unwrap_or_default(),
-            bits: about.filter(|_| !ws.card.folded).map(|x| kanban::pieces(x, 40)).unwrap_or_default(),
-            dialect: app.dialect_of(ws.conn.as_deref()),
-            running: kids.iter().any(|k| k.running),
-            kids,
-            parent: None,
-            ws: ws.id.clone(),
-            conn: ws.conn.clone(),
-        };
-        if fits(&main, about) {
-            out.push(main);
+    let mut kids: std::collections::HashMap<&str, Vec<Kid>> = Default::default();
+    let cards = app.cards();
+    for (w, k) in &cards {
+        let x = &app.session.workspaces[*w].tabs[*k];
+        if !x.card.parent.is_empty() && !kids.contains_key(x.card.parent.as_str()) {
+            kids.insert(&x.card.parent, kids_of(app, &x.card.parent));
         }
-        if !st.split {
+    }
+    let mut out = Vec::new();
+    for (w, k) in cards {
+        let ws = &app.session.workspaces[w];
+        let x = &ws.tabs[k];
+        let (title, conn) = (app.card_title(&x.id), app.tab_conn(ws, x));
+        let kids = kids.remove(x.id.as_str()).unwrap_or_default();
+        let marks = (st.labels.is_empty() || x.card.labels.iter().any(|l| st.labels.contains(l))) && (st.grades.is_empty() || st.grades.contains(&x.card.urgency)) && (st.conn.is_none() || conn == st.conn);
+        let has = |s: &str| s.to_lowercase().contains(&q);
+        if !marks || !(q.is_empty() || has(&title) || has(&x.card.note) || (card_text::has_text(x) && has(&x.full_text())) || kids.iter().any(|k| has(&k.title))) {
             continue;
         }
-        for x in ws.tabs.iter().filter(|x| !x.about && !x.kanban) {
-            let conn = app.tab_conn(ws, x);
-            let v = View {
-                key: Key::Tab(x.id.clone()),
-                title: crate::ui::tab_title(x),
-                color: rgb(ws.color),
-                col: app.column_of(&x.card),
-                card: x.card.clone(),
-                checks: checks(x),
-                bits: if x.card.folded { Vec::new() } else { kanban::pieces(x, 40) },
-                dialect: app.dialect_of(conn.as_deref()),
-                kids: Vec::new(),
-                parent: Some(name.clone()),
-                ws: ws.id.clone(),
-                conn,
-                running: runs(&x.id),
-            };
-            if fits(&v, Some(x)) {
-                out.push(v);
-            }
-        }
+        out.push(View {
+            id: x.id.clone(),
+            title,
+            color: outline(app, &x.id),
+            col: app.column_of(&x.card),
+            card: x.card.clone(),
+            bits: kanban::pieces(x, LINES),
+            dialect: app.dialect_of(conn.as_deref()),
+            checks: kanban::tab_checks(x),
+            kids,
+            parent: app.parent_card(&x.card).map(|p| (app.card_title(&p.id), outline(app, &p.id))),
+            running: app.rt.get(&x.id).is_some_and(|r| r.run.is_some()),
+        });
     }
     out
 }
 
-/// The columns to pick from for a card (the menu of it, or of its tab).
-pub fn status_menu(app: &mut App, ui: &mut egui::Ui, key: &Key) {
-    if let Some(id) = status_items(app, ui, key) {
-        app.move_card(key, &id, None);
+/// What a tab's menu has of the kanban: a card made of it, or that card's
+/// status and window.
+pub fn tab_menu(app: &mut App, ui: &mut egui::Ui, id: &str) {
+    if !app.card_of(id).is_some_and(|c| c.on) {
+        if ui.button(t("Создать карточку…", "Make a card…")).on_hover_text(t("Карточка канбана по этой вкладке", "A kanban card of this tab")).clicked() {
+            card_of_tab(app, id);
+            ui.close();
+        }
+        return;
+    }
+    if ui.button(t("Открыть карточку", "Open the card")).clicked() {
+        open(app, id.to_string());
+        ui.close();
+    }
+    if let Some(col) = status_items(app, ui, id) {
+        app.move_card(id, &col, None);
+    }
+    if ui.button(t("Убрать с канбана", "Off the kanban")).on_hover_text(t("Вкладка останется как есть", "The tab stays as it is")).clicked() {
+        app.drop_card(id);
+        ui.close();
     }
 }
 
-fn status_items(app: &App, ui: &mut egui::Ui, key: &Key) -> Option<String> {
-    let now = app.card_of(key).and_then(|c| app.column_of(c));
+/// The window of a new card, of this tab.
+pub fn card_of_tab(app: &mut App, id: &str) {
+    let first = app.session.columns.first().map(|c| c.id.clone()).unwrap_or_default();
+    new_card(app, String::new(), first);
+    pick_tab(app, Some(id.to_string()));
+}
+
+/// The columns to pick from for a card.
+fn status_items(app: &App, ui: &mut egui::Ui, id: &str) -> Option<String> {
+    let now = app.card_of(id).and_then(|c| app.column_of(c));
     let mut pick = None;
     ui.menu_button(t("Статус", "Status"), |ui| {
         for (k, c) in app.session.columns.iter().enumerate() {
@@ -207,6 +229,23 @@ fn status_items(app: &App, ui: &mut egui::Ui, key: &Key) -> Option<String> {
             ui.close();
         }
     });
+    pick
+}
+
+/// The grades of urgency to pick from.
+fn urgency_items(app: &App, ui: &mut egui::Ui, now: &str) -> Option<String> {
+    let mut pick = None;
+    let none = [(String::new(), t("Не задана", "Not set").to_string(), None)];
+    let all = app.session.urgency.iter().map(|u| (u.id.clone(), u.title(), Some(rgb(u.color))));
+    for (id, name, color) in all.chain(none) {
+        ui.horizontal(|ui| {
+            dot(ui, color, 13.0);
+            if ui.selectable_label(now == id, name).clicked() {
+                pick = Some(id);
+                ui.close();
+            }
+        });
+    }
     pick
 }
 
@@ -250,9 +289,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 fn toolbar(app: &mut App, ui: &mut egui::Ui) {
     app.archive.refresh();
     ui.horizontal_wrapped(|ui| {
-        if ui.add(crate::ui::tinted(format!("➕ {}", t("Карточка", "Card")), crate::ui::GREEN)).on_hover_text(t("Новая задача: рабочее пространство с описанием или вкладка в нём", "A new task: a workspace with its description, or a tab in one")).clicked() {
+        if ui.add(crate::ui::tinted(format!("➕ {}", t("Карточка", "Card")), crate::ui::GREEN)).on_hover_text(t("Новая задача или карточка по вкладке, которая уже есть", "A new task, or a card of a tab there is")).clicked() {
             let first = app.session.columns.first().map(|c| c.id.clone()).unwrap_or_default();
-            new_card(app, None, first);
+            new_card(app, String::new(), first);
         }
         let n = app.archive.list.len();
         if ui.selectable_label(app.kanban.archive, format!("{} ({n})", t("Архив", "Archive"))).on_hover_text(t("Закрытые вкладки и пространства", "Closed tabs and workspaces")).clicked() {
@@ -267,31 +306,76 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
         ui.add(egui::TextEdit::singleline(&mut app.kanban.query).hint_text(t("Найти карточку", "Find a card")).desired_width(170.0));
-        let defs = app.settings.labels.clone();
-        label_dots(ui, &defs, &mut app.kanban.labels);
-        let cur = app.kanban.conn.as_ref().and_then(|c| app.spec(c)).map_or(t("Все подключения", "All connections").to_string(), |s| s.title());
-        egui::ComboBox::from_id_salt("kanban-conn").selected_text(cur).show_ui(ui, |ui| {
-            ui.selectable_value(&mut app.kanban.conn, None, t("Все подключения", "All connections"));
-            for s in &app.conns.list {
-                ui.selectable_value(&mut app.kanban.conn, Some(s.id.clone()), s.title());
+        let name = if app.kanban.marks() { RichText::new(format!("{} ●", t("Фильтр", "Filter"))).strong() } else { RichText::new(t("Фильтр", "Filter")) };
+        let r = ui.button(name);
+        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.label(RichText::new(t("Срочность", "Urgency")).weak());
+            for u in &app.session.urgency {
+                ui.horizontal(|ui| {
+                    dot(ui, Some(rgb(u.color)), 13.0);
+                    let mut on = app.kanban.grades.contains(&u.id);
+                    if ui.checkbox(&mut on, u.title()).changed() {
+                        if on { app.kanban.grades.push(u.id.clone()) } else { app.kanban.grades.retain(|x| *x != u.id) }
+                    }
+                });
             }
+            ui.separator();
+            ui.label(RichText::new(t("Метки", "Colour labels")).weak());
+            ui.horizontal(|ui| label_dots(ui, &app.settings.labels, &mut app.kanban.labels));
+            ui.separator();
+            ui.label(RichText::new(t("Подключение", "Connection")).weak());
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                ui.selectable_value(&mut app.kanban.conn, None, t("Все подключения", "All connections"));
+                for s in &app.conns.list {
+                    ui.selectable_value(&mut app.kanban.conn, Some(s.id.clone()), s.title());
+                }
+            });
         });
         if app.kanban.filtering() && ui.button("✕").on_hover_text(t("Сбросить фильтр", "Clear the filter")).clicked() {
             app.kanban.query.clear();
             app.kanban.labels.clear();
+            app.kanban.grades.clear();
             app.kanban.conn = None;
         }
         ui.separator();
-        ui.checkbox(&mut app.kanban.split, t("Дочерние отдельно", "Children apart")).on_hover_text(t("Каждая вкладка своей карточкой в колонке её статуса", "Each tab a card of its own in its status' column"));
+        if ui.button(t("Срочность…", "Urgency…")).on_hover_text(t("Степени срочности и их цвета", "The grades of urgency and their colours")).clicked() {
+            app.kanban.setting = true;
+        }
         if ui.add_enabled(!app.kanban.undo.is_empty(), egui::Button::new("↶")).on_hover_text(t("Отменить перенос карточки (Ctrl+Z)", "Take back the card's move (Ctrl+Z)")).clicked() {
             app.undo_card();
         }
     });
 }
 
-fn new_card(app: &mut App, parent: Option<String>, column: String) {
-    let conn = if parent.is_none() { app.ws().conn.clone() } else { None };
-    app.kanban.edit = Some(Edit { key: None, new: New { parent, conn, card: Card { column, ..Default::default() }, ..Default::default() }, due: String::new(), field: field(), write: true, seen: String::new(), gone: Vec::new(), focus: true, typing: false });
+fn new_card(app: &mut App, parent: String, column: String) {
+    let conn = if parent.is_empty() { app.ws().conn.clone() } else { None };
+    // (A child looks as its main card till another colour's picked.)
+    let color = Some(app.card_of(&parent).and_then(|c| c.color).unwrap_or_else(|| app.free_color()));
+    app.kanban.edit = Some(Edit { id: None, new: New { conn, card: Card { column, color, parent, ..Default::default() }, ..Default::default() }, due: String::new(), field: field(), write: true, seen: String::new(), gone: Vec::new(), own: None, focus: true, typing: false });
+}
+
+/// The new card made of a tab there is (None: of a new one).
+fn pick_tab(app: &mut App, id: Option<String>) {
+    let Some(mut e) = app.kanban.edit.take() else { return };
+    match id.as_ref().and_then(|id| app.tab_at(id)) {
+        Some((w, k)) => {
+            let ws = &app.session.workspaces[w];
+            let x = &ws.tabs[k];
+            e.own.get_or_insert((e.new.title.clone(), e.new.text.clone()));
+            e.new.title = app.card_title(&x.id);
+            e.new.text = card_text::of(x);
+            e.new.conn = if x.about { ws.conn.clone() } else { x.conn.clone() };
+        }
+        None => {
+            if let Some((title, text)) = e.own.take() {
+                (e.new.title, e.new.text) = (title, text);
+                e.new.conn = if e.new.card.parent.is_empty() { app.ws().conn.clone() } else { None };
+            }
+        }
+    }
+    e.new.tab = id;
+    (e.field, e.focus) = (field(), true);
+    app.kanban.edit = Some(e);
 }
 
 fn columns(app: &mut App, ui: &mut egui::Ui) {
@@ -301,7 +385,9 @@ fn columns(app: &mut App, ui: &mut egui::Ui) {
         app.undo_card();
     }
     let cards = views(app);
-    let cols: Vec<Option<Column>> = std::iter::once(None).chain(app.session.columns.iter().cloned().map(Some)).collect();
+    // (Those without a status: only while there are such.)
+    let off = cards.iter().any(|c| c.col.is_none()) as usize;
+    let cols: Vec<Option<Column>> = std::iter::repeat_n(None, off).chain(app.session.columns.iter().cloned().map(Some)).collect();
     let n = cols.len() as f32;
     let area = ui.available_rect_before_wrap();
     let w = ((area.width() - 34.0 - GAP * n) / n).floor().clamp(COL_MIN, COL_MAX);
@@ -333,9 +419,9 @@ fn columns(app: &mut App, ui: &mut egui::Ui) {
                 crate::spot::put_place(&ctx, egui::Id::new(("kanban-col", k)), rect);
                 let mut ui = ui.new_child(egui::UiBuilder::new().id_salt(("kanban-col", col.as_ref().map(|c| &c.id))).max_rect(rect.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                let of = k.checked_sub(1);
+                let of = k.checked_sub(off);
                 let here: Vec<usize> = (0..cards.len()).filter(|i| cards[*i].col == of).collect();
-                head(app, &mut ui, col.as_ref(), k, here.len());
+                head(app, &mut ui, col.as_ref(), k.wrapping_sub(off), here.len());
                 ui.add_space(4.0);
                 let done = col.as_ref().is_some_and(|c| c.done);
                 egui::ScrollArea::vertical().id_salt("cards").auto_shrink([false, false]).show(&mut ui, |ui| {
@@ -348,9 +434,9 @@ fn columns(app: &mut App, ui: &mut egui::Ui) {
                     }
                     for i in here {
                         // (Those out of sight only take their place.)
-                        let hid = egui::Id::new(("kanban-h", &cards[i].key));
+                        let hid = egui::Id::new(("kanban-h", &cards[i].id));
                         let was = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), ctx.data(|d| d.get_temp(hid)).unwrap_or(0.0)));
-                        if was.height() > 0.0 && !ui.is_rect_visible(was.expand(60.0)) && app.kanban.drag.as_ref() != Some(&cards[i].key) {
+                        if was.height() > 0.0 && !ui.is_rect_visible(was.expand(60.0)) && app.kanban.drag.as_ref() != Some(&cards[i].id) {
                             ui.allocate_exact_size(was.size(), egui::Sense::hover());
                             rects.push((i, was));
                             ui.add_space(6.0);
@@ -360,7 +446,7 @@ fn columns(app: &mut App, ui: &mut egui::Ui) {
                         ctx.data_mut(|d| d.insert_temp(hid, r.rect.height()));
                         released |= r.drag_stopped();
                         rects.push((i, r.rect));
-                        crate::spot::put_place(&ctx, egui::Id::new(("kanban-card", &cards[i].key)), r.rect);
+                        crate::spot::put_place(&ctx, egui::Id::new(("kanban-card", &cards[i].id)), r.rect);
                         ui.add_space(6.0);
                     }
                 });
@@ -374,19 +460,11 @@ fn columns(app: &mut App, ui: &mut egui::Ui) {
     });
     // The card carried: where it would land.
     if let Some(key) = app.kanban.drag.clone() {
-        let me = cards.iter().find(|c| c.key == key);
+        let me = cards.iter().find(|c| c.id == key);
         let to = pointer.and_then(|p| col_rects.iter().position(|r| r.x_range().contains(p.x) && area.contains(p)));
         if let (Some(me), Some(p), Some(to)) = (me, pointer, to) {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            // (Among those of its kind only: a child within its own
-            // workspace, as its tab does.)
-            let kin: Vec<&(usize, Rect)> = rects.iter().filter(|(i, _)| {
-                let c = &cards[*i];
-                c.col == to.checked_sub(1) && c.key != key && match &c.key {
-                    Key::Ws(_) => matches!(key, Key::Ws(_)),
-                    Key::Tab(_) => matches!(key, Key::Tab(_)) && c.ws == me.ws,
-                }
-            }).collect();
+            let kin: Vec<&(usize, Rect)> = rects.iter().filter(|(i, _)| cards[*i].col == to.checked_sub(off) && cards[*i].id != key).collect();
             let before = kin.iter().find(|(_, r)| p.y < r.center().y);
             let acc = ui.visuals().selection.stroke.color;
             let front = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("kanban-drag")));
@@ -399,9 +477,7 @@ fn columns(app: &mut App, ui: &mut egui::Ui) {
             front.with_clip_rect(g.shrink(4.0)).text(g.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, &me.title, egui::FontId::proportional(13.0), ui.visuals().strong_text_color());
             if released {
                 let column = cols[to].as_ref().map(|c| c.id.clone()).unwrap_or_default();
-                let before = before.map(|(i, _)| match &cards[*i].key {
-                    Key::Ws(id) | Key::Tab(id) => id.clone(),
-                });
+                let before = before.map(|(i, _)| cards[*i].id.clone());
                 app.move_card(&key, &column, before.as_deref());
             }
         }
@@ -414,31 +490,32 @@ fn columns(app: &mut App, ui: &mut egui::Ui) {
         match a {
             Act::Lift(k) => app.kanban.drag = Some(k),
             Act::Open(k) => open(app, k),
-            Act::Go(k) => app.go_card(&k),
-            Act::Hide(k) => {
-                if let Some(c) = app.card_mut(&k) {
-                    c.folded = !c.folded;
-                }
-                app.touch();
-            }
-            Act::Child(ws) => {
+            Act::Go(k) => app.go_tab(&k),
+            Act::Hide(k) => with(app, &k, |c| c.folded = !c.folded),
+            Act::Shut(k, block) => with(app, &k, |c| shut(c, &block)),
+            Act::Kids(k) => with(app, &k, |c| c.kids_shut = !c.kids_shut),
+            Act::Urgency(k, u) => with(app, &k, |c| c.urgency = u),
+            Act::Child(k) => {
                 let first = app.session.columns.first().map(|c| c.id.clone()).unwrap_or_default();
-                new_card(app, Some(ws), first);
+                new_card(app, k, first);
             }
+            Act::Drop(k) => app.drop_card(&k),
             Act::Set(k, col) => app.move_card(&k, &col, None),
-            Act::Fold(ws) => {
-                if !app.kanban.open.remove(&ws) {
-                    app.kanban.open.insert(ws);
-                }
-            }
-            Act::Archive(Key::Ws(id)) => app.ask_close_ws(&id),
-            Act::Archive(Key::Tab(id)) => {
-                if let Some((w, _)) = app.tab_at(&id) {
-                    app.ask_close_tabs(w, vec![id]);
-                }
-            }
+            Act::Archive(k) => app.archive_card(&k),
         }
     }
+}
+
+fn with(app: &mut App, id: &str, f: impl FnOnce(&mut Card)) {
+    if let Some(c) = app.card_mut(id) {
+        f(c);
+    }
+    app.touch();
+}
+
+/// A block of code of a card folded, or not again.
+fn shut(c: &mut Card, block: &str) {
+    if c.shut.iter().any(|x| x == block) { c.shut.retain(|x| x != block) } else { c.shut.push(block.into()) }
 }
 
 /// A column's head: its name and how many stand there, its menu, "+".
@@ -450,9 +527,9 @@ fn head(app: &mut App, ui: &mut egui::Ui, col: Option<&Column>, k: usize, n: usi
             ui.spacing_mut().item_spacing.x = 6.0;
             if let Some(c) = col {
                 let r = ui.add(egui::Button::new("⋯").frame(false)).on_hover_text(t("Настроить колонку", "Set the column up"));
-                egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| column_menu(app, ui, c, k - 1));
+                egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| column_menu(app, ui, c, k));
                 if ui.add(egui::Button::new("➕").frame(false)).on_hover_text(t("Карточка в эту колонку", "A card in this column")).clicked() {
-                    new_card(app, None, c.id.clone());
+                    new_card(app, String::new(), c.id.clone());
                 }
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -510,71 +587,88 @@ fn column_menu(app: &mut App, ui: &mut egui::Ui, c: &Column, k: usize) {
     }
 }
 
-/// A column's cards to the archive: its workspaces; its tabs, when shown
-/// as cards. (Not those the filter hides.)
+/// A column's cards to the archive (not those the filter hides).
 fn archive_column(app: &mut App, col: &str) {
     let at = app.session.columns.iter().position(|c| c.id == col);
-    let keys: Vec<Key> = views(app).into_iter().filter(|v| v.col == at).map(|v| v.key).collect();
-    for k in keys {
-        match k {
-            Key::Ws(id) => app.ask_close_ws(&id),
-            Key::Tab(id) => {
-                if let Some((w, _)) = app.tab_at(&id) {
-                    app.ask_close_tabs(w, vec![id]);
-                }
-            }
-        }
+    for v in views(app).into_iter().filter(|v| v.col == at) {
+        app.archive_card(&v.id);
     }
 }
 
+/// A card: how urgent and its name, its text (words, framed blocks of code),
+/// its marks, its children; outlined in its colour.
 fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>) -> egui::Response {
     let v = ui.visuals().clone();
-    let carried = app.kanban.drag.as_ref() == Some(&c.key);
+    let carried = app.kanban.drag.as_ref() == Some(&c.id);
+    // (Its first words always; the rest folds.)
+    let first = c.bits.first().filter(|b| b.kind == CellKind::Markdown).map_or(0, |_| 1);
+    let rest = c.bits.len() > first || !c.kids.is_empty();
     let r = ui
-        .scope_builder(egui::UiBuilder::new().id_salt(&c.key).sense(egui::Sense::click_and_drag()), |ui| {
+        .scope_builder(egui::UiBuilder::new().id_salt(&c.id).sense(egui::Sense::click_and_drag()), |ui| {
             let hot = ui.response().hovered();
             if carried {
                 ui.multiply_opacity(0.4);
             }
             let fill = crate::themes::mix(v.panel_fill, v.text_color(), if hot { 0.13 } else { 0.09 });
-            let fr = egui::Frame::NONE.fill(fill).corner_radius(6).inner_margin(egui::Margin { left: 12, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {
+            egui::Frame::NONE.fill(fill).stroke(Stroke::new(1.5, c.color)).corner_radius(6).inner_margin(egui::Margin { left: 9, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
-                if let Some(p) = &c.parent {
-                    ui.add(egui::Label::new(RichText::new(p).small().color(c.color)).truncate().selectable(false));
+                if let Some((p, color)) = &c.parent {
+                    ui.add(egui::Label::new(RichText::new(format!("↳ {p}")).small().color(*color)).truncate().selectable(false)).on_hover_text(t("Дочерняя карточка", "A child card"));
                 }
-                let body = c.card.folded || !c.bits.is_empty();
                 ui.horizontal_top(|ui| {
-                    if body && crate::ui::chevron(ui, !c.card.folded).on_hover_text(if c.card.folded { t("Развернуть", "Unfold") } else { t("Свернуть", "Fold") }).clicked() {
-                        acts.push(Act::Hide(c.key.clone()));
-                    }
+                    let grade = app.urgency_of(&c.card);
+                    let (at, d) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), egui::Sense::click());
+                    match grade {
+                        Some(u) => ui.painter().circle_filled(at.center(), 6.0, rgb(u.color)),
+                        None => ui.painter().circle_stroke(at.center(), 5.5, Stroke::new(1.2, v.weak_text_color())),
+                    };
+                    let name = format!("{}: {}", t("Срочность", "Urgency"), grade.map_or(t("Не задана", "Not set").to_string(), Urgency::title));
+                    d.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+                    let d = d.on_hover_text(&name);
+                    egui::Popup::menu(&d).show(|ui| {
+                        if let Some(u) = urgency_items(app, ui, &c.card.urgency) {
+                            acts.push(Act::Urgency(c.id.clone(), u));
+                        }
+                    });
                     if c.running {
                         ui.add(egui::Spinner::new().size(12.0));
                     }
-                    let mut title = RichText::new(&c.title).strong();
+                    let mut title = RichText::new(&c.title).strong().size(14.5);
                     if done {
                         title = title.color(v.weak_text_color());
                     }
-                    ui.add(egui::Label::new(title).wrap().selectable(false));
+                    let w = ui.available_width() - if rest { 19.0 } else { 0.0 };
+                    ui.allocate_ui_with_layout(Vec2::new(w, 18.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(w);
+                        ui.add(egui::Label::new(title).wrap().selectable(false));
+                    });
+                    if rest && crate::ui::chevron(ui, !c.card.folded).on_hover_text(if c.card.folded { t("Развернуть", "Unfold") } else { t("Свернуть", "Fold") }).clicked() {
+                        acts.push(Act::Hide(c.id.clone()));
+                    }
                 });
-                if !c.bits.is_empty() {
-                    body_view(app, ui, c, fill);
+                let shown = if c.card.folded { &c.bits[..first] } else { &c.bits[..] };
+                if !shown.is_empty() {
+                    ui.scope(|ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        if let Some(b) = bits_view(app, ui, shown, &c.card.shut, c.dialect, 0.9) {
+                            acts.push(Act::Shut(c.id.clone(), b));
+                        }
+                    });
                 }
                 marks(app, ui, c, done);
                 if !c.card.folded {
                     kids(app, ui, c, acts);
                 }
             });
-            let r = fr.response.rect;
-            ui.painter().rect_filled(Rect::from_min_max(r.min, Pos2::new(r.left() + 4.0, r.bottom())), egui::CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, c.color);
         })
         .response;
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &c.title));
     if r.drag_started() {
-        acts.push(Act::Lift(c.key.clone()));
+        acts.push(Act::Lift(c.id.clone()));
     }
     if r.clicked() {
-        acts.push(Act::Open(c.key.clone()));
+        acts.push(Act::Open(c.id.clone()));
     }
     r.context_menu(|ui| {
         let mut item = |ui: &mut egui::Ui, text: &str, a: Act| {
@@ -583,44 +677,33 @@ fn card(app: &App, ui: &mut egui::Ui, c: &View, done: bool, acts: &mut Vec<Act>)
                 ui.close();
             }
         };
-        item(ui, t("Открыть", "Open"), Act::Open(c.key.clone()));
-        item(ui, t("Перейти к вкладке", "Go to the tab"), Act::Go(c.key.clone()));
-        item(ui, if c.card.folded { t("Развернуть", "Unfold") } else { t("Свернуть", "Fold") }, Act::Hide(c.key.clone()));
-        if let Key::Ws(id) = &c.key {
-            item(ui, t("Дочерняя карточка…", "Child card…"), Act::Child(id.clone()));
+        item(ui, t("Открыть", "Open"), Act::Open(c.id.clone()));
+        item(ui, t("Перейти к вкладке", "Go to the tab"), Act::Go(c.id.clone()));
+        if rest {
+            item(ui, if c.card.folded { t("Развернуть", "Unfold") } else { t("Свернуть", "Fold") }, Act::Hide(c.id.clone()));
         }
-        if let Some(col) = status_items(app, ui, &c.key) {
-            acts.push(Act::Set(c.key.clone(), col));
+        if c.parent.is_none() {
+            item(ui, t("Дочерняя карточка…", "Child card…"), Act::Child(c.id.clone()));
         }
+        if let Some(col) = status_items(app, ui, &c.id) {
+            acts.push(Act::Set(c.id.clone(), col));
+        }
+        ui.menu_button(t("Срочность", "Urgency"), |ui| {
+            if let Some(u) = urgency_items(app, ui, &c.card.urgency) {
+                acts.push(Act::Urgency(c.id.clone(), u));
+            }
+        });
         ui.separator();
         if ui.button(t("В архив", "To the archive")).clicked() {
-            acts.push(Act::Archive(c.key.clone()));
+            acts.push(Act::Archive(c.id.clone()));
+            ui.close();
+        }
+        if ui.button(t("Убрать с канбана", "Off the kanban")).on_hover_text(t("Вкладка останется как есть", "The tab stays as it is")).clicked() {
+            acts.push(Act::Drop(c.id.clone()));
             ui.close();
         }
     });
     r
-}
-
-/// A card's text on the board: as much as fits, not to be clicked in.
-fn body_view(app: &App, ui: &mut egui::Ui, c: &View, fill: Color32) {
-    let at = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), BODY_H));
-    let mut inner = ui.new_child(egui::UiBuilder::new().id_salt("text").max_rect(Rect::from_min_size(at.min, Vec2::new(at.width(), 8000.0))).layout(egui::Layout::top_down(egui::Align::Min)));
-    inner.set_clip_rect(at.intersect(ui.clip_rect()));
-    inner.style_mut().interaction.selectable_labels = false;
-    bits_view(app, &mut inner, &c.bits, c.dialect, 0.86);
-    let h = inner.min_rect().height();
-    let (r, _) = ui.allocate_exact_size(Vec2::new(at.width(), h.min(BODY_H)), egui::Sense::hover());
-    if h > BODY_H {
-        let top = r.bottom() - 36.0;
-        let mut m = egui::Mesh::default();
-        for (y, color) in [(top, Color32::TRANSPARENT), (r.bottom(), fill)] {
-            m.colored_vertex(Pos2::new(r.left(), y), color);
-            m.colored_vertex(Pos2::new(r.right(), y), color);
-        }
-        m.add_triangle(0, 1, 2);
-        m.add_triangle(1, 2, 3);
-        ui.painter().add(m);
-    }
 }
 
 /// SQL coloured as in the editor.
@@ -630,21 +713,50 @@ fn sql_job(text: &str, d: crate::sql::Dialect, settings: &crate::config::Setting
     crate::editor::layout(text, &cx, None, size, bold)
 }
 
-/// A card's text laid out: Markdown, and the SQL coloured (to look at only).
-fn bits_view(app: &App, ui: &mut egui::Ui, bits: &[Bit], d: crate::sql::Dialect, k: f32) {
-    for b in bits.iter().filter(|b| !b.text.trim().is_empty()) {
+/// A card's text laid out: Markdown, the SQL coloured in its frames, each
+/// folded by its arrow (which one was, now).
+fn bits_view(app: &App, ui: &mut egui::Ui, bits: &[Piece], shut: &[String], d: crate::sql::Dialect, k: f32) -> Option<String> {
+    let mut hit = None;
+    for b in bits {
         match b.kind {
-            CellKind::Markdown => crate::notebook_ui::markdown_at(ui, &b.text, k),
+            CellKind::Markdown => {
+                // (A wide table's cut at the edge, the card isn't stretched.)
+                let at = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 1e5));
+                let mut inner = ui.new_child(egui::UiBuilder::new().id_salt(&b.id).max_rect(at).layout(egui::Layout::top_down(egui::Align::Min)));
+                inner.set_clip_rect(at.intersect(ui.clip_rect()));
+                crate::notebook_ui::markdown_at(&mut inner, &b.text, k);
+                let h = inner.min_rect().height();
+                ui.allocate_exact_size(Vec2::new(at.width(), h), egui::Sense::hover());
+            }
             CellKind::Sql => {
-                egui::Frame::NONE.fill(ui.visuals().extreme_bg_color).corner_radius(4).inner_margin(6).show(ui, |ui| {
+                let closed = shut.contains(&b.id);
+                let v = ui.visuals();
+                let line = Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color);
+                egui::Frame::NONE.fill(v.extreme_bg_color).stroke(line).corner_radius(4).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let job = sql_job(b.text.trim_matches('\n'), d, &app.settings, ui, app.settings.font_size * k * 0.92);
-                    ui.add(egui::Label::new(job).wrap());
+                    let size = app.settings.font_size * k * 0.92;
+                    let text = b.text.trim_matches('\n');
+                    ui.horizontal(|ui| {
+                        let r = crate::ui::chevron(ui, !closed).on_hover_text(if closed { t("Развернуть код", "Unfold the code") } else { t("Свернуть код", "Fold the code") });
+                        if r.clicked() {
+                            hit = Some(b.id.clone());
+                        }
+                        if closed {
+                            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim();
+                            ui.add(egui::Label::new(sql_job(first, d, &app.settings, ui, size)).truncate());
+                        } else {
+                            ui.label(RichText::new("SQL").small().weak());
+                        }
+                    });
+                    if !closed {
+                        ui.add(egui::Label::new(sql_job(text, d, &app.settings, ui, size)).wrap());
+                    }
                 });
             }
         }
         ui.add_space(3.0);
     }
+    hit
 }
 
 /// A card's labels, its date, what's done of it.
@@ -670,75 +782,76 @@ fn marks(app: &App, ui: &mut egui::Ui, c: &View, done: bool) {
             ui.add(egui::Label::new(RichText::new(kanban::show_date(d)).small().color(color)).selectable(false)).on_hover_text(tip);
         }
         if c.checks.1 > 0 {
-            ui.add(egui::Label::new(RichText::new(format!("☑ {}/{}", c.checks.0, c.checks.1)).small().weak()).selectable(false)).on_hover_text(t("Чек-лист в описании", "The description's checklist"));
+            ui.add(egui::Label::new(RichText::new(format!("☑ {}/{}", c.checks.0, c.checks.1)).small().weak()).selectable(false)).on_hover_text(t("Чек-лист карточки", "The card's checklist"));
         }
     });
 }
 
 /// A main card's children: how many are done, and (unfolded) each.
 fn kids(app: &App, ui: &mut egui::Ui, c: &View, acts: &mut Vec<Act>) {
-    if c.kids.is_empty() || app.kanban.split {
+    if c.kids.is_empty() {
         return;
     }
-    let col = |k: &Kid| k.col.map(|x| &app.session.columns[x]);
-    let set = c.kids.iter().filter(|k| k.col.is_some()).count();
-    let ready = c.kids.iter().filter(|k| col(k).is_some_and(|x| x.done)).count();
-    let open = app.kanban.open.contains(&c.ws);
-    let r = ui.horizontal(|ui| {
-        let r = crate::ui::chevron(ui, open);
-        // (Those without a status aren't tasks: not counted.)
-        let text = if set > 0 { format!("{} {ready} / {set}", t("Готово:", "Done:")) } else { format!("{} {}", t("Вкладок:", "Tabs:"), c.kids.len()) };
+    let ready = c.kids.iter().filter(|k| k.col.is_some_and(|x| app.session.columns[x].done)).count();
+    ui.separator();
+    let hit = ui.horizontal(|ui| {
+        let r = crate::ui::chevron(ui, !c.card.kids_shut);
+        let text = format!("{} {ready} / {}", t("Дочерние:", "Children:"), c.kids.len());
         let l = ui.add(egui::Label::new(RichText::new(text).small()).selectable(false).sense(egui::Sense::click()));
-        if set > 0 {
-            let (b, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(10.0), 4.0), egui::Sense::hover());
-            ui.painter().rect_filled(b, 2.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
-            ui.painter().rect_filled(Rect::from_min_size(b.min, Vec2::new(b.width() * ready as f32 / set as f32, b.height())), 2.0, crate::ui::GREEN);
-        }
+        let (b, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(10.0), 4.0), egui::Sense::hover());
+        ui.painter().rect_filled(b, 2.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+        ui.painter().rect_filled(Rect::from_min_size(b.min, Vec2::new(b.width() * ready as f32 / c.kids.len() as f32, b.height())), 2.0, crate::ui::GREEN);
         r.clicked() || l.clicked()
     });
-    if r.inner {
-        acts.push(Act::Fold(c.ws.clone()));
+    if hit.inner {
+        acts.push(Act::Kids(c.id.clone()));
     }
-    if !open {
-        return;
-    }
-    for k in &c.kids {
-        ui.horizontal(|ui| {
-            let d = dot(ui, col(k).map(|x| rgb(x.color)), 10.0);
-            d.on_hover_text(col(k).map_or(t("Без статуса", "No status").to_string(), Column::title));
-            if k.running {
-                ui.add(egui::Spinner::new().size(10.0));
-            }
-            let key = Key::Tab(k.id.clone());
-            let r = ui.add(egui::Button::new(RichText::new(&k.title).small()).frame(false).truncate());
-            if r.clicked() {
-                acts.push(Act::Open(key.clone()));
-            }
-            r.context_menu(|ui| {
-                if ui.button(t("Перейти к вкладке", "Go to the tab")).clicked() {
-                    acts.push(Act::Go(key.clone()));
-                    ui.close();
-                }
-                if let Some(col) = status_items(app, ui, &key) {
-                    acts.push(Act::Set(key.clone(), col));
-                }
-                if ui.button(t("В архив", "To the archive")).clicked() {
-                    acts.push(Act::Archive(key.clone()));
-                    ui.close();
-                }
-            });
-        });
+    if !c.card.kids_shut {
+        if let Some(id) = kid_rows(app, ui, &c.kids) {
+            acts.push(Act::Open(id));
+        }
     }
 }
 
+/// The children, a line each: how urgent, the name, the status. The one
+/// clicked.
+fn kid_rows(app: &App, ui: &mut egui::Ui, kids: &[Kid]) -> Option<String> {
+    let mut hit = None;
+    for k in kids {
+        ui.push_id(&k.id, |ui| {
+            ui.horizontal(|ui| {
+                dot(ui, k.urgency, 11.0);
+                if k.running {
+                    ui.add(egui::Spinner::new().size(10.0));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let col = k.col.map(|x| &app.session.columns[x]);
+                    if let Some(col) = col {
+                        dot(ui, Some(rgb(col.color)), 8.0).on_hover_text(col.title());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let mut name = RichText::new(&k.title).small();
+                        if col.is_some_and(|c| c.done) {
+                            name = name.strikethrough().weak();
+                        }
+                        if ui.add(egui::Button::new(name).frame(false).truncate()).clicked() {
+                            hit = Some(k.id.clone());
+                        }
+                    });
+                });
+            });
+        });
+    }
+    hit
+}
+
 /// A card in its window: its text looked at, or typed when there's none.
-pub fn open(app: &mut App, key: Key) {
-    let Some(card) = app.card_of(&key).cloned() else { return };
+pub fn open(app: &mut App, id: String) {
+    let Some(card) = app.card_of(&id).cloned() else { return };
     let due = card.due().map(kanban::show_date).unwrap_or_default();
-    let mut e = Edit { key: Some(key), new: New { card, ..Default::default() }, due, field: field(), write: false, seen: String::new(), gone: Vec::new(), focus: false, typing: false };
+    let mut e = Edit { id: Some(id), new: New { card, ..Default::default() }, due, field: field(), write: false, seen: String::new(), gone: Vec::new(), own: None, focus: false, typing: false };
     if look(app, &mut e) {
-        let tab = e.key.as_ref().and_then(|k| app.text_tab(k));
-        e.write = e.new.text.trim().is_empty() && tab.is_none_or(card_text::may_edit);
+        e.write = e.new.text.trim().is_empty();
         e.focus = e.write;
         app.kanban.edit = Some(e);
     }
@@ -746,31 +859,25 @@ pub fn open(app: &mut App, key: Key) {
 
 /// What an open card is now, its tab changed elsewhere too. False: gone.
 fn look(app: &App, e: &mut Edit) -> bool {
-    let Some(key) = &e.key else { return true };
-    let (title, conn, card) = match key {
-        Key::Ws(id) => {
-            let Some(w) = app.ws_at(id) else { return false };
-            let ws = &app.session.workspaces[w];
-            (&ws.name, &ws.conn, &ws.card)
-        }
-        Key::Tab(id) => {
-            let Some(x) = app.find_tab(id) else { return false };
-            (&x.title, &x.conn, &x.card)
-        }
-    };
-    if card.due != e.new.card.due {
-        e.due = card.due().map(kanban::show_date).unwrap_or_default();
+    let Some(id) = &e.id else { return true };
+    let Some((w, k)) = app.tab_at(id) else { return false };
+    let ws = &app.session.workspaces[w];
+    let x = &ws.tabs[k];
+    if x.card.due != e.new.card.due {
+        e.due = x.card.due().map(kanban::show_date).unwrap_or_default();
     }
-    (e.new.title, e.new.conn, e.new.card) = (title.clone(), conn.clone(), card.clone());
-    let now = app.text_tab(key).filter(|x| card_text::has_text(x)).map(card_text::of).unwrap_or_default();
+    let (title, conn) = if x.about { (&ws.name, &ws.conn) } else { (&x.title, &x.conn) };
+    (e.new.title, e.new.conn, e.new.card) = (title.clone(), conn.clone(), x.card.clone());
+    let now = card_text::of(x);
     if now != e.seen {
         (e.new.text, e.seen) = (now.clone(), now);
     }
-    true
+    x.card.on
 }
 
 pub fn windows(app: &mut App, ctx: &egui::Context) {
     card_window(app, ctx);
+    grades_window(app, ctx);
     ask_window(app, ctx);
 }
 
@@ -780,44 +887,78 @@ fn card_window(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let today = chrono::Local::now().date_naive();
-    let is_new = e.key.is_none();
-    let child = matches!(e.key, Some(Key::Tab(_))) || e.new.parent.is_some();
+    let is_new = e.id.is_none();
     let (mut open, mut ok, mut go, mut fold) = (true, false, false, false);
     let date = |s: &str| if s.trim().is_empty() { Some(String::new()) } else { kanban::parse_date(s, today).map(|d| d.to_string()) };
     // Where its text is; whether it can be typed here.
-    let tab = e.key.as_ref().and_then(|k| app.text_tab(k));
+    let at = e.id.clone().or_else(|| e.new.tab.clone());
+    let tab = at.as_ref().and_then(|id| app.find_tab(id));
     let held = tab.is_some_and(|x| app.sync.held_elsewhere(&x.id));
-    let shows = tab.is_none_or(card_text::has_text);
-    let types = tab.is_none_or(card_text::may_edit) && !held && e.new.text.len() < LONG;
-    let conn = match &e.key {
-        Some(Key::Tab(id)) => app.tab_at(id).and_then(|(w, k)| app.tab_conn(&app.session.workspaces[w], &app.session.workspaces[w].tabs[k])),
-        _ => e.new.conn.clone().or_else(|| e.new.parent.as_ref().and_then(|p| app.session.workspaces[app.ws_at(p)?].conn.clone())),
+    let noted = tab.is_some_and(card_text::noted);
+    let types = !held && e.new.text.len() < LONG;
+    let mains: Vec<(String, String)> = app.cards().into_iter().map(|(w, k)| &app.session.workspaces[w].tabs[k]).filter(|x| app.parent_card(&x.card).is_none() && Some(&x.id) != at.as_ref()).map(|x| (x.id.clone(), app.card_title(&x.id))).collect();
+    let children = at.as_ref().map(|id| kids_of(app, id)).unwrap_or_default();
+    let child = mains.iter().any(|m| m.0 == e.new.card.parent);
+    let conn = match at.as_ref().and_then(|id| app.tab_at(id)) {
+        Some((w, k)) => app.tab_conn(&app.session.workspaces[w], &app.session.workspaces[w].tabs[k]),
+        None => e.new.conn.clone().or_else(|| app.tab_at(&e.new.card.parent).and_then(|(w, _)| app.session.workspaces[w].conn.clone())),
     };
+    let mut picked: Option<Option<String>> = None;
+    let mut to_kid: Option<Option<String>> = None;
+    let mut shut_now = None;
     let dialect = app.dialect_of(conn.as_deref());
     let was_typing = e.typing;
     let (mut set, mut typed) = (false, false);
     let size = (ctx.content_rect().size() - Vec2::new(80.0, 120.0)).min(Vec2::new(680.0, 600.0));
     egui::Window::new(if is_new { t("Новая карточка", "New card") } else { t("Карточка", "Card") }).id(egui::Id::new("kanban-card-window")).default_pos(ctx.content_rect().center() - size / 2.0).default_size(size).min_width(420.0).collapsible(false).open(&mut open).show(ctx, |ui| {
-        if is_new {
-            ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(!child, t("Основная", "Main")).on_hover_text(t("Рабочее пространство; описание — его первая вкладка", "A workspace; the description is its first tab")).clicked() {
-                    e.new.parent = None;
-                }
-                if ui.selectable_label(child, t("Дочерняя", "Child")).on_hover_text(t("Вкладка в пространстве основной карточки", "A tab in the main card's workspace")).clicked() && !child {
-                    e.new.parent = Some(app.ws().id.clone());
-                    e.new.conn = None;
-                }
-                if let Some(p) = &mut e.new.parent {
-                    ui.label(t("Основная карточка", "Main card"));
-                    let cur = app.ws_at(p).map(|w| ws_name(app, w)).unwrap_or_default();
-                    egui::ComboBox::from_id_salt("kanban-parent").selected_text(cur).show_ui(ui, |ui| {
-                        for w in 0..app.session.workspaces.len() {
-                            ui.selectable_value(p, app.session.workspaces[w].id.clone(), ws_name(app, w));
+        ui.horizontal_wrapped(|ui| {
+            if is_new {
+                ui.label(t("Вкладка", "Tab"));
+                let new = t("новая", "a new one");
+                let cur = tab.map_or(new.to_string(), |x| app.card_title(&x.id));
+                egui::ComboBox::from_id_salt("kanban-tab").selected_text(cur).height(320.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(tab.is_none(), new).clicked() {
+                        picked = Some(None);
+                    }
+                    for (w, ws) in app.session.workspaces.iter().enumerate() {
+                        let free: Vec<&crate::config::Tab> = ws.tabs.iter().filter(|x| !x.kanban && !x.card.on).collect();
+                        if !free.is_empty() {
+                            ui.label(RichText::new(ws_name(app, w)).small().color(rgb(ws.color)));
                         }
-                    });
-                }
+                        for x in free {
+                            if ui.selectable_label(at.as_ref() == Some(&x.id), format!("  {}", crate::ui::tab_title(x))).clicked() {
+                                picked = Some(Some(x.id.clone()));
+                            }
+                        }
+                    }
+                });
+            }
+            // (One with children stays a main one.)
+            ui.add_enabled_ui(children.is_empty(), |ui| {
+                let main = t("Основная", "Main");
+                let cur = mains.iter().find(|m| m.0 == e.new.card.parent).map_or(main.to_string(), |m| format!("↳ {}", m.1));
+                egui::ComboBox::from_id_salt("kanban-parent").selected_text(cur).height(320.0).show_ui(ui, |ui| {
+                    set |= ui.selectable_value(&mut e.new.card.parent, String::new(), main).changed();
+                    if !mains.is_empty() {
+                        ui.label(RichText::new(t("Дочерняя у карточки:", "A child of the card:")).small().weak());
+                    }
+                    for (id, name) in &mains {
+                        set |= ui.selectable_value(&mut e.new.card.parent, id.clone(), format!("↳ {name}")).changed();
+                    }
+                });
             });
-        }
+            for c in COLORS {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                ui.painter().circle_filled(r.center(), 6.0, rgb(*c));
+                if e.new.card.color == Some(*c) {
+                    ui.painter().circle_stroke(r.center(), 8.0, Stroke::new(1.5, ui.visuals().strong_text_color()));
+                }
+                if resp.on_hover_text(t("Цвет обводки", "The outline's colour")).clicked() {
+                    e.new.card.color = Some(*c);
+                    set = true;
+                }
+            }
+        });
         let r = ui.add(egui::TextEdit::singleline(&mut e.new.title).id(egui::Id::new("kanban-title")).font(egui::FontId::proportional(18.0)).hint_text(t("Название", "Name")).desired_width(f32::INFINITY));
         set |= r.changed();
         if is_new && std::mem::take(&mut e.focus) {
@@ -833,6 +974,16 @@ fn card_window(app: &mut App, ctx: &egui::Context) {
                 }
             });
             r.response.on_hover_text(t("Статус", "Status"));
+            let grade = app.urgency_of(&e.new.card);
+            dot(ui, grade.map(|u| rgb(u.color)), 14.0);
+            let cur = grade.map_or(t("Не задана", "Not set").to_string(), Urgency::title);
+            let r = egui::ComboBox::from_id_salt("kanban-urgency").selected_text(cur).show_ui(ui, |ui| {
+                if let Some(u) = urgency_items(app, ui, &e.new.card.urgency) {
+                    e.new.card.urgency = u;
+                    set = true;
+                }
+            });
+            r.response.on_hover_text(t("Срочность", "Urgency"));
             let none = if child { t("как у основной", "as the main card's") } else { t("нет", "none") };
             let cur = e.new.conn.as_ref().and_then(|c| app.spec(c)).map_or(none.to_string(), |s| s.title());
             let r = egui::ComboBox::from_id_salt("kanban-card-conn").selected_text(cur).show_ui(ui, |ui| {
@@ -868,7 +1019,7 @@ fn card_window(app: &mut App, ctx: &egui::Context) {
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            if !is_new && shows {
+            if !is_new {
                 if ui.selectable_label(!e.write || !types, t("Просмотр", "View")).clicked() {
                     e.write = false;
                 }
@@ -889,27 +1040,50 @@ fn card_window(app: &mut App, ctx: &egui::Context) {
                 }
             }
         });
-        let h = (ui.available_height() - 42.0).max(120.0);
+        // (What stands below the text, as it came out last; at first about
+        // so: the window mustn't grow by it.)
+        let below = ui.id().with(("kanban-below", at.is_some(), child, children.len(), noted, card_text::themed(&e.new.text)));
+        let guess = 48.0 + if !is_new && !child { 34.0 + 30.0 * children.len().min(3) as f32 } else { 0.0 } + if noted || (is_new && !card_text::themed(&e.new.text)) { 26.0 } else { 0.0 };
+        let h = (ui.available_height() - ui.data(|d| d.get_temp::<f32>(below)).unwrap_or(guess)).max(120.0);
         egui::ScrollArea::vertical().id_salt(("kanban-text", e.write)).max_height(h).min_scrolled_height(h).auto_shrink([false, false]).show(ui, |ui| {
-            if !shows {
-                ui.label(RichText::new(t("У этой вкладки нет текста: её содержимое смотрите в ней самой", "This tab has no text: see what it has in the tab itself")).weak());
-            } else if e.write && types {
+            if e.write && types {
                 typed |= text_edit(app, ui, &mut e, dialect, h);
-            } else {
-                let bits = e.key.as_ref().and_then(|k| app.text_tab(k)).map(|x| kanban::pieces(x, 1000)).unwrap_or_default();
+                return;
+            }
+            {
+                let bits = tab.map(|x| kanban::pieces(x, 1000)).unwrap_or_default();
                 if bits.is_empty() {
                     ui.label(RichText::new(t("Пока пусто", "Nothing here yet")).weak());
                 }
-                let r = ui.scope(|ui| bits_view(app, ui, &bits, dialect, 1.0)).response;
+                let r = ui.scope(|ui| shut_now = bits_view(app, ui, &bits, &e.new.card.shut, dialect, 1.0)).response;
                 if types && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) && r.contains_pointer() {
                     (e.write, e.focus) = (true, true);
                 }
             }
         });
+        let top = ui.cursor().top();
+        if noted {
+            ui.label(RichText::new(t("Эта вкладка заметок не хранит: слова останутся в карточке, код виден под ними", "This tab keeps no notes: the words stay in the card, its code is shown below them")).small().weak());
+        } else if is_new && !card_text::themed(&e.new.text) {
+            ui.label(RichText::new(t("Начните текст с темы: пара слов о задаче перед кодом", "Start the text with its subject: a few words before any code")).small().weak());
+        }
+        if !is_new && !child {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} {}", t("Дочерние:", "Children:"), children.len()));
+                if ui.small_button("➕").on_hover_text(t("Дочерняя карточка…", "Child card…")).clicked() {
+                    to_kid = Some(None);
+                }
+            });
+            egui::ScrollArea::vertical().id_salt("kanban-kids").max_height(90.0).show(ui, |ui| {
+                if let Some(id) = kid_rows(app, ui, &children) {
+                    to_kid = Some(Some(id));
+                }
+            });
+        }
         ui.separator();
         ui.horizontal(|ui| {
             if is_new {
-                let fits = !e.new.title.trim().is_empty() && date(&e.due).is_some();
+                let fits = !e.new.title.trim().is_empty() && date(&e.due).is_some() && card_text::themed(&e.new.text);
                 ok &= fits;
                 ok |= ui.add_enabled(fits, egui::Button::new(RichText::new(t("Создать", "Create")).strong())).clicked();
             } else {
@@ -917,6 +1091,8 @@ fn card_window(app: &mut App, ctx: &egui::Context) {
                 go = ui.button(t("Перейти к вкладке", "Go to the tab")).on_hover_text(t("Запускать код можно во вкладке", "Code is run in the tab")).clicked();
             }
         });
+        let used = ui.cursor().top() - top + ui.spacing().item_spacing.y;
+        ui.data_mut(|d| d.insert_temp(below, used));
     });
     // (The first Esc only ends the typing.)
     if crate::nav::esc(ctx) {
@@ -926,30 +1102,45 @@ fn card_window(app: &mut App, ctx: &egui::Context) {
             open = false;
         }
     }
-    let Some(key) = e.key.clone() else {
+    let Some(id) = e.id.clone() else {
         if ok {
             e.new.card.due = date(&e.due).unwrap_or_default();
             app.make_card(e.new);
         } else if open {
             app.kanban.edit = Some(e);
+            if let Some(id) = picked {
+                pick_tab(app, id);
+            }
         }
         return;
     };
+    if let Some(b) = shut_now {
+        shut(&mut e.new.card, &b);
+        set = true;
+    }
     if set {
-        set_card(app, &key, &e.new);
+        set_card(app, &id, &e.new);
     }
     if typed {
         let text = e.new.text.clone();
-        let done = app.put_card_text(&key, &text, &mut e.gone);
+        let done = app.put_card_text(&id, &text, &mut e.gone);
         // (What the tab has of it: no change from elsewhere.)
         if done {
-            e.seen = app.text_tab(&key).map(card_text::of).unwrap_or_default();
+            e.seen = app.find_tab(&id).map(card_text::of).unwrap_or_default();
         } else {
             e.new.text = e.seen.clone();
         }
     }
     if go {
-        app.go_card(&key);
+        app.go_tab(&id);
+    } else if let Some(kid) = to_kid {
+        match kid {
+            Some(kid) => self::open(app, kid),
+            None => {
+                let first = app.session.columns.first().map(|c| c.id.clone()).unwrap_or_default();
+                new_card(app, id, first);
+            }
+        }
     } else if open && !fold {
         app.kanban.edit = Some(e);
     }
@@ -1013,28 +1204,65 @@ fn text_edit(app: &App, ui: &mut egui::Ui, e: &mut Edit, d: crate::sql::Dialect,
 }
 
 /// A card's name, marks and connection as set in its window.
-fn set_card(app: &mut App, key: &Key, n: &New) {
-    let Some(c) = app.card_mut(key) else { return };
+fn set_card(app: &mut App, id: &str, n: &New) {
+    let Some(c) = app.card_mut(id) else { return };
     // (The column by a move: it can be taken back.)
     let was = c.column.clone();
     *c = Card { column: was.clone(), ..n.card.clone() };
-    match key {
-        Key::Ws(id) => {
-            if let Some(w) = app.ws_at(id) {
-                let ws = &mut app.session.workspaces[w];
-                (ws.name, ws.conn) = (n.title.clone(), n.conn.clone());
-            }
-        }
-        Key::Tab(id) => {
-            if let Some((w, k)) = app.tab_at(id) {
-                let x = &mut app.session.workspaces[w].tabs[k];
-                (x.title, x.conn) = (n.title.clone(), n.conn.clone());
-            }
-        }
-    }
-    app.touch();
+    app.name_card(id, n.title.clone(), n.conn.clone());
     if was != n.card.column {
-        app.move_card(key, &n.card.column, None);
+        app.move_card(id, &n.card.column, None);
+    }
+}
+
+/// The grades of urgency: their names, colours and order, set for the whole
+/// kanban.
+fn grades_window(app: &mut App, ctx: &egui::Context) {
+    if !app.kanban.setting {
+        return;
+    }
+    let mut open = true;
+    let mut v = app.session.urgency.clone();
+    egui::Window::new(t("Срочность", "Urgency")).id(egui::Id::new("kanban-grades")).default_pos(ctx.content_rect().center() - Vec2::new(170.0, 140.0)).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+        ui.label(RichText::new(t("От спокойной к самой срочной", "From the calmest to the most urgent")).weak());
+        let (mut swap, mut drop) = (None, None);
+        let n = v.len();
+        for (k, u) in v.iter_mut().enumerate() {
+            ui.push_id(u.id.clone(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_srgb(&mut u.color).on_hover_text(t("Цвет", "Colour"));
+                    let hint = Urgency { name: String::new(), ..u.clone() }.title();
+                    ui.add(egui::TextEdit::singleline(&mut u.name).hint_text(hint).desired_width(180.0));
+                    if ui.add_enabled(k > 0, egui::Button::new("⏶")).clicked() {
+                        swap = Some((k - 1, k));
+                    }
+                    if ui.add_enabled(k + 1 < n, egui::Button::new("⏷")).clicked() {
+                        swap = Some((k, k + 1));
+                    }
+                    if ui.button("🗑").on_hover_text(t("Удалить степень; её карточки останутся без срочности", "Delete the grade; its cards are left with none")).clicked() {
+                        drop = Some(k);
+                    }
+                });
+            });
+        }
+        if let Some((a, b)) = swap {
+            v.swap(a, b);
+        }
+        if let Some(k) = drop {
+            v.remove(k);
+        }
+        if ui.button(format!("➕ {}", t("Степень", "Grade"))).clicked() {
+            let free: Vec<Rgb> = COLORS.iter().filter(|c| !v.iter().any(|u| u.color == **c)).copied().collect();
+            v.push(Urgency { name: t("Степень", "Grade").into(), color: free.first().copied().unwrap_or(COLORS[0]), ..Default::default() });
+        }
+    });
+    if v != app.session.urgency {
+        app.kanban.grades.retain(|g| v.iter().any(|u| u.id == *g));
+        app.session.urgency = v;
+        app.touch();
+    }
+    if !open || crate::nav::esc(ctx) {
+        app.kanban.setting = false;
     }
 }
 

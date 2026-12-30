@@ -562,19 +562,21 @@ An SQL IDE for Linux in Rust (egui) for **PostgreSQL**, **MySQL** /
   per series or slice. The source is picked from cards with each query's first lines
   coloured; tabs and cells a dashboard uses are marked, and closing or
   deleting them asks first.
-- **Kanban** (Ctrl+Shift+K, or Side panel → Boards): the workspaces and
-  their tabs as cards. A main card is a workspace, its description (a
-  Markdown notebook) that workspace's first tab; its children are the
-  other tabs. A card holds only text and markup: type in it and its tab
-  gets Markdown cells, a ```` ```sql ```` block becomes a SQL cell, and the
-  other way round. On a card code is only looked at; it's run in the tab,
-  a button away. A card folds to its name. Rename, add or move one on
-  either side and the other follows. Cards have a status (the columns:
-  renamed, coloured, added, moved), colour labels, a due date, the
-  description's checklist and how many children are done; they're dragged
-  between columns and within them (Ctrl+Z takes it back), found by text,
-  label or connection, the children listed in their main card or shown
-  apart.
+- **Kanban** (Ctrl+Shift+K, or Side panel → Boards): cards made of tabs. A
+  new card gets a tab (a main one: a workspace of its own), or takes one
+  there is (picked in its window, or the tab's menu → Make a card); no tab
+  is a card by itself. A card shows a dot for how urgent it is, its name,
+  then its text: Markdown, with blocks of SQL coloured in frames. Its first
+  words always show, the rest folds, and so does each block. Text typed in
+  a card goes to its tab (words to Markdown cells, a ```` ```sql ```` block
+  to a SQL cell) and back; code is only looked at here, it's run in the
+  tab. (An object's code, a script's file or a board stay as they are: the
+  card keeps its own words.) Children are cards like the others, marked
+  with their main card's name; the main one lists them and how many are
+  done. The outline's colour is picked with the card, the grades of urgency
+  (names, colours, order) and the columns are set on the kanban. Labels, due
+  dates, checklists; cards are dragged between columns and within them
+  (Ctrl+Z takes it back), found by text, urgency, label or connection.
 - **Archive**: closed tabs and workspaces go there instead of being
   deleted (empty ones and views of what's kept elsewhere just close).
   Ctrl+Shift+T brings the last one back; the list on the kanban searches

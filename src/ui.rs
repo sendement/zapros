@@ -662,8 +662,6 @@ fn workspaces(app: &mut App, ui: &mut egui::Ui, row: Rect, sheet: Rect, reserve:
                     }
                 }
             });
-            let key = crate::kanban::Key::Ws(app.session.workspaces[i].id.clone());
-            crate::kanban_ui::status_menu(app, ui, &key);
             if n > 1 && ui.button(t("Закрыть пространство", "Close workspace")).on_hover_text(t("Уйдёт в архив, оттуда его можно вернуть", "It goes to the archive and can be brought back")).clicked() {
                 close = Some(i);
                 ui.close();
@@ -789,7 +787,7 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                     if !app.dashes.used_by(&tb.id, None).is_empty() {
                         w += 16.0;
                     }
-                    if app.column_of(&tb.card).is_some() {
+                    if tb.card.on && app.column_of(&tb.card).is_some() {
                         w += 14.0;
                     }
                     if close_always {
@@ -827,7 +825,7 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                     let path = tab.path.clone();
                     let title = tab_title(tab);
                     let pinned = app.dashes.used_by(&id, None);
-                    let status = app.column_of(&tab.card).map(|k| (rgb(app.session.columns[k].color), app.session.columns[k].title()));
+                    let status = app.column_of(&tab.card).filter(|_| tab.card.on).map(|k| (rgb(app.session.columns[k].color), app.session.columns[k].title()));
                     let fr = egui::Frame::NONE.fill(fill).corner_radius(RADIUS).inner_margin(egui::Margin { left: 9, right: 5, top: 2, bottom: 2 }).stroke(stroke);
                     // (Its id by the tab's, not its place: a drag goes on after a swap.)
                     let shown = ui.push_id(("script-tab", &id), |ui| fr
@@ -938,8 +936,8 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                         }
-                        if !app.ws().tabs[i].about && !app.ws().tabs[i].kanban {
-                            crate::kanban_ui::status_menu(app, ui, &crate::kanban::Key::Tab(tb_id.clone()));
+                        if !app.ws().tabs[i].kanban {
+                            crate::kanban_ui::tab_menu(app, ui, &tb_id);
                         }
                         // Its query (a notebook: a cell's) as a dashboard's tile.
                         let tb = &app.ws().tabs[i];
@@ -995,7 +993,10 @@ fn script_tabs(app: &mut App, ui: &mut egui::Ui) {
                                 let name = app.session.workspaces[k].name.clone();
                                 if ui.button(name).clicked() {
                                     let mut tb = app.session.workspaces[wi].tabs.remove(i);
-                                    tb.about = false;
+                                    // (A description goes by its workspace's name.)
+                                    if std::mem::take(&mut tb.about) {
+                                        tb.title = app.session.workspaces[wi].name.clone();
+                                    }
                                     let ws = &mut app.session.workspaces[wi];
                                     if ws.tabs.is_empty() {
                                         ws.tabs.push(Tab::default());

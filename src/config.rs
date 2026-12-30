@@ -733,7 +733,7 @@ impl Tab {
 
     /// An untouched empty tab: another opened gives way to nothing.
     pub fn blank(&self) -> bool {
-        self.text.is_empty() && self.path.is_none() && self.board.is_none() && self.dash.is_none() && self.object.is_none() && self.notebook.is_none() && self.compare.is_none() && !self.kanban && !self.about && !self.card.marked()
+        self.text.is_empty() && self.path.is_none() && self.board.is_none() && self.dash.is_none() && self.object.is_none() && self.notebook.is_none() && self.compare.is_none() && !self.kanban && !self.about && !self.card.on
     }
 
     /// Whether it's shown as a notebook.
@@ -781,7 +781,9 @@ pub struct Workspace {
     pub conn: Option<String>,
     pub tabs: Vec<Tab>,
     pub active: usize,
-    /// Its marks as a main card on the kanban.
+    /// (Of old: its marks as a card; now they're its tabs', see
+    /// `kanban::upgrade`.)
+    #[serde(skip_serializing)]
     pub card: crate::kanban::Card,
 }
 
@@ -819,11 +821,15 @@ pub struct Session {
     pub pw_later: std::collections::BTreeMap<String, String>,
     /// The kanban's columns.
     pub columns: Vec<crate::kanban::Column>,
+    /// Its grades of urgency, from the least.
+    pub urgency: Vec<crate::kanban::Urgency>,
+    /// The cards are tabs (else see `kanban::upgrade`).
+    pub tab_cards: bool,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, nb_outline: false, schema_filters: Default::default(), db_sessions: Vec::new(), side_sessions: false, pw_later: Default::default(), columns: crate::kanban::default_columns() }
+        Self { workspaces: vec![Workspace { name: "Main".into(), ..Default::default() }], active: 0, project: None, results_height: 260.0, side_width: 280.0, side_files: false, side_hidden: false, side_boards: false, outline: true, outline_width: 250.0, nb_outline: false, schema_filters: Default::default(), db_sessions: Vec::new(), side_sessions: false, pw_later: Default::default(), columns: crate::kanban::default_columns(), urgency: crate::kanban::default_urgency(), tab_cards: false }
     }
 }
 

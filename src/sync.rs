@@ -91,7 +91,8 @@ impl Sync {
     /// The session from the file, and the sync state around it.
     pub fn open(path: &Path) -> (Session, Sync) {
         let disk: OnDisk = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let session = if disk.session.workspaces.is_empty() { Session::default() } else { disk.session };
+        let mut session = if disk.session.workspaces.is_empty() { Session::default() } else { disk.session };
+        crate::kanban::upgrade(&mut session);
         let seen = stamp(path);
         let me = crate::db::new_id();
         let s = Sync {
@@ -119,7 +120,9 @@ impl Sync {
     }
 
     fn read(&self) -> Option<OnDisk> {
-        serde_json::from_str(&std::fs::read_to_string(&self.path).ok()?).ok()
+        let mut d: OnDisk = serde_json::from_str(&std::fs::read_to_string(&self.path).ok()?).ok()?;
+        crate::kanban::upgrade(&mut d.session);
+        Some(d)
     }
 
     /// Another window wrote since: true when the file's changed (cheap: its
@@ -276,6 +279,7 @@ pub fn merge(base: &Session, ours: &Session, theirs: &Session, conflicts: &mut V
     out.workspaces = merge_list(&base.workspaces, &ours.workspaces, &their_ws, |w| w.id.clone(), &mut |b, o, t| vec![merge_ws(b, o, t, conflicts)]);
     out.db_sessions = merge_list(&base.db_sessions, &ours.db_sessions, &theirs.db_sessions, |s| s.id.clone(), &mut |b, o, t| vec![if b == Some(o) { t.clone() } else { o.clone() }]);
     out.columns = merge_list(&base.columns, &ours.columns, &theirs.columns, |c| c.id.clone(), &mut |b, o, t| vec![if b == Some(o) { t.clone() } else { o.clone() }]);
+    out.urgency = merge_list(&base.urgency, &ours.urgency, &theirs.urgency, |c| c.id.clone(), &mut |b, o, t| vec![if b == Some(o) { t.clone() } else { o.clone() }]);
     if same(&ours.project, &base.project) {
         out.project = theirs.project.clone();
     }
@@ -303,9 +307,6 @@ fn merge_ws(base: Option<&Workspace>, o: &Workspace, t: &Workspace, conflicts: &
     }
     if o.conn == b.conn {
         w.conn = t.conn.clone();
-    }
-    if o.card == b.card {
-        w.card = t.card.clone();
     }
     w.tabs = merge_list(&b.tabs, &o.tabs, &t.tabs, |x| x.id.clone(), &mut |bt, ot, tt| merge_tab(bt, ot, tt, conflicts));
     if w.tabs.is_empty() {
@@ -336,6 +337,7 @@ fn merge_tab(base: Option<&Tab>, o: &Tab, t: &Tab, conflicts: &mut Vec<String>) 
     conflicts.push(o.title.clone());
     let mut copy = t.clone();
     copy.id = crate::db::new_id();
+    copy.card.on = false;
     copy.title = format!("{} ({})", t.title, crate::i18n::t("другое окно", "other window"));
     vec![o, copy]
 }
@@ -427,13 +429,12 @@ mod tests {
         let (mut ours, mut theirs) = (base.clone(), base.clone());
         ours.workspaces[0].tabs[0].text = "1 typed".into();
         theirs.workspaces[0].tabs[0].card.column = "done".into();
-        theirs.workspaces[0].card.column = "doing".into();
         theirs.columns[0].name = "Later".into();
         let mut c = Vec::new();
         let m = merge(&base, &ours, &theirs, &mut c);
         assert!(c.is_empty());
         assert_eq!(texts(&m), [("a".into(), "1 typed".into()), ("b".into(), "2".into())]);
-        assert_eq!((m.workspaces[0].tabs[0].card.column.as_str(), m.workspaces[0].card.column.as_str()), ("done", "doing"));
+        assert_eq!(m.workspaces[0].tabs[0].card.column, "done");
         assert_eq!((m.columns.len(), m.columns[0].name.as_str()), (4, "Later"));
         // Archived here, only another tab shown there: it doesn't come back.
         let mut base = base;

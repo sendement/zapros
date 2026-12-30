@@ -115,8 +115,22 @@ pub fn may_edit(tab: &Tab) -> bool {
     has_text(tab) && tab.lock.is_none() && tab.other.is_none()
 }
 
-/// A tab's text as its card has it.
+/// Its card's words are the card's own: the tab can't take them (or would
+/// have to become another thing: a script's file).
+pub fn noted(tab: &Tab) -> bool {
+    !may_edit(tab) || (!tab.is_notebook() && (tab.path.is_some() || tab.text.len() > 200_000))
+}
+
+/// Whether a card's text starts with words, as it should.
+pub fn themed(text: &str) -> bool {
+    parse(text).first().is_some_and(|b| b.kind == CellKind::Markdown)
+}
+
+/// A card's text to type in: its tab's, or its own words.
 pub fn of(tab: &Tab) -> String {
+    if noted(tab) {
+        return tab.card.note.clone();
+    }
     match tab.notebook.as_ref().filter(|n| n.on) {
         Some(nb) => compose(&nb.cells),
         None if tab.full_text().trim().is_empty() => String::new(),
@@ -128,6 +142,10 @@ pub fn of(tab: &Tab) -> String {
 /// typed (a fence half erased takes a block with it): they come back as they
 /// were with their text. Err: the id of a cell `keep` doesn't let go.
 pub fn put(tab: &mut Tab, text: &str, gone: &mut Vec<Cell>, keep: impl Fn(&str) -> bool) -> Result<(), String> {
+    if noted(tab) {
+        tab.card.note = text.to_string();
+        return Ok(());
+    }
     let bits = parse(text);
     if !tab.is_notebook() {
         // A script stays one while there's nothing but it.
